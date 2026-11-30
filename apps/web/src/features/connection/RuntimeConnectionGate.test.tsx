@@ -147,6 +147,38 @@ describe("Runtime password connection", () => {
     expect(screen.queryByText("已进入")).toBeNull();
   });
 
+  it("keeps the saved address and hides credentials when restoring an offline server", async () => {
+    vi.mocked(invoke).mockResolvedValue({
+      mode: "remote",
+      base_url: "https://runtime.example:18443",
+      token,
+    });
+    vi.mocked(runtimeFetchWithConnection).mockRejectedValue(
+      new TypeError("Load failed"),
+    );
+    render(
+      <RuntimeConnectionGate>
+        <p>已进入</p>
+      </RuntimeConnectionGate>,
+    );
+    expect(await screen.findByRole("alert")).toHaveProperty(
+      "textContent",
+      "暂时无法连接服务器，请检查网络或服务器地址后重试。",
+    );
+    expect(screen.getByLabelText("服务器地址")).toHaveProperty(
+      "value",
+      "https://runtime.example:18443",
+    );
+    expect(screen.getByPlaceholderText("输入登录密码")).toHaveProperty(
+      "value",
+      "",
+    );
+    expect(screen.getByRole("button", { name: "连接并进入" })).toHaveProperty(
+      "disabled",
+      false,
+    );
+  });
+
   it("discards a late login result after unmount", async () => {
     let complete!: (response: Response) => void;
     vi.mocked(runtimeFetchWithConnection).mockReturnValue(

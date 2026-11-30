@@ -201,9 +201,11 @@ export function RuntimeConnectionGate({
       .catch((cause: unknown) => {
         if (!cancelled)
           setError(
-            cause instanceof Error
-              ? cause.message
-              : "无法恢复连接设置，请重新选择连接方式。",
+            cause instanceof TypeError
+              ? "暂时无法连接服务器，请检查网络或服务器地址后重试。"
+              : cause instanceof Error
+                ? cause.message
+                : "无法恢复连接设置，请重新选择连接方式。",
           );
       })
       .finally(() => {
@@ -330,195 +332,205 @@ export function RuntimeConnectionGate({
             aria-label="连接设置"
             onSubmit={(event) => void connect(event)}
           >
-            {active && (
-              <button
-                type="button"
-                className="connection-close"
-                data-dialog-close
-                aria-label="关闭连接设置"
-                onClick={closeConnection}
-              >
-                <X size={18} />
-              </button>
-            )}
-            <header className="connection-brand">
-              <span className="connection-brand-icon">
-                <BrandMark />
-              </span>
-              <span>
-                ChatWaifu<small>你的桌面陪伴</small>
-              </span>
-            </header>
-            <div className="connection-heading">
-              <h1>{active ? "换一种连接方式" : "从这里开始"}</h1>
-              <p>选择运行方式，让陪伴来到桌面。</p>
-            </div>
-            <fieldset className="connection-modes" disabled={busy}>
-              <legend>运行方式</legend>
-              {(
-                [
-                  {
-                    value: "local",
-                    title: "本机运行",
-                    detail: "服务在这台设备上",
-                    icon: Laptop,
-                  },
-                  {
-                    value: "remote",
-                    title: "连接服务器",
-                    detail: "只运行轻量桌宠",
-                    icon: Cloud,
-                  },
-                ] as const
-              ).map(({ value, title, detail, icon: Icon }) => (
-                <label className="connection-mode" key={value}>
-                  <input
-                    type="radio"
-                    name="connection-mode"
-                    value={value}
-                    checked={mode === value}
-                    disabled={busy}
-                    onChange={() => {
-                      setMode(value);
-                      setToken("");
-                      setError("");
-                    }}
-                  />
-                  <span className="connection-mode-content">
-                    <Icon size={21} strokeWidth={1.6} aria-hidden="true" />
-                    <span className="connection-mode-check" aria-hidden="true">
-                      <Check size={11} strokeWidth={3} />
-                    </span>
-                    <strong>{title}</strong>
-                    <small>{detail}</small>
-                  </span>
-                </label>
-              ))}
-            </fieldset>
-            {mode === "remote" && (
-              <div className="connection-fields">
-                <label className="connection-field">
-                  服务器地址
-                  <input
-                    type="url"
-                    required
-                    placeholder="http://192.168.1.103:18780"
-                    autoComplete="url"
-                    value={address}
-                    disabled={busy}
-                    onChange={(event) => setAddress(event.target.value)}
-                  />
-                </label>
-                <label className="connection-field">
-                  登录方式
-                  <select
-                    aria-label="登录方式"
-                    value={credentialType}
-                    disabled={busy}
-                    onChange={(event) => {
-                      setCredentialType(
-                        event.target.value as "password" | "token",
-                      );
-                      setToken("");
-                      setError("");
-                      setShowToken(false);
-                    }}
-                  >
-                    <option value="password">密码</option>
-                    <option value="token">访问令牌</option>
-                  </select>
-                </label>
-                <small>
-                  首次连接请使用访问令牌，进入“设置 →
-                  连接与诊断”后设置登录密码。
-                </small>
-                <label className="connection-field">
-                  <span>
-                    {credentialType === "password" ? "登录密码" : "访问令牌"}{" "}
-                    <small>
-                      {credentialType === "password"
-                        ? "在连接设置中设置"
-                        : "由服务器提供"}
-                    </small>
-                  </span>
-                  <span className="connection-secret">
-                    <input
-                      type={showToken ? "text" : "password"}
-                      required
-                      autoComplete={
-                        credentialType === "password"
-                          ? "current-password"
-                          : "off"
-                      }
-                      placeholder={
-                        credentialType === "password"
-                          ? "输入登录密码"
-                          : "粘贴访问令牌"
-                      }
-                      value={token}
-                      disabled={busy}
-                      onChange={(event) => setToken(event.target.value)}
-                    />
-                    <button
-                      type="button"
-                      className="connection-reveal"
-                      aria-label={showToken ? "隐藏登录凭据" : "显示登录凭据"}
-                      aria-pressed={showToken}
-                      onClick={() => setShowToken(!showToken)}
-                    >
-                      {showToken ? <EyeOff size={17} /> : <Eye size={17} />}
-                    </button>
-                  </span>
-                </label>
-              </div>
-            )}
-            {mode === "local" && (
-              <div className="connection-local-note">
-                <Laptop size={24} strokeWidth={1.5} aria-hidden="true" />
-                <strong>
-                  {isDesktopHost() ? "在本机开启陪伴" : "连接本机开发服务"}
-                </strong>
-                <p>
-                  {isDesktopHost()
-                    ? "界面与后端一起运行，使用这台设备上的模型和服务配置。"
-                    : "请先启动本机后端，再进入界面。"}
-                </p>
-              </div>
-            )}
-            {error && <p role="alert">{error}</p>}
-            <button className="connection-submit" type="submit" disabled={busy}>
-              {busy
-                ? "正在连接…"
-                : mode === "remote"
-                  ? "连接并进入"
-                  : "启动并进入"}
-              {busy ? (
-                <LoaderCircle
-                  className="connection-spinner"
-                  size={17}
-                  aria-hidden="true"
-                />
-              ) : (
-                <ArrowRight size={17} aria-hidden="true" />
+            <div className="connection-card-main">
+              {active && (
+                <button
+                  type="button"
+                  className="connection-close"
+                  data-dialog-close
+                  aria-label="关闭连接设置"
+                  onClick={closeConnection}
+                >
+                  <X size={18} />
+                </button>
               )}
-            </button>
-            <p className="connection-footnote">
-              <ShieldCheck size={14} aria-hidden="true" />
-              {mode === "local"
-                ? "随时可以切换为远程连接"
-                : isDesktopHost()
-                  ? "连接信息仅保存在这台设备"
-                  : "登录凭据仅保留在当前浏览器会话"}
-            </p>
-            {active && (
+              <header className="connection-brand">
+                <span className="connection-brand-icon">
+                  <BrandMark />
+                </span>
+                <span>
+                  ChatWaifu<small>你的桌面陪伴</small>
+                </span>
+              </header>
+              <div className="connection-heading">
+                <h1>{active ? "换一种连接方式" : "从这里开始"}</h1>
+                <p>选择运行方式，让陪伴来到桌面。</p>
+              </div>
+              <fieldset className="connection-modes" disabled={busy}>
+                <legend>运行方式</legend>
+                {(
+                  [
+                    {
+                      value: "local",
+                      title: "本机运行",
+                      detail: "服务在这台设备上",
+                      icon: Laptop,
+                    },
+                    {
+                      value: "remote",
+                      title: "连接服务器",
+                      detail: "只运行轻量桌宠",
+                      icon: Cloud,
+                    },
+                  ] as const
+                ).map(({ value, title, detail, icon: Icon }) => (
+                  <label className="connection-mode" key={value}>
+                    <input
+                      type="radio"
+                      name="connection-mode"
+                      value={value}
+                      checked={mode === value}
+                      disabled={busy}
+                      onChange={() => {
+                        setMode(value);
+                        setToken("");
+                        setError("");
+                      }}
+                    />
+                    <span className="connection-mode-content">
+                      <Icon size={21} strokeWidth={1.6} aria-hidden="true" />
+                      <span
+                        className="connection-mode-check"
+                        aria-hidden="true"
+                      >
+                        <Check size={11} strokeWidth={3} />
+                      </span>
+                      <strong>{title}</strong>
+                      <small>{detail}</small>
+                    </span>
+                  </label>
+                ))}
+              </fieldset>
+              {mode === "remote" && (
+                <div className="connection-fields">
+                  <label className="connection-field">
+                    服务器地址
+                    <input
+                      type="url"
+                      required
+                      placeholder="http://192.168.1.103:18780"
+                      autoComplete="url"
+                      value={address}
+                      disabled={busy}
+                      onChange={(event) => setAddress(event.target.value)}
+                    />
+                  </label>
+                  <label className="connection-field">
+                    登录方式
+                    <select
+                      aria-label="登录方式"
+                      value={credentialType}
+                      disabled={busy}
+                      onChange={(event) => {
+                        setCredentialType(
+                          event.target.value as "password" | "token",
+                        );
+                        setToken("");
+                        setError("");
+                        setShowToken(false);
+                      }}
+                    >
+                      <option value="password">密码</option>
+                      <option value="token">访问令牌</option>
+                    </select>
+                  </label>
+                  <small className="connection-hint">
+                    首次连接请使用访问令牌，登录后可在“连接与诊断”设置密码。
+                  </small>
+                  <label className="connection-field">
+                    <span>
+                      {credentialType === "password" ? "登录密码" : "访问令牌"}{" "}
+                      <small>
+                        {credentialType === "password"
+                          ? "在连接设置中设置"
+                          : "由服务器提供"}
+                      </small>
+                    </span>
+                    <span className="connection-secret">
+                      <input
+                        type={showToken ? "text" : "password"}
+                        required
+                        autoComplete={
+                          credentialType === "password"
+                            ? "current-password"
+                            : "off"
+                        }
+                        placeholder={
+                          credentialType === "password"
+                            ? "输入登录密码"
+                            : "粘贴访问令牌"
+                        }
+                        value={token}
+                        disabled={busy}
+                        onChange={(event) => setToken(event.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="connection-reveal"
+                        aria-label={showToken ? "隐藏登录凭据" : "显示登录凭据"}
+                        aria-pressed={showToken}
+                        onClick={() => setShowToken(!showToken)}
+                      >
+                        {showToken ? <EyeOff size={17} /> : <Eye size={17} />}
+                      </button>
+                    </span>
+                  </label>
+                </div>
+              )}
+              {mode === "local" && (
+                <div className="connection-local-note">
+                  <Laptop size={24} strokeWidth={1.5} aria-hidden="true" />
+                  <strong>
+                    {isDesktopHost() ? "在本机开启陪伴" : "连接本机开发服务"}
+                  </strong>
+                  <p>
+                    {isDesktopHost()
+                      ? "界面与后端一起运行，使用这台设备上的模型和服务配置。"
+                      : "请先启动本机后端，再进入界面。"}
+                  </p>
+                </div>
+              )}
+            </div>
+            <footer className="connection-actions">
+              {error && <p role="alert">{error}</p>}
               <button
-                type="button"
-                className="connection-back"
-                onClick={closeConnection}
+                className="connection-submit"
+                type="submit"
+                disabled={busy}
               >
-                返回当前连接
+                {busy
+                  ? "正在连接…"
+                  : mode === "remote"
+                    ? "连接并进入"
+                    : "启动并进入"}
+                {busy ? (
+                  <LoaderCircle
+                    className="connection-spinner"
+                    size={17}
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <ArrowRight size={17} aria-hidden="true" />
+                )}
               </button>
-            )}
+              <p className="connection-footnote">
+                <ShieldCheck size={14} aria-hidden="true" />
+                {mode === "local"
+                  ? "随时可以切换为远程连接"
+                  : isDesktopHost()
+                    ? "连接信息仅保存在这台设备"
+                    : "登录凭据仅保留在当前浏览器会话"}
+              </p>
+              {active && (
+                <button
+                  type="button"
+                  className="connection-back"
+                  onClick={closeConnection}
+                >
+                  返回当前连接
+                </button>
+              )}
+            </footer>
           </form>
         </div>
       )}
