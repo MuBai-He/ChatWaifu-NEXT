@@ -130,6 +130,8 @@ const receiptSchema = z.object({
   ),
 });
 
+export class KnowledgeConflictError extends Error {}
+
 export class KnowledgeClient {
   constructor(
     readonly session: string,
@@ -161,9 +163,12 @@ export class KnowledgeClient {
             { cause: error },
           );
         if (error instanceof RuntimeRequestError && error.status === 409)
-          throw new Error("资料正在同步或已在另一端更新，请刷新后重试。", {
-            cause: error,
-          });
+          throw new KnowledgeConflictError(
+            "资料正在同步或已在另一端更新，请刷新后重试。",
+            {
+              cause: error,
+            },
+          );
         throw error;
       }
     }
@@ -174,6 +179,8 @@ export class KnowledgeClient {
       headers: { "Content-Type": "application/json" },
       signal: AbortSignal.any([this.signal, AbortSignal.timeout(150_000)]),
     });
+    if (response.status === 409)
+      throw new KnowledgeConflictError("资料已在另一端更新，请刷新后核对。");
     if (!response.ok)
       throw new Error(
         response.status === 401

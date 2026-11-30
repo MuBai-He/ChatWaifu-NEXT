@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import { bootstrapRuntimeSession } from "../chat/chatSessionBootstrap";
 import { readConversationScope } from "../chat/conversationScope";
+import { SourceReference } from "./SourceReference";
+import { KnowledgeDetail } from "./KnowledgeDetail";
 import { KnowledgeCanvas } from "./KnowledgeCanvas";
 import { RelationEditor } from "./RelationEditor";
 import {
@@ -12,6 +14,7 @@ import {
   kindLabels,
   predicateLabels,
   KnowledgeClient,
+  KnowledgeConflictError,
   nodeSchema,
   recordSchema,
   stamp,
@@ -33,6 +36,21 @@ const emptyGraph: KnowledgeGraph = {
   truncated: false,
 };
 const ok = z.object({}).passthrough();
+const recordsPage = z.object({
+  items: z.array(recordSchema),
+  next_cursor: z.string().nullable().optional(),
+  policy_epoch: z.number().optional(),
+});
+const recordKinds = ["memory", "reference", "todo", "event"];
+const stateLabels: Record<string, string> = {
+  active: "有效",
+  open: "待办",
+  waiting: "等待",
+  blocked: "受阻",
+  completed: "已完成",
+  cancelled: "已取消",
+};
+
 const localTime = (ms: number | null) =>
   ms === null
     ? ""
@@ -55,7 +73,31 @@ export function KnowledgePage() {
   const [kind, setKind] = useState("");
   const [at, setAt] = useState("");
   const [center, setCenter] = useState("");
-  const [tab, setTab] = useState("map");
+  const [tab, setTab] = useState(() => {
+    const requested = new URLSearchParams(location.search).get("tab");
+    return requested &&
+      ["map", "records", "ask", "conflicts"].includes(requested)
+      ? requested
+      : "records";
+  });
+  const [recordKind, setRecordKind] = useState("");
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [hasUpdates, setHasUpdates] = useState(false);
+  const [record, setRecord] = useState<KnowledgeRecord | null>(null);
+  const [discardPrompt, setDiscardPrompt] = useState(false);
+  const discardPromptRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!discardPrompt) return;
+    discardPromptRef.current?.scrollIntoView({ block: "nearest" });
+    discardPromptRef.current?.querySelector("button")?.focus();
+  }, [discardPrompt]);
+  const originalDraft = useRef("");
+  const activeOperation = useRef(false);
+  const recordsRef = useRef(records);
+  useEffect(() => {
+    recordsRef.current = records;
+  }, [records]);
   const [node, setNode] = useState<KnowledgeNode | null>(null);
   const [edge, setEdge] = useState<KnowledgeEdge | null>(null);
   const [refs, setRefs] = useState<Citation[]>([]);
@@ -103,46 +145,93 @@ export function KnowledgePage() {
     return () => controller.abort();
   }, [embedded]);
 
-  const refresh = useCallback(async () => {
-    if (!client) return;
-    const sequence = ++refreshSeq.current;
-    const params = new URLSearchParams({ q: query, hops: "2", limit: "200" });
-    if (kind) params.set("kind", kind);
-    if (center) params.set("center", center);
-    if (at) params.set("at", String(timestamp(at)));
-    const [g, s, r, c] = await Promise.all([
-      client.request(`/graph?${params}`, graphSchema),
-      client.request("/status", statusSchema),
-      client.request(
-        `/records?q=${encodeURIComponent(query)}`,
-        z.object({ items: z.array(recordSchema) }),
-      ),
-      client.request("/conflicts", conflictsSchema),
-    ]);
-    if (sequence !== refreshSeq.current || client.signal.aborted) return;
-    if (
-      policyEpoch.current !== null &&
-      policyEpoch.current !== g.policy_epoch
-    ) {
-      ++selectSeq.current;
-      setNode(null);
-      setEdge(null);
-      setSource(null);
-      setAnswer(null);
-      setSelected([]);
-    }
-    policyEpoch.current = g.policy_epoch;
-    setGraph(g);
-    setStatus(s);
-    setRecords(r.items);
-    setConflicts(c.items);
-  }, [client, query, kind, center, at]);
+  const refresh = useCallback(
+    async (background = false) => {
+      if (!client) return;
+      const sequence = ++refreshSeq.current;
+      if (!background) setLoading(true);
+      const params = new URLSearchParams({ q: query, hops: "2", limit: "200" });
+      if (kind) params.set("kind", kind);
+      if (center) params.set("center", center);
+      if (at) params.set("at", String(timestamp(at)));
+      const recordParams = new URLSearchParams({
+        q: query,
+        collection: "true",
+        limit: "100",
+      });
+      if (recordKind) recordParams.set("kind", recordKind);
+      const [g, s, r, c] = await Promise.all([
+        tab === "map"
+          ? client.request(`/graph?${params}`, graphSchema)
+          : Promise.resolve(null),
+        client.request("/status", statusSchema),
+        tab === "records"
+          ? client.request(`/records?${recordParams}`, recordsPage)
+          : Promise.resolve(null),
+        client.request("/conflicts", conflictsSchema),
+      ]);
+      if (sequence !== refreshSeq.current || client.signal.aborted) return;
+      if (
+        policyEpoch.current !== null &&
+        policyEpoch.current !== s.policy_epoch
+      ) {
+        ++selectSeq.current;
+        setNode(null);
+        setEdge(null);
+        setSource(null);
+        setAnswer(null);
+        setSelected([]);
+        setDraft(null);
+        setRecord(null);
+        setRecords([]);
+        setNextCursor(null);
+        background = false;
+      }
+      if (
+        (g && g.policy_epoch !== s.policy_epoch) ||
+        (r?.policy_epoch !== undefined && r.policy_epoch !== s.policy_epoch)
+      ) {
+        setGraph(emptyGraph);
+        setRecords([]);
+        setNode(null);
+        setEdge(null);
+        setSource(null);
+        setDraft(null);
+        setRecord(null);
+        setAnswer(null);
+        setSelected([]);
+        setNextCursor(null);
+        throw new Error("资料权限已更新，请刷新后继续。");
+      }
+      policyEpoch.current = s.policy_epoch;
+      if (g) setGraph(g);
+      setStatus(s);
+      if (r) {
+        if (background) {
+          const current = recordsRef.current.slice(0, r.items.length);
+          if (JSON.stringify(current) !== JSON.stringify(r.items))
+            setHasUpdates(true);
+        } else {
+          setRecords(r.items);
+          setNextCursor(r.next_cursor ?? null);
+          setHasUpdates(false);
+        }
+      }
+      setLoading(false);
+      setError("");
+      setConflicts(c.items);
+    },
+    [client, query, kind, center, at, recordKind, tab],
+  );
 
   useEffect(() => {
+    ++refreshSeq.current;
     const timer = setTimeout(() => {
       void refresh().catch((e: unknown) => {
-        if (!client?.signal.aborted)
+        if (!client?.signal.aborted) {
+          setLoading(false);
           setError(e instanceof Error ? e.message : "加载失败");
+        }
       });
     }, 250);
     return () => {
@@ -154,7 +243,7 @@ export function KnowledgePage() {
     if (!client) return;
     const timer = setInterval(() => {
       if (document.hidden || busy) return;
-      void refresh().catch((e: unknown) => {
+      void refresh(true).catch((e: unknown) => {
         if (!client.signal.aborted)
           setError(e instanceof Error ? e.message : "同步状态暂不可用");
       });
@@ -163,7 +252,8 @@ export function KnowledgePage() {
   }, [client, refresh, busy]);
 
   async function run(action: () => Promise<void>) {
-    if (busy) return;
+    if (activeOperation.current) return;
+    activeOperation.current = true;
     setBusy(true);
     setError("");
     setNotice("");
@@ -173,6 +263,7 @@ export function KnowledgePage() {
       if (!client?.signal.aborted)
         setError(e instanceof Error ? e.message : "操作未完成");
     } finally {
+      activeOperation.current = false;
       if (!client?.signal.aborted) setBusy(false);
     }
   }
@@ -189,6 +280,7 @@ export function KnowledgePage() {
     if (!client) return;
     setSource(null);
     setDraft(null);
+    setRecord(null);
     const current = ++selectSeq.current;
     if (isEdge) {
       const found = graph.edges.find((e) => e.relation_id === id) ?? null;
@@ -208,15 +300,17 @@ export function KnowledgePage() {
     setEdge(null);
   }
   const sourceButtons = (citations: Citation[]) =>
+    client &&
     citations.map((ref) => (
-      <button
-        type="button"
-        className="km-source-link"
+      <SourceReference
         key={`${ref.record_id}:${ref.revision}`}
-        onClick={() => void run(() => openSource(ref))}
-      >
-        查看原文 · 版本 {ref.revision}
-      </button>
+        client={client}
+        citation={ref}
+        onOpen={(item) => {
+          ++selectSeq.current;
+          setSource(item);
+        }}
+      />
     ));
   async function saveDraft() {
     if (!client || !draft || !status) return;
@@ -226,7 +320,6 @@ export function KnowledgePage() {
       device.current,
       editOperation.current,
     );
-    await refresh();
     // Conflict receipts are successful HTTP responses, but do not mean the edit was accepted.
     const outcome = receipt.receipts.find(
       (r) => r.operation_id === editOperation.current,
@@ -235,14 +328,111 @@ export function KnowledgePage() {
       setNotice("另一端也修改了这项内容，双方版本已保留。请在冲突页核对。");
       setTab("conflicts");
       setDraft(null);
+      setRecord(null);
+      await refresh();
     } else if (outcome === "accepted") {
       setNotice("已保存。手机同步后会更新本地提醒。");
+      const saved = await client.request(
+        `/records/${encodeURIComponent(draft.record_id)}`,
+        recordSchema,
+      );
+      setRecords((items) =>
+        items.map((item) =>
+          item.record_id === saved.record_id ? saved : item,
+        ),
+      );
+      setRecord(null);
       setDraft(null);
     } else throw new Error("这项修改未被接受，请刷新后核对状态。");
     editOperation.current = crypto.randomUUID();
   }
 
-  const detailRecord = source ?? draft;
+  const dateField = (field: "due_at" | "starts_at" | "ends_at" | "remind_at") =>
+    draft && (
+      <label key={field}>
+        {
+          {
+            due_at: "截止时间",
+            starts_at: "开始时间",
+            ends_at: "结束时间",
+            remind_at: "提醒时间",
+          }[field]
+        }
+        <input
+          disabled={busy}
+          type="datetime-local"
+          value={localTime(draft[field])}
+          onChange={(e) => {
+            editOperation.current = crypto.randomUUID();
+            setDraft({
+              ...draft,
+              [field]: timestamp(e.target.value),
+            });
+          }}
+        />
+      </label>
+    );
+
+  function closeDetail() {
+    if (activeOperation.current) return;
+    if (draft && JSON.stringify(draft) !== originalDraft.current) {
+      setDiscardPrompt(true);
+      return;
+    }
+    ++selectSeq.current;
+    setNode(null);
+    setEdge(null);
+    setSource(null);
+    setDraft(null);
+    setRecord(null);
+    setDiscardPrompt(false);
+  }
+  function editRecord(item: KnowledgeRecord) {
+    originalDraft.current = JSON.stringify(item);
+    editOperation.current = crypto.randomUUID();
+    setDraft(item);
+  }
+  async function loadMore() {
+    if (!client || !nextCursor) return;
+    const sequence = refreshSeq.current;
+    const params = new URLSearchParams({
+      q: query,
+      collection: "true",
+      limit: "100",
+      cursor: nextCursor,
+    });
+    if (recordKind) params.set("kind", recordKind);
+    let result: z.infer<typeof recordsPage>;
+    try {
+      result = await client.request(`/records?${params}`, recordsPage);
+    } catch (error) {
+      if (sequence !== refreshSeq.current) return;
+      if (error instanceof KnowledgeConflictError) {
+        setRecords([]);
+        setNextCursor(null);
+        setNode(null);
+        setEdge(null);
+        setSource(null);
+        setDraft(null);
+        setRecord(null);
+        setAnswer(null);
+        setSelected([]);
+        await refresh();
+        return;
+      }
+      throw error;
+    }
+    if (sequence !== refreshSeq.current) return;
+    setRecords((items) => [
+      ...items,
+      ...result.items.filter(
+        (item) => !items.some((old) => old.record_id === item.record_id),
+      ),
+    ]);
+    setNextCursor(result.next_cursor ?? null);
+  }
+
+  const detailRecord = source ?? draft ?? record;
   const possibleDuplicates =
     node?.kind === "person"
       ? graph.nodes.filter(
@@ -270,6 +460,7 @@ export function KnowledgePage() {
     } else throw new Error("遗忘未被接受，请刷新后重试。");
     setSource(null);
     setDraft(null);
+    setRecord(null);
     setNode(null);
     setEdge(null);
     await refresh();
@@ -277,51 +468,59 @@ export function KnowledgePage() {
 
   return (
     <main className="knowledge-page">
-      <header className="km-header">
+      <header className={`km-header${embedded ? " km-header-embedded" : ""}`}>
         <div>
           <span className="km-eyebrow">宁宁 · 个人资料</span>
-          <h1>知识地图</h1>
+          <h1>个人资料</h1>
           <p>把人物、项目与约定连起来，每个结论都能回到原文。</p>
         </div>
         {!embedded && <a href="/settings/knowledge">返回设置</a>}
       </header>
-      <div className="km-status" aria-live="polite">
-        <span>
-          已同步 <strong>{status?.records ?? "—"}</strong> 条
-        </span>
-        <span>
-          索引完成{" "}
-          <strong>{status?.indexed_records ?? status?.index.done ?? 0}</strong>
-        </span>
-        <span>
-          处理中{" "}
-          <strong>
-            {(status?.index.pending ?? 0) + (status?.index.leased ?? 0)}
-          </strong>
-        </span>
-        {!!status?.index.failed && (
-          <button
-            disabled={busy}
-            onClick={() =>
-              void run(async () => {
-                if (!client) return;
-                await client.request("/index/retry", ok, {
-                  session_id: client.session,
-                });
-                await refresh();
-              })
-            }
-          >
-            重试失败批次 ({status.index.failed})
+      <details className="km-sync">
+        <summary>
+          同步与处理状态{status?.index.failed ? " · 需要重试" : ""}
+        </summary>
+        <div className="km-status">
+          <span>
+            已同步 <strong>{status?.records ?? "—"}</strong> 条
+          </span>
+          <span>
+            索引完成{" "}
+            <strong>
+              {status?.indexed_records ?? status?.index.done ?? 0}
+            </strong>
+          </span>
+          <span>
+            处理中{" "}
+            <strong>
+              {(status?.index.pending ?? 0) + (status?.index.leased ?? 0)}
+            </strong>
+          </span>
+          {!!status?.index.failed && (
+            <button
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  if (!client) return;
+                  await client.request("/index/retry", ok, {
+                    session_id: client.session,
+                  });
+                  await refresh();
+                })
+              }
+            >
+              重试失败批次 ({status.index.failed})
+            </button>
+          )}
+          <button disabled={busy || !client} onClick={() => void run(refresh)}>
+            刷新
           </button>
-        )}
-        <button disabled={busy || !client} onClick={() => void run(refresh)}>
-          刷新
-        </button>
-      </div>
+        </div>
+      </details>
       {error && (
         <div className="km-alert" role="alert">
-          {error}
+          {error}{" "}
+          <button onClick={() => void run(() => refresh())}>重试</button>
         </div>
       )}
       {notice && (
@@ -331,8 +530,8 @@ export function KnowledgePage() {
       )}
       <nav className="km-tabs" aria-label="知识地图栏目">
         {[
-          ["map", "关系地图"],
           ["records", "记忆与事项"],
+          ["map", "关系地图"],
           ["ask", "问宁宁"],
           [
             "conflicts",
@@ -342,7 +541,13 @@ export function KnowledgePage() {
           <button
             key={id}
             aria-current={tab === id ? "page" : undefined}
-            onClick={() => setTab(id)}
+            disabled={busy}
+            onClick={() => {
+              setTab(id);
+              const url = new URL(location.href);
+              url.searchParams.set("tab", id);
+              history.replaceState(null, "", url);
+            }}
           >
             {label}
           </button>
@@ -353,9 +558,15 @@ export function KnowledgePage() {
           <label>
             搜索
             <input
-              placeholder="人物、项目或关键词"
+              placeholder={
+                tab === "map" ? "人物、项目或关键词" : "搜索标题或内容"
+              }
               value={query}
               onChange={(e) => {
+                ++refreshSeq.current;
+                setLoading(true);
+                setRecords([]);
+                setNextCursor(null);
                 setQuery(e.target.value);
                 setCenter("");
               }}
@@ -363,26 +574,44 @@ export function KnowledgePage() {
           </label>
           <label>
             类型
-            <select value={kind} onChange={(e) => setKind(e.target.value)}>
+            <select
+              aria-label={tab === "map" ? "实体类型" : "资料类型"}
+              value={tab === "map" ? kind : recordKind}
+              onChange={(e) => {
+                ++refreshSeq.current;
+                setLoading(true);
+                if (tab === "map") setKind(e.target.value);
+                else {
+                  setRecordKind(e.target.value);
+                  setRecords([]);
+                  setNextCursor(null);
+                }
+              }}
+            >
               <option value="">全部类型</option>
-              {Object.entries(kindLabels).map(([id, label]) => (
-                <option value={id} key={id}>
-                  {label}
-                </option>
-              ))}
+              {Object.entries(kindLabels)
+                .filter(([id]) => tab === "map" || recordKinds.includes(id))
+                .map(([id, label]) => (
+                  <option value={id} key={id}>
+                    {label}
+                  </option>
+                ))}
             </select>
           </label>
           {tab === "map" && (
-            <label>
-              查看当时的关系
-              <input
-                type="datetime-local"
-                value={at}
-                onChange={(e) => setAt(e.target.value)}
-              />
-            </label>
+            <details className="km-advanced">
+              <summary>历史关系</summary>
+              <label>
+                查看当时的关系
+                <input
+                  type="datetime-local"
+                  value={at}
+                  onChange={(e) => setAt(e.target.value)}
+                />
+              </label>
+            </details>
           )}
-          {(center || at) && (
+          {tab === "map" && (center || at) && (
             <button
               onClick={() => {
                 setCenter("");
@@ -520,52 +749,110 @@ export function KnowledgePage() {
         </>
       )}
       {tab === "records" && (
-        <section className="km-record-grid" aria-label="记忆与事项">
-          {records
-            .filter((r) => r.kind !== "source" && (!kind || r.kind === kind))
-            .map((r) => (
-              <article key={r.record_id}>
+        <section
+          className="km-record-grid"
+          aria-label="记忆与事项"
+          aria-busy={loading}
+        >
+          {hasUpdates && (
+            <div className="km-notice" role="status">
+              有资料更新{" "}
+              <button onClick={() => void run(() => refresh())}>
+                更新列表
+              </button>
+            </div>
+          )}
+          {loading && !records.length && <p role="status">正在加载资料…</p>}
+          {records.map((item) => (
+            <article key={item.record_id}>
+              <div className="km-record-heading">
+                <button
+                  className="km-record-title"
+                  onClick={() => {
+                    setRecord(item);
+                    setDraft(null);
+                    setSource(null);
+                    setNode(null);
+                    setEdge(null);
+                  }}
+                >
+                  {item.title}
+                </button>
                 <span className="km-badge">
-                  {kindLabels[r.kind]} · {r.confirmed ? "已确认" : "待确认"}
+                  {kindLabels[item.kind]} ·{" "}
+                  {item.confirmed ? "已确认" : "待确认"}
                 </span>
-                <h2>{r.title}</h2>
-                {r.origin.source_type === "formal_memory" && (
-                  <small>来自宁宁长期记忆，请在原有记忆设置中修改。</small>
-                )}
-                <p>{r.text}</p>
-                <small>
-                  {{
-                    active: "有效",
-                    open: "待办",
-                    waiting: "等待",
-                    blocked: "受阻",
-                    completed: "已完成",
-                    cancelled: "已取消",
-                  }[r.state] ?? r.state}{" "}
-                  · 版本 {r.revision}
-                  {r.sync?.applied_devices
-                    ? " · 手机已应用"
-                    : " · 等待手机同步"}
-                </small>
-                <div className="km-actions">
+              </div>
+              {(item.starts_at || item.due_at) && (
+                <p className="km-record-time">
+                  {item.kind === "event" ? "开始" : "截止"} ·{" "}
+                  {stamp(item.kind === "event" ? item.starts_at : item.due_at)}
+                </p>
+              )}
+              <p className="km-record-preview">{item.text}</p>
+              <small>
+                {stateLabels[item.state] ?? item.state} ·{" "}
+                {item.source_refs.length} 条来源 ·{" "}
+                {item.sync?.applied_devices ? "手机已应用" : "等待手机同步"}
+              </small>
+              <div className="km-actions">
+                <button
+                  disabled={item.origin.source_type === "formal_memory"}
+                  onClick={() => {
+                    setRecord(item);
+                    editRecord(item);
+                    setSource(null);
+                    setNode(null);
+                    setEdge(null);
+                  }}
+                >
+                  编辑
+                </button>
+                {!!item.source_refs.length && (
                   <button
-                    disabled={r.origin.source_type === "formal_memory"}
                     onClick={() => {
-                      editOperation.current = crypto.randomUUID();
-                      setDraft(r);
+                      setRecord(item);
+                      setDraft(null);
                       setSource(null);
                       setNode(null);
                       setEdge(null);
                     }}
                   >
-                    编辑
+                    查看出处（{item.source_refs.length}）
                   </button>
-                  {sourceButtons(r.source_refs)}
-                </div>
-              </article>
-            ))}
-          {!records.some((r) => r.kind !== "source") && (
-            <p>手机确认后的记忆、事项和日程会出现在这里。</p>
+                )}
+              </div>
+            </article>
+          ))}
+          {!loading && !error && !records.length && (
+            <div className="km-notice">
+              <p>
+                {query || recordKind
+                  ? "没有符合条件的资料。"
+                  : "确认后的记忆、资料和事项会出现在这里。"}
+              </p>
+              {(query || recordKind) && (
+                <button
+                  onClick={() => {
+                    ++refreshSeq.current;
+                    setLoading(true);
+                    setNextCursor(null);
+                    setQuery("");
+                    setRecordKind("");
+                  }}
+                >
+                  清除筛选
+                </button>
+              )}
+            </div>
+          )}
+          {nextCursor && (
+            <button
+              disabled={busy || loading}
+              onClick={() => void run(loadMore)}
+            >
+              加载更多
+            </button>
           )}
         </section>
       )}
@@ -585,7 +872,7 @@ export function KnowledgePage() {
                     question,
                     hops: 2,
                     answer: true,
-                    at: timestamp(at),
+                    at: null,
                   }),
                 );
               });
@@ -686,20 +973,64 @@ export function KnowledgePage() {
           ))}
         </section>
       )}
-      {(node || edge || source || draft) && (
-        <aside className="km-detail" aria-label="详情">
-          <button
-            className="km-close"
-            onClick={() => {
-              ++selectSeq.current;
-              setNode(null);
-              setEdge(null);
-              setSource(null);
-              setDraft(null);
-            }}
-          >
+      {(node || edge || source || draft || record) && (
+        <KnowledgeDetail
+          onClose={closeDetail}
+          footer={
+            source ? null : draft ? (
+              <button
+                disabled={busy || !draft.title.trim()}
+                onClick={() => void run(saveDraft)}
+              >
+                {busy ? "正在保存…" : "保存修改"}
+              </button>
+            ) : record && record.origin.source_type !== "formal_memory" ? (
+              <button onClick={() => editRecord(record)}>编辑内容</button>
+            ) : null
+          }
+        >
+          <button className="km-close" disabled={busy} onClick={closeDetail}>
             关闭详情 ×
           </button>
+          {error && (
+            <p role="alert" className="km-alert">
+              {error}
+            </p>
+          )}
+          {notice && (
+            <p role="status" className="km-notice">
+              {notice}
+            </p>
+          )}
+          {discardPrompt && (
+            <div ref={discardPromptRef} className="km-notice" role="alert">
+              <p>修改尚未保存。</p>
+              <button onClick={() => setDiscardPrompt(false)}>继续编辑</button>
+              <button
+                onClick={() => {
+                  setDraft(null);
+                  setRecord(null);
+                  setSource(null);
+                  setNode(null);
+                  setEdge(null);
+                  setDiscardPrompt(false);
+                  ++selectSeq.current;
+                }}
+              >
+                放弃修改
+              </button>
+            </div>
+          )}
+          {source && (record || draft || node || edge) && (
+            <button
+              onClick={() => {
+                ++selectSeq.current;
+                setSource(null);
+              }}
+            >
+              返回详情
+            </button>
+          )}
           {source ? (
             <>
               <span className="km-badge">
@@ -729,6 +1060,7 @@ export function KnowledgePage() {
               <label>
                 标题
                 <input
+                  disabled={busy}
                   value={draft.title}
                   onChange={(e) => {
                     editOperation.current = crypto.randomUUID();
@@ -739,6 +1071,7 @@ export function KnowledgePage() {
               <label>
                 内容
                 <textarea
+                  disabled={busy}
                   value={draft.text}
                   onChange={(e) => {
                     editOperation.current = crypto.randomUUID();
@@ -749,6 +1082,7 @@ export function KnowledgePage() {
               <label>
                 状态
                 <select
+                  disabled={busy}
                   value={draft.state}
                   onChange={(e) => {
                     editOperation.current = crypto.randomUUID();
@@ -769,31 +1103,54 @@ export function KnowledgePage() {
                   ))}
                 </select>
               </label>
-              {(["due_at", "starts_at", "ends_at", "remind_at"] as const).map(
-                (field, i) => (
-                  <label key={field}>
-                    {["截止时间", "开始时间", "结束时间", "提醒时间"][i]}
-                    <input
-                      type="datetime-local"
-                      value={localTime(draft[field])}
-                      onChange={(e) => {
-                        editOperation.current = crypto.randomUUID();
-                        setDraft({
-                          ...draft,
-                          [field]: timestamp(e.target.value),
-                        });
-                      }}
-                    />
-                  </label>
-                ),
+              {draft.kind === "todo" && dateField("due_at")}
+              {draft.kind === "event" && (
+                <>
+                  {dateField("starts_at")}
+                  {dateField("ends_at")}
+                </>
               )}
-              <small>时间按当前设备时区显示。手机同步后才会更新提醒。</small>
-              <button
-                disabled={busy || !draft.title.trim()}
-                onClick={() => void run(saveDraft)}
-              >
-                保存修改
-              </button>
+              <h3>来源证据</h3>
+              {sourceButtons(draft.source_refs)}
+              <details>
+                <summary>更多时间与提醒</summary>
+                {(["due_at", "starts_at", "ends_at", "remind_at"] as const)
+                  .filter((field) =>
+                    draft.kind === "event"
+                      ? field !== "starts_at" && field !== "ends_at"
+                      : draft.kind === "todo"
+                        ? field !== "due_at"
+                        : draft[field] !== null,
+                  )
+                  .map(dateField)}
+                <small>时间按当前设备时区显示。手机同步后才会更新提醒。</small>
+              </details>
+            </>
+          ) : record ? (
+            <>
+              <span className="km-badge">
+                {kindLabels[record.kind]} ·{" "}
+                {stateLabels[record.state] ?? record.state}
+              </span>
+              <h2>{record.title}</h2>
+              <p className="km-full-text">{record.text}</p>
+              {(["due_at", "starts_at", "ends_at", "remind_at"] as const).map(
+                (field, i) =>
+                  record[field] !== null && (
+                    <p key={field}>
+                      {["截止", "开始", "结束", "提醒"][i]}：
+                      {stamp(record[field])}
+                    </p>
+                  ),
+              )}
+              <h3>来源证据</h3>
+              {sourceButtons(record.source_refs)}
+              <small>
+                版本 {record.revision} · {stamp(record.updated_at)}
+              </small>
+              {record.origin.source_type === "formal_memory" ? (
+                <p>来自宁宁长期记忆，请在原有记忆设置中修改。</p>
+              ) : null}
             </>
           ) : (
             <>
@@ -938,7 +1295,7 @@ export function KnowledgePage() {
                 </button>
               </details>
             )}
-        </aside>
+        </KnowledgeDetail>
       )}
     </main>
   );

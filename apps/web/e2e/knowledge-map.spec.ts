@@ -84,7 +84,17 @@ async function fixture(page: Page, conflict = false) {
         index: { done: 2 },
         devices: [],
       };
-    if (path === "/records") response = { items: [item] };
+    if (path === "/records")
+      response = {
+        items: [item].filter(
+          (entry) =>
+            (!url.searchParams.get("kind") ||
+              url.searchParams.get("kind") === entry.kind) &&
+            (!url.searchParams.get("q") ||
+              (entry.title + entry.text).includes(url.searchParams.get("q")!)),
+        ),
+        next_cursor: null,
+      };
     if (path.startsWith("/records/"))
       response = path.endsWith("work%3Afixture") ? item : source;
     if (path === "/conflicts") response = { items: [] };
@@ -126,10 +136,7 @@ async function fixture(page: Page, conflict = false) {
       };
     await route.fulfill({ json: response });
   });
-  await page.goto(`/knowledge?embedded=1&session_id=${session}`);
-  await expect(
-    page.getByRole("button", { name: "刷新", exact: true }),
-  ).toBeEnabled();
+  await page.goto(`/knowledge?embedded=1&tab=map&session_id=${session}`);
   await expect(page.getByText("节点列表与合并（2）")).toBeVisible();
   return events;
 }
@@ -225,4 +232,133 @@ test("human relation correction has explicit confirmation and an expected versio
   };
   expect(request.expected_revision).toBe(1);
   expect(request.description).toBe("小林协助青禾项目设计稿");
+});
+
+test("content-first browsing preserves drafts through sources and returns keyboard focus", async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 393, height: 852 });
+  await fixture(page);
+  await page.goto(`/knowledge?embedded=1&session_id=${session}`);
+  await expect(
+    page.getByRole("button", { name: "青禾项目评审", exact: true }),
+  ).toBeVisible();
+  await page.screenshot({
+    path: info.outputPath("knowledge-mobile-records.png"),
+    fullPage: true,
+  });
+  await page.getByRole("button", { name: "编辑", exact: true }).click();
+  const drawer = page.getByRole("dialog", { name: "详情", exact: true });
+  await expect(drawer).toBeVisible();
+  await expect(drawer.locator(".km-source-preview")).toContainText(
+    "评审由周四改到周五",
+  );
+  expect(await page.evaluate(() => "fixtureExecuted" in window)).toBe(false);
+  await expect(
+    drawer.getByRole("button", { name: "保存修改" }),
+  ).toBeInViewport();
+  await page.setViewportSize({ width: 393, height: 500 });
+  await expect
+    .poll(() =>
+      drawer
+        .getByRole("button", { name: "保存修改" })
+        .evaluate((button) =>
+          Math.abs(window.innerHeight - button.getBoundingClientRect().bottom),
+        ),
+    )
+    .toBeLessThan(40);
+  await page.setViewportSize({ width: 393, height: 852 });
+  await page.screenshot({
+    path: info.outputPath("knowledge-mobile-editor.png"),
+    fullPage: true,
+  });
+  await expect(
+    drawer.getByRole("button", { name: "关闭详情 ×" }),
+  ).toBeFocused();
+  await page.getByLabel("标题", { exact: true }).fill("尚未保存的修改");
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "继续编辑" }).click();
+  await expect(page.getByLabel("标题", { exact: true })).toHaveValue(
+    "尚未保存的修改",
+  );
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "放弃修改" }).click();
+  await expect(drawer).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "编辑", exact: true }),
+  ).toBeFocused();
+  await page.getByRole("button", { name: "青禾项目评审", exact: true }).click();
+  await expect
+    .poll(() =>
+      drawer
+        .getByRole("button", { name: "编辑内容" })
+        .evaluate((button) =>
+          Math.abs(window.innerHeight - button.getBoundingClientRect().bottom),
+        ),
+    )
+    .toBeLessThan(40);
+  await drawer.getByRole("button", { name: "查看原文 · 版本 1" }).click();
+  await expect(drawer.locator("pre")).toContainText("周四改到周五");
+  await drawer.getByRole("button", { name: "返回详情" }).click();
+  await expect(
+    drawer.getByRole("heading", { name: "青禾项目评审" }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page
+    .getByRole("combobox", { name: "资料类型" })
+    .selectOption("reference");
+  await expect(page.getByText("没有符合条件的资料。")).toBeVisible();
+  await page.getByRole("button", { name: "清除筛选" }).click();
+  await expect(
+    page.getByRole("button", { name: "青禾项目评审", exact: true }),
+  ).toBeVisible();
+});
+
+test("historical map filters do not silently constrain current questions", async ({
+  page,
+}) => {
+  const events = await fixture(page);
+  await page.getByText("历史关系", { exact: true }).click();
+  await page.getByLabel("查看当时的关系").fill("2026-10-01T12:00");
+  await page.getByRole("button", { name: "问宁宁", exact: true }).click();
+  await page.getByLabel("想了解什么").fill("当前评审时间？");
+  await page.getByRole("button", { name: "检索并回答" }).click();
+  await expect(page.getByText("含待核实信息")).toBeVisible();
+  expect(
+    (events.find((event) => event.path === "/query")?.body as { at: unknown })
+      .at,
+  ).toBeNull();
+});
+
+test("collection paging appends once and restarts after a policy change", async ({
+  page,
+}) => {
+  await fixture(page);
+  let invalidated = false;
+  await page.route("**/v1/knowledge/records?**", async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    expect(params.get("collection")).toBe("true");
+    if (params.get("cursor")) {
+      invalidated = true;
+      await route.fulfill({
+        status: 409,
+        json: { detail: "records_policy_changed" },
+      });
+    } else {
+      await route.fulfill({
+        json: {
+          items: invalidated ? [] : [item],
+          next_cursor: invalidated ? null : "next-page",
+        },
+      });
+    }
+  });
+  await page.getByRole("button", { name: "记忆与事项", exact: true }).click();
+  await page.getByRole("button", { name: "加载更多" }).click();
+  await expect(
+    page.getByRole("button", { name: "青禾项目评审", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByText("确认后的记忆、资料和事项会出现在这里。"),
+  ).toBeVisible();
 });

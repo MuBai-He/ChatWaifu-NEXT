@@ -325,3 +325,56 @@ def test_clients_cannot_forge_formal_memory_origin(sync: SyncFixture) -> None:
     )
     assert push(candidate).status_code == 403
     assert c.get("/v1/knowledge/status", params={"session_id": session}).json()["records"] == 0
+
+
+def test_collection_filters_before_paging_and_cursor_is_scope_bound(sync: SyncFixture) -> None:
+    c, session, _device, push = sync
+    # Memories are older than more than a page of source records.
+    for i in range(3):
+        assert (
+            push(
+                mutation(f"memory:{i}", kind="memory", title=f"确认资料 {i}", confirmed=True)
+            ).status_code
+            == 200
+        )
+    for start in (0, 100):
+        assert (
+            push(*(mutation(f"source:{i}") for i in range(start, start + 100))).status_code == 200
+        )
+    params = {"session_id": session, "collection": True, "limit": 2}
+    first = c.get("/v1/knowledge/records", params=params).json()
+    assert len(first["items"]) == 2
+    assert all(item["kind"] == "memory" for item in first["items"])
+    assert first["next_cursor"]
+    second = c.get(
+        "/v1/knowledge/records", params={**params, "cursor": first["next_cursor"]}
+    ).json()
+    assert len(second["items"]) == 1 and second["next_cursor"] is None
+    assert len({item["record_id"] for item in first["items"] + second["items"]}) == 3
+    assert (
+        c.get(
+            "/v1/knowledge/records",
+            params={**params, "kind": "todo", "cursor": first["next_cursor"]},
+        ).status_code
+        == 400
+    )
+    assert (
+        push(
+            policies=[
+                {
+                    "operation_id": str(uuid4()),
+                    "room_id": "room:one",
+                    "expected_revision": 0,
+                    "excluded": True,
+                }
+            ]
+        ).status_code
+        == 200
+    )
+    assert (
+        c.get(
+            "/v1/knowledge/records", params={**params, "cursor": first["next_cursor"]}
+        ).status_code
+        == 409
+    )
+    assert c.get("/v1/knowledge/records", params=params).json()["items"] == []
