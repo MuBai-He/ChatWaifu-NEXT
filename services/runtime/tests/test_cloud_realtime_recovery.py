@@ -224,6 +224,7 @@ async def test_production_path_eof_teardown_and_loopback_reconnect_restoration(
 
             async def ready_factory(session_id: UUID) -> CloudRealtimeMediaBridge:
                 bridge = await original_factory(session_id)
+                assert isinstance(bridge, CloudRealtimeMediaBridge)
                 first_bridge_ready.set()
                 return bridge
 
@@ -935,7 +936,7 @@ async def test_egress_gateway_policy_enforcement_and_receipt_audit() -> None:
     )
 
     cloud_sess = await gateway_ask.open_session(
-        backend,
+        cast(CloudRealtimeBackend, backend),
         intent,
         conversation_history=[history_turn],
     )
