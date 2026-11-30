@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -11,8 +12,15 @@ import * as runtimeClient from "../chat/runtimeClient";
 import type {
   TtsConfigurationRegistration,
   TtsConfigurationSnapshot,
+  TtsProviderSnapshot,
 } from "../chat/types";
 import { TtsConfigurationPanel } from "./TtsConfigurationPanel";
+import { VoiceSettingsSection } from "../settings/VoiceSettingsSection";
+import type { CommonSettingsContext } from "../settings/SettingsRuntimeContext";
+
+vi.mock("../chat/RealtimeConfigurationPanel", () => ({
+  RealtimeConfigurationPanel: () => null,
+}));
 
 vi.mock("../chat/runtimeClient", () => ({
   getTtsConfiguration: vi.fn(),
@@ -53,7 +61,7 @@ describe("TtsConfigurationPanel", () => {
       await screen.findByRole("region", { name: "TTS Provider 设置" }),
     ).toBeTruthy();
     expect(screen.getAllByText("Cloud Beta Voice").length).toBeGreaterThan(0);
-    expect(screen.getByText("基础情绪指令")).toBeTruthy();
+    expect(await screen.findByText("基础情绪指令")).toBeTruthy();
 
     fireEvent.change(screen.getByRole("combobox", { name: "TTS 配置入口" }), {
       target: { value: "cloud_alpha_voice" },
@@ -98,7 +106,197 @@ describe("TtsConfigurationPanel", () => {
       .calls[0]?.[1];
     expect(payload).not.toHaveProperty("clear_api_key");
   });
+
+  it("does not fall back to a cloud form when the selected voice has no configuration", async () => {
+    render(
+      <TtsConfigurationPanel
+        preferredProviderId="local_voice"
+        onSaved={vi.fn()}
+      />,
+    );
+    await waitFor(() =>
+      expect(runtimeClient.getTtsConfigurationRegistrations).toHaveBeenCalled(),
+    );
+    expect(
+      screen.queryByRole("region", { name: "TTS Provider 设置" }),
+    ).toBeNull();
+    expect(runtimeClient.getTtsConfiguration).not.toHaveBeenCalled();
+  });
+
+  it("opens an unavailable configurable voice without switching playback and clears its draft on departure", async () => {
+    const context = voiceContext();
+    render(<VoiceSettingsSection context={context} />);
+    const choice = await screen.findByRole("option", { name: "Cloud Suite" });
+    await waitFor(() => expect(choice).toHaveProperty("disabled", false));
+    expect(
+      screen.queryByRole("region", { name: "TTS Provider 设置" }),
+    ).toBeNull();
+    fireEvent.change(screen.getByRole("combobox", { name: "选择角色语音" }), {
+      target: { value: "tts-provider-group:cloud_suite" },
+    });
+    expect(await screen.findByText("基础情绪指令")).toBeTruthy();
+    expect(context.voice.changeTtsProvider).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "使用此语音" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    fireEvent.change(screen.getByLabelText("Access Token"), {
+      target: { value: "synthetic-draft-must-clear" },
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "选择角色语音" }), {
+      target: { value: "local_voice" },
+    });
+    expect(
+      screen.queryByRole("region", { name: "TTS Provider 设置" }),
+    ).toBeNull();
+    fireEvent.change(screen.getByRole("combobox", { name: "选择角色语音" }), {
+      target: { value: "tts-provider-group:cloud_suite" },
+    });
+    expect(await screen.findByLabelText("Access Token")).toHaveProperty(
+      "value",
+      "",
+    );
+    expect(context.voice.changeTtsProvider).not.toHaveBeenCalled();
+  });
+
+  it("does not reopen a configuration after a late read of a departed voice", async () => {
+    let complete!: (value: TtsConfigurationSnapshot) => void;
+    vi.mocked(runtimeClient.getTtsConfiguration).mockReturnValue(
+      new Promise((resolve) => {
+        complete = resolve;
+      }),
+    );
+    render(<VoiceSettingsSection context={voiceContext()} />);
+    const choice = await screen.findByRole("option", { name: "Cloud Suite" });
+    await waitFor(() => expect(choice).toHaveProperty("disabled", false));
+    fireEvent.change(screen.getByRole("combobox", { name: "选择角色语音" }), {
+      target: { value: "tts-provider-group:cloud_suite" },
+    });
+    await waitFor(() =>
+      expect(runtimeClient.getTtsConfiguration).toHaveBeenCalledWith(
+        "cloud_beta_voice",
+      ),
+    );
+    fireEvent.change(screen.getByRole("combobox", { name: "选择角色语音" }), {
+      target: { value: "local_voice" },
+    });
+    await act(async () => {
+      complete(configuration("cloud_beta_voice"));
+      await Promise.resolve();
+    });
+    expect(
+      screen.queryByRole("region", { name: "TTS Provider 设置" }),
+    ).toBeNull();
+  });
+
+  it("activates the pending voice only after configuration becomes available and the user chooses it", async () => {
+    const context = voiceContext();
+    const rendered = render(<VoiceSettingsSection context={context} />);
+    const option = await screen.findByRole("option", { name: "Cloud Suite" });
+    await waitFor(() => expect(option).toHaveProperty("disabled", false));
+    fireEvent.change(screen.getByRole("combobox", { name: "选择角色语音" }), {
+      target: { value: "tts-provider-group:cloud_suite" },
+    });
+    await screen.findByLabelText("Access Token");
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() =>
+      expect(context.voice.refreshTtsProviders).toHaveBeenCalled(),
+    );
+    expect(context.voice.changeTtsProvider).not.toHaveBeenCalled();
+    rendered.rerender(
+      <VoiceSettingsSection
+        context={{
+          ...context,
+          voice: {
+            ...context.voice,
+            ttsProviders: context.voice.ttsProviders.map((provider) =>
+              provider.provider_id === "cloud_beta_voice"
+                ? { ...provider, status: "ready" }
+                : provider,
+            ),
+          },
+        }}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "使用此语音" })).toHaveProperty(
+        "disabled",
+        false,
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "使用此语音" }));
+    await waitFor(() =>
+      expect(context.voice.changeTtsProvider).toHaveBeenCalledWith(
+        "cloud_beta_voice",
+      ),
+    );
+  });
+
+  it("does not start an audio test after its pending save completes on an unmounted panel", async () => {
+    let complete!: (value: TtsConfigurationSnapshot) => void;
+    vi.mocked(runtimeClient.updateTtsConfiguration).mockReturnValue(
+      new Promise((resolve) => {
+        complete = resolve;
+      }),
+    );
+    const onSaved = vi.fn();
+    const rendered = render(
+      <TtsConfigurationPanel
+        preferredProviderId="cloud_alpha_voice"
+        onSaved={onSaved}
+      />,
+    );
+    await screen.findByLabelText("Access Token");
+    fireEvent.click(screen.getByRole("button", { name: "保存并测试" }));
+    await waitFor(() =>
+      expect(runtimeClient.updateTtsConfiguration).toHaveBeenCalled(),
+    );
+    rendered.unmount();
+    await act(async () => {
+      complete(configuration("cloud_alpha_voice"));
+      await Promise.resolve();
+    });
+    expect(runtimeClient.testTtsConfiguration).not.toHaveBeenCalled();
+    expect(onSaved).not.toHaveBeenCalled();
+  });
 });
+
+function voiceContext(): Pick<CommonSettingsContext, "voice"> {
+  const provider = (id: string): TtsProviderSnapshot => ({
+    provider_id: id,
+    display_name: id === "local_voice" ? "Local Voice" : id,
+    model: id,
+    languages: ["zh"],
+    supports_voice_cloning: true,
+    supports_style: false,
+    supports_speed: true,
+    supports_pitch: false,
+    native_streaming: true,
+    local_only: id === "local_voice",
+    status: id === "local_voice" ? "ready" : "unavailable",
+    model_loaded: false,
+    queue_depth: 0,
+    selected: id === "local_voice",
+    presentation:
+      id === "local_voice"
+        ? null
+        : registrations().find((item) => item.provider_id === id)!.presentation,
+  });
+  return {
+    voice: {
+      sessionId: "voice-fixture",
+      ttsProviderId: "local_voice",
+      ttsSwitching: false,
+      ttsProviders: [
+        provider("local_voice"),
+        provider("cloud_alpha_voice"),
+        provider("cloud_beta_voice"),
+      ],
+      changeTtsProvider: vi.fn(async () => {}),
+      refreshTtsProviders: vi.fn(async () => {}),
+    },
+  };
+}
 
 function registrations(): TtsConfigurationRegistration[] {
   return [

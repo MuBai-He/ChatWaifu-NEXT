@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import {
   getTtsConfiguration,
@@ -13,25 +13,46 @@ import type {
   TtsConfigurationUiField,
 } from "../chat/types";
 import { useSettingsOperation } from "../settings/useSettingsOperation";
-import { SettingsSecretField } from "./SettingsPrimitives";
+import { SettingsSecretField, SettingsToggle } from "./SettingsPrimitives";
 import "./tts-configuration.css";
 
 const INTERNAL_FIELDS = new Set(["provider_id", "updated_at"]);
 
-export function TtsConfigurationPanel({
-  preferredProviderId,
-  onProviderIdChange,
-  onSaved,
-}: {
+type TtsConfigurationPanelProps = {
   preferredProviderId?: string;
+  registrations?: TtsConfigurationRegistration[];
+  onBusyChange?: (busy: boolean) => void;
   onProviderIdChange?: (providerId: string) => Promise<void> | void;
   onSaved: () => Promise<void>;
-}) {
-  const [registrations, setRegistrations] = useState<
+};
+
+export function TtsConfigurationPanel(props: TtsConfigurationPanelProps) {
+  return (
+    <TtsConfigurationEditor
+      key={props.preferredProviderId ?? "default"}
+      {...props}
+    />
+  );
+}
+
+function TtsConfigurationEditor({
+  preferredProviderId,
+  registrations: providedRegistrations,
+  onProviderIdChange,
+  onBusyChange,
+  onSaved,
+}: TtsConfigurationPanelProps) {
+  const [loadedRegistrations, setRegistrations] = useState<
     TtsConfigurationRegistration[]
   >([]);
-  const [providerId, setProviderId] = useState(preferredProviderId ?? "");
-  const [configuration, setConfiguration] =
+  const [chosenProviderId, setProviderId] = useState(preferredProviderId ?? "");
+  const registrations = providedRegistrations ?? loadedRegistrations;
+  const providerId =
+    chosenProviderId ||
+    (preferredProviderId === undefined
+      ? (registrations[0]?.provider_id ?? "")
+      : "");
+  const [storedConfiguration, setConfiguration] =
     useState<TtsConfigurationSnapshot | null>(null);
   const [secretValues, setSecretValues] = useState<Record<string, string>>({});
   const [clearedSecrets, setClearedSecrets] = useState<Set<string>>(
@@ -41,17 +62,31 @@ export function TtsConfigurationPanel({
     "save" | "test"
   >();
 
+  const configuration =
+    storedConfiguration?.provider_id === providerId
+      ? storedConfiguration
+      : null;
+  const mounted = useRef(false);
+  const currentProvider = useRef(providerId);
+  useLayoutEffect(() => {
+    currentProvider.current = providerId;
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, [providerId]);
   useEffect(() => {
+    onBusyChange?.(Boolean(busy));
+    return () => onBusyChange?.(false);
+  }, [busy, onBusyChange]);
+
+  useEffect(() => {
+    if (providedRegistrations) return;
     let active = true;
     void getTtsConfigurationRegistrations()
       .then((items) => {
         if (!active) return;
         setRegistrations(items);
-        const selected =
-          items.find((item) => item.provider_id === preferredProviderId) ??
-          items[0];
-        setProviderId(selected?.provider_id ?? "");
-        setConfiguration(selected?.configuration ?? null);
         setNotice(null);
       })
       .catch((error: unknown) => {
@@ -64,10 +99,14 @@ export function TtsConfigurationPanel({
     return () => {
       active = false;
     };
-  }, [preferredProviderId, setNotice]);
+  }, [providedRegistrations, setNotice]);
 
   useEffect(() => {
-    if (!providerId) return;
+    if (
+      !providerId ||
+      !registrations.some((item) => item.provider_id === providerId)
+    )
+      return;
     let active = true;
     void getTtsConfiguration(providerId)
       .then((item) => {
@@ -92,6 +131,7 @@ export function TtsConfigurationPanel({
 
   const selectProvider = async (nextProviderId: string) => {
     setProviderId(nextProviderId);
+    setConfiguration(null);
     setSecretValues({});
     setClearedSecrets(new Set());
     await onProviderIdChange?.(nextProviderId);
@@ -115,14 +155,9 @@ export function TtsConfigurationPanel({
         clearedSecrets,
       ),
     );
+    if (!mounted.current || currentProvider.current !== updated.provider_id)
+      return updated;
     setConfiguration(updated);
-    setRegistrations((current) =>
-      current.map((item) =>
-        item.provider_id === updated.provider_id
-          ? { ...item, configuration: updated }
-          : item,
-      ),
-    );
     setSecretValues({});
     setClearedSecrets(new Set());
     await onSaved();
@@ -131,10 +166,15 @@ export function TtsConfigurationPanel({
 
   const save = async () => {
     if (!configuration || !registration || busy) return;
-    await run("save", persist, {
-      success: `${registration.display_name}配置已保存。`,
-      error: "保存失败",
-    });
+    await run(
+      "save",
+      persist,
+      {
+        success: `${registration.display_name}配置已保存。`,
+        error: "保存失败",
+      },
+      () => mounted.current && currentProvider.current === providerId,
+    );
   };
 
   const test = async () => {
@@ -143,6 +183,8 @@ export function TtsConfigurationPanel({
       "test",
       async () => {
         const updated = await persist();
+        if (!mounted.current || currentProvider.current !== updated.provider_id)
+          throw new Error("配置目标已切换，请重新测试。");
         return testTtsConfiguration(updated.provider_id);
       },
       {
@@ -153,14 +195,33 @@ export function TtsConfigurationPanel({
             : `测试结果：${result.status}`,
         error: "连接测试失败",
       },
+      () => mounted.current && currentProvider.current === providerId,
     );
   };
+
+  const preferredRegistration = registrations.find(
+    (item) => item.provider_id === preferredProviderId,
+  );
+  const availableRegistrations = preferredRegistration
+    ? registrations.filter((item) =>
+        preferredRegistration.presentation?.group_id
+          ? item.presentation?.group_id ===
+            preferredRegistration.presentation.group_id
+          : item.provider_id === preferredRegistration.provider_id,
+      )
+    : registrations;
+  if (preferredProviderId !== undefined && !preferredRegistration) return null;
 
   return (
     <section className="tts-configuration-panel" aria-label="TTS Provider 设置">
       <header>
         <div>
-          <h2>TTS Provider</h2>
+          <h2>
+            {registration?.presentation?.group_display_name ??
+              registration?.display_name ??
+              "语音服务"}
+            设置
+          </h2>
           <p>
             {registration?.display_name ?? "正在读取配置注册表"}
             {registration?.configuration_schema.description
@@ -168,40 +229,41 @@ export function TtsConfigurationPanel({
               : ""}
           </p>
         </div>
-        <label className="tts-configuration-selector">
-          <span>配置入口</span>
-          <select
-            aria-label="TTS 配置入口"
-            value={providerId}
-            disabled={Boolean(busy) || !registrations.length}
-            onChange={(event) => void selectProvider(event.currentTarget.value)}
-          >
-            {registrations.map((item) => (
-              <option value={item.provider_id} key={item.provider_id}>
-                {item.display_name}
-              </option>
-            ))}
-          </select>
-        </label>
-        {configuration &&
-        registration?.ui_schema.fields.some(
-          (field) => field.key === "enabled" && field.control === "toggle",
-        ) ? (
-          <label className="desktop-settings-switch">
-            <input
-              type="checkbox"
-              checked={configuration.enabled === true}
+        <div className="tts-configuration-controls">
+          <label className="tts-configuration-selector">
+            <span>合成方式</span>
+            <select
+              aria-label="TTS 配置入口"
+              value={providerId}
+              disabled={Boolean(busy) || !registrations.length}
               onChange={(event) =>
-                change("enabled", event.currentTarget.checked)
+                void selectProvider(event.currentTarget.value)
               }
-            />
-            <span />
+            >
+              {availableRegistrations.map((item) => (
+                <option value={item.provider_id} key={item.provider_id}>
+                  {item.display_name}
+                </option>
+              ))}
+            </select>
           </label>
-        ) : null}
+          {configuration &&
+          registration?.ui_schema.fields.some(
+            (field) => field.key === "enabled" && field.control === "toggle",
+          ) ? (
+            <SettingsToggle
+              label="启用语音服务"
+              description=""
+              checked={configuration.enabled === true}
+              disabled={Boolean(busy)}
+              onChange={(enabled) => change("enabled", enabled)}
+            />
+          ) : null}
+        </div>
       </header>
 
       {configuration && registration ? (
-        <div className="tts-configuration-fields">
+        <fieldset className="tts-configuration-fields" disabled={Boolean(busy)}>
           {regularFields(
             registration.ui_schema.fields,
             registration.credential,
@@ -249,7 +311,7 @@ export function TtsConfigurationPanel({
               </div>
             </details>
           ) : null}
-        </div>
+        </fieldset>
       ) : (
         <p className="desktop-settings-empty">
           {notice?.text ?? "正在读取可配置的 TTS Provider…"}
@@ -271,6 +333,7 @@ export function TtsConfigurationPanel({
               >
                 <input
                   type="checkbox"
+                  disabled={Boolean(busy)}
                   checked={clearedSecrets.has(field.key)}
                   onChange={(event) => {
                     const checked = event.currentTarget.checked;
@@ -308,11 +371,6 @@ export function TtsConfigurationPanel({
           </button>
         </div>
       </footer>
-
-      <p className="desktop-settings-info">
-        Provider 的字段、枚举与范围由 Runtime 注册表提供。新增语音 Provider
-        后，设置页不需要添加专属分支。
-      </p>
     </section>
   );
 }

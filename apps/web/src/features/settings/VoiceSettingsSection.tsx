@@ -1,3 +1,6 @@
+import { useEffect, useState } from "react";
+import { getTtsConfigurationRegistrations } from "../chat/runtimeClient";
+import type { TtsConfigurationRegistration } from "../chat/types";
 import {
   buildTtsProviderChoices,
   providerSelectorValue,
@@ -13,39 +16,89 @@ import { SettingsGroup, SettingsSectionIntro } from "./SettingsPrimitives";
 export function VoiceSettingsSection({
   context,
 }: {
-  context: CommonSettingsContext;
+  context: Pick<CommonSettingsContext, "voice">;
 }) {
   const { voice } = context;
+  const [registry, setRegistry] = useState<{
+    sessionId: string | null;
+    items: TtsConfigurationRegistration[];
+    error?: string;
+  } | null>(null);
+  const [pending, setPending] = useState<{
+    sessionId: string | null;
+    providerId: string;
+  } | null>(null);
+  const [configurationBusy, setConfigurationBusy] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void getTtsConfigurationRegistrations()
+      .then((items) => {
+        if (active) setRegistry({ sessionId: voice.sessionId, items });
+      })
+      .catch(() => {
+        if (active)
+          setRegistry({
+            sessionId: voice.sessionId,
+            items: [],
+            error: "语音配置入口暂时无法读取，请重新打开声音设置重试。",
+          });
+      });
+    return () => {
+      active = false;
+    };
+  }, [voice.sessionId]);
+  const registrations =
+    registry?.sessionId === voice.sessionId ? registry.items : [];
+  const pendingProviderId =
+    pending?.sessionId === voice.sessionId ? pending.providerId : null;
+  const displayedProviderId = pendingProviderId ?? voice.ttsProviderId;
   const preferences = readTtsProviderPreferences(voice.ttsProviders);
   const choices = buildTtsProviderChoices(
     voice.ttsProviders,
     voice.ttsProviderId,
     preferences,
   );
-  const selected = choices.find(
+  const selected = voice.ttsProviders.find(
+    (provider) => provider.provider_id === displayedProviderId,
+  );
+  const activeChoice = choices.find(
     (provider) =>
       provider.id ===
       providerSelectorValue(voice.ttsProviders, voice.ttsProviderId),
   );
+  const configurable = registrations.some(
+    (item) => item.provider_id === displayedProviderId,
+  );
+  const activate = async (nextProviderId: string) => {
+    if (nextProviderId !== voice.ttsProviderId)
+      await voice.changeTtsProvider(nextProviderId);
+    setPending(null);
+  };
 
   const changeProvider = async (selectionId: string) => {
     const nextProviderId = resolveProviderSelection(
       selectionId,
       voice.ttsProviders,
-      voice.ttsProviderId,
+      displayedProviderId,
       preferences,
     );
     saveTtsProviderPreference(voice.ttsProviders, nextProviderId);
-    await voice.changeTtsProvider(nextProviderId);
+    if (
+      voice.ttsProviders.find((item) => item.provider_id === nextProviderId)
+        ?.status === "unavailable"
+    ) {
+      setPending({ sessionId: voice.sessionId, providerId: nextProviderId });
+      return;
+    }
+    await activate(nextProviderId);
   };
-  const changeConfiguredProvider = async (next: string) => {
+  const changeConfiguredProvider = (next: string) => {
     saveTtsProviderPreference(voice.ttsProviders, next);
-    if (voice.ttsProviders.some((provider) => provider.provider_id === next))
-      await voice.changeTtsProvider(next);
+    setPending({ sessionId: voice.sessionId, providerId: next });
   };
 
   return (
-    <>
+    <div className="voice-settings-section">
       <section className="desktop-settings-voice-card">
         <SettingsSectionIntro
           icon="voice"
@@ -54,19 +107,21 @@ export function VoiceSettingsSection({
         />
         <label className="desktop-settings-select-row">
           <div>
-            <strong>当前语音</strong>
+            <strong>角色语音</strong>
             <small>
               {selected
-                ? `${selected.variantLabel ? `${selected.variantLabel} · ` : ""}${selected.model}`
+                ? `${selected.presentation?.variant_label ? `${selected.presentation.variant_label} · ` : ""}${selected.model}`
                 : "正在读取 Runtime 配置"}
             </small>
           </div>
           <select
             value={providerSelectorValue(
               voice.ttsProviders,
-              voice.ttsProviderId,
+              displayedProviderId,
             )}
-            disabled={!voice.sessionId || voice.ttsSwitching}
+            disabled={
+              !voice.sessionId || voice.ttsSwitching || configurationBusy
+            }
             onChange={(event) => void changeProvider(event.target.value)}
             aria-label="选择角色语音"
           >
@@ -75,7 +130,12 @@ export function VoiceSettingsSection({
                 <option
                   value={provider.id}
                   key={provider.id}
-                  disabled={provider.status === "unavailable"}
+                  disabled={
+                    provider.status === "unavailable" &&
+                    !registrations.some(
+                      (item) => item.provider_id === provider.actualProviderId,
+                    )
+                  }
                 >
                   {provider.displayName}
                 </option>
@@ -92,6 +152,33 @@ export function VoiceSettingsSection({
             )}
           </select>
         </label>
+        {pendingProviderId && pendingProviderId !== voice.ttsProviderId && (
+          <div className="voice-settings-pending" role="status">
+            <span>
+              当前仍使用{activeChoice?.displayName ?? "原有语音"}。
+              {selected?.status === "unavailable"
+                ? "请先完成下方配置。"
+                : "配置就绪后可启用所选语音。"}
+            </span>
+            <button
+              type="button"
+              disabled={
+                selected?.status === "unavailable" ||
+                !voice.sessionId ||
+                voice.ttsSwitching ||
+                configurationBusy
+              }
+              onClick={() => void activate(pendingProviderId)}
+            >
+              使用此语音
+            </button>
+          </div>
+        )}
+        {registry?.sessionId === voice.sessionId && registry.error && (
+          <p role="status" className="desktop-settings-info">
+            {registry.error}
+          </p>
+        )}
       </section>
 
       <SettingsGroup title="可用语音" description="模型只在需要时加载">
@@ -106,7 +193,17 @@ export function VoiceSettingsSection({
                   {provider.model} · {provider.languages.join(" / ")}
                 </small>
               </div>
-              <span>{provider.modelLoaded ? "已加载" : provider.status}</span>
+              <span>
+                {provider.selected
+                  ? "使用中"
+                  : provider.modelLoaded
+                    ? "已加载"
+                    : provider.status === "ready"
+                      ? "可用"
+                      : provider.status === "unavailable"
+                        ? "需配置或连接"
+                        : "未加载"}
+              </span>
             </div>
           ))
         ) : (
@@ -114,17 +211,22 @@ export function VoiceSettingsSection({
         )}
       </SettingsGroup>
 
-      <TtsConfigurationPanel
-        preferredProviderId={voice.ttsProviderId}
-        onProviderIdChange={changeConfiguredProvider}
-        onSaved={voice.refreshTtsProviders}
-      />
+      {configurable && (
+        <TtsConfigurationPanel
+          key={displayedProviderId}
+          preferredProviderId={displayedProviderId}
+          registrations={registrations}
+          onProviderIdChange={changeConfiguredProvider}
+          onBusyChange={setConfigurationBusy}
+          onSaved={voice.refreshTtsProviders}
+        />
+      )}
 
       <RealtimeConfigurationPanel />
 
       <p className="desktop-settings-info">
         麦克风采集和声音播放由对话窗口负责，设置页不会建立第二条媒体链路，因此不会产生重叠语音。
       </p>
-    </>
+    </div>
   );
 }
