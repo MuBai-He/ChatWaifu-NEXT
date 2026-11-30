@@ -6,11 +6,11 @@
   z-index: 10000;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  overflow-x: hidden;
-  overflow-y: auto;
-  align-items: start;
+  min-height: 0;
+  overflow: hidden;
+  align-items: center;
   justify-items: center;
-  padding: 28px 24px;
+  padding: 20px 24px;
   border: 1px solid #a78aa444;
   border-radius: 4px 30px 4px 30px;
   color: var(--plum-text);
@@ -43,12 +43,35 @@
   cursor: grab;
 }
 .runtime-connection-card {
-  display: grid;
-  gap: 22px;
+  display: flex;
+  flex-direction: column;
   width: 100%;
-  max-width: 364px;
+  max-width: 440px;
+  max-height: 100%;
   min-width: 0;
-  margin: auto;
+  min-height: 0;
+  margin: 0;
+}
+.connection-card-main {
+  display: grid;
+  flex: 0 1 auto;
+  gap: 16px;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 2px 4px 2px 0;
+}
+.connection-actions {
+  display: grid;
+  flex: 0 0 auto;
+  gap: 10px;
+  padding-top: 16px;
+}
+.connection-hint {
+  color: #ad9cb2;
+  font-size: 11px;
+  line-height: 1.5;
 }
 .connection-brand {
   display: flex;
@@ -73,8 +96,8 @@
 .connection-brand-icon {
   flex-shrink: 0;
   display: grid;
-  width: 42px;
-  height: 42px;
+  width: 36px;
+  height: 36px;
   place-items: center;
   border: 1px solid #d9afcb40;
   border-radius: 13px;
@@ -82,13 +105,13 @@
   box-shadow: 0 5px 14px #00000030;
 }
 .connection-brand-icon img {
-  width: 32px;
-  height: 32px;
+  width: 28px;
+  height: 28px;
   object-fit: contain;
 }
 .connection-heading h1 {
-  margin: 0 0 8px;
-  font-size: 28px;
+  margin: 0 0 6px;
+  font-size: 24px;
   font-weight: 650;
   letter-spacing: -0.045em;
 }
@@ -128,8 +151,12 @@
 .connection-mode-content {
   position: relative;
   display: grid;
-  gap: 5px;
-  padding: 15px;
+  grid-template-columns: 21px minmax(0, 1fr);
+  grid-template-areas: "icon title" "icon detail";
+  align-items: center;
+  column-gap: 9px;
+  row-gap: 3px;
+  padding: 12px;
   border: 1px solid #b59ab330;
   border-radius: 14px;
   color: #b5a1b9;
@@ -140,26 +167,29 @@
     box-shadow 150ms;
 }
 .connection-mode-content > svg {
-  margin-bottom: 6px;
+  grid-area: icon;
 }
 .connection-mode-content strong {
+  grid-area: title;
+  padding-right: 18px;
   color: #ded1e1;
   font-size: 13px;
   font-weight: 600;
 }
 .connection-mode-content small {
+  grid-area: detail;
   color: #ad9cb2;
   font-size: 10px;
   overflow-wrap: anywhere;
 }
 .connection-mode-check {
   position: absolute;
-  top: 14px;
-  right: 13px;
+  top: 12px;
+  right: 10px;
   display: grid;
   place-items: center;
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   border: 1px solid #a58ea155;
   border-radius: 50%;
 }
@@ -189,11 +219,11 @@
 }
 .connection-fields {
   display: grid;
-  gap: 15px;
+  gap: 12px;
 }
 .connection-field {
   display: grid;
-  gap: 8px;
+  gap: 6px;
   font-size: 12px;
   color: #cdbbd0;
 }
@@ -205,8 +235,8 @@
 .connection-field input,
 .connection-field select {
   width: 100%;
-  height: 44px;
-  padding: 11px 13px;
+  height: 40px;
+  padding: 9px 12px;
   border: 1px solid #b59ab334;
   border-radius: 10px;
   outline: none;
@@ -237,8 +267,8 @@
   top: 0;
   right: 0;
   display: grid;
-  width: 44px;
-  height: 44px;
+  width: 40px;
+  height: 40px;
   place-items: center;
   border: 0;
   border-radius: 10px;
@@ -308,7 +338,7 @@
   justify-content: center;
   align-items: center;
   gap: 6px;
-  margin: -9px 0 0;
+  margin: 0;
   color: #aa96ae;
   font-size: 10px;
   line-height: 1.5;
@@ -348,11 +378,15 @@
   .runtime-connection-screen {
     padding: 16px 20px;
   }
-  .runtime-connection-card {
+  .connection-card-main {
+    gap: 10px;
+  }
+  .connection-actions {
+    padding-top: 10px;
     gap: 8px;
   }
   .connection-heading h1 {
-    font-size: 25px;
+    font-size: 22px;
   }
   .connection-brand-icon {
     width: 36px;
@@ -362,11 +396,21 @@
     margin-bottom: 4px;
   }
   .connection-mode-content {
-    gap: 3px;
-    padding: 10px;
+    column-gap: 6px;
+    grid-template-columns: 18px minmax(0, 1fr);
+    padding: 10px 8px;
   }
   .connection-mode-content > svg {
-    margin-bottom: 2px;
+    width: 18px;
+  }
+  .connection-mode-content strong {
+    font-size: 12px;
+    padding-right: 12px;
+  }
+  .connection-mode-check {
+    right: 6px;
+    width: 12px;
+    height: 12px;
   }
   .connection-fields {
     gap: 10px;

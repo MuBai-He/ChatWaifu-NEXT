@@ -1,5 +1,72 @@
 import { expect, test } from "@playwright/test";
 
+test("connection form fits normal windows and only scrolls when cramped", async ({
+  page,
+}, info) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem(
+      "chatwaifu.client.connection",
+      JSON.stringify({
+        mode: "remote",
+        base_url: "https://runtime.example:18443",
+        token: "synthetic-connection-layout-token-1234567890",
+      }),
+    );
+  });
+  await page.route("https://runtime.example:18443/**", (route) =>
+    route.fulfill({
+      status: 503,
+      json: {},
+      headers: { "Access-Control-Allow-Origin": "*" },
+    }),
+  );
+  await page.goto("/desktop-settings");
+  await expect(page.getByRole("heading", { name: "从这里开始" })).toBeVisible();
+  await expect(page.getByRole("alert")).toBeVisible();
+  await expect(page.getByLabel("服务器地址", { exact: true })).toHaveValue(
+    "https://runtime.example:18443",
+  );
+  for (const size of [
+    { width: 430, height: 650 },
+    { width: 640, height: 650 },
+    { width: 960, height: 700 },
+    { width: 320, height: 480 },
+  ]) {
+    await page.setViewportSize(size);
+    const metrics = await page
+      .locator(".connection-card-main")
+      .evaluate((main) => {
+        const form = main.closest("form")!.getBoundingClientRect();
+        const submit = document
+          .querySelector(".connection-submit")!
+          .getBoundingClientRect();
+        return {
+          top: form.top,
+          bottom: form.bottom,
+          submitBottom: submit.bottom,
+          contentHeight: main.scrollHeight,
+          visibleHeight: main.clientHeight,
+          documentWidth: document.documentElement.scrollWidth,
+        };
+      });
+    expect(metrics.top).toBeGreaterThanOrEqual(0);
+    expect(metrics.bottom).toBeLessThanOrEqual(size.height);
+    expect(metrics.submitBottom).toBeLessThanOrEqual(size.height);
+    expect(metrics.documentWidth).toBeLessThanOrEqual(size.width);
+    if (size.height >= 650)
+      expect(metrics.contentHeight).toBeLessThanOrEqual(
+        metrics.visibleHeight + 1,
+      );
+    else expect(metrics.contentHeight).toBeGreaterThan(metrics.visibleHeight);
+  }
+  await page.setViewportSize({ width: 640, height: 650 });
+  await page.getByRole("combobox", { name: "登录方式" }).selectOption("token");
+  await page
+    .getByRole("combobox", { name: "登录方式" })
+    .selectOption("password");
+  await page.screenshot({ path: info.outputPath("connection-complete.png") });
+});
+
 test("desktop settings is an app-like control surface without chat ownership", async ({
   page,
 }, testInfo) => {

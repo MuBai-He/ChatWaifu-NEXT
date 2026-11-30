@@ -16,6 +16,106 @@ const dimensions = [
   { width: 640, height: 450, name: "zoom-200-reflow" },
 ];
 
+test("native desktop settings proportions preserve content and independent scrolling", async ({
+  page,
+}, info) => {
+  test.skip(!info.project.name.startsWith("settings-desktop"));
+  await page.goto("/desktop-settings");
+  const nav = page.getByRole("navigation", { name: "设置分类", exact: true });
+  await expect(nav).toBeVisible();
+  const body = page.locator(".settings-scroll");
+
+  for (const size of [
+    { width: 960, height: 700 },
+    { width: 720, height: 540 },
+    { width: 1280, height: 900 },
+  ]) {
+    await page.setViewportSize(size);
+    await body.evaluate((element) => {
+      element.scrollTop = 0;
+    });
+    const heading = await page.locator(".settings-heading").boundingBox();
+    const content = await body.boundingBox();
+    expect(heading!.height / size.height).toBeLessThan(0.16);
+    expect(content!.height / size.height).toBeGreaterThan(0.76);
+    await expect(page.locator(".settings-brand")).toBeInViewport();
+    await expect(
+      page.getByRole("button", { name: /新手引导/ }),
+    ).toBeInViewport();
+    await expect(
+      page.locator(".desktop-settings-preview-card"),
+    ).toBeInViewport();
+
+    const rows = await page
+      .locator(".desktop-settings-toggle-row")
+      .evaluateAll((elements) =>
+        elements.map((element) => {
+          const rect = element.getBoundingClientRect();
+          return { top: rect.top, bottom: rect.bottom, height: rect.height };
+        }),
+      );
+    expect(rows).toHaveLength(4);
+    expect(rows.every((row) => row.height >= 44)).toBe(true);
+    expect(
+      rows.every((row) => row.height <= (size.width < 800 ? 105 : 80)),
+    ).toBe(true);
+    expect(rows[1].top - rows[0].bottom).toBeLessThanOrEqual(1);
+    expect(rows[2].top - rows[1].bottom).toBeLessThanOrEqual(1);
+    const renderer = page.locator(".desktop-settings-preview-card p");
+    await expect(renderer).toHaveText(/^(Live2D|安全回退) · ready$/);
+    const attribution = await page
+      .locator(".desktop-settings-avatar-attribution dd")
+      .evaluateAll((elements) =>
+        elements.map((element) =>
+          parseFloat(getComputedStyle(element).fontSize),
+        ),
+      );
+    if ((await renderer.textContent())?.startsWith("Live2D")) {
+      expect(attribution.length).toBeGreaterThan(0);
+      expect(attribution.every((fontSize) => fontSize >= 12)).toBe(true);
+    } else {
+      expect(attribution).toHaveLength(0);
+    }
+
+    const contentPosition = await body.evaluate((element) => element.scrollTop);
+    await nav.evaluate((element) => {
+      element.scrollTop = element.scrollHeight;
+    });
+    expect(await body.evaluate((element) => element.scrollTop)).toBe(
+      contentPosition,
+    );
+    const navPosition = await nav.evaluate((element) => element.scrollTop);
+    const lastControl = page.getByRole("switch", { name: "显示字幕" });
+    await lastControl.scrollIntoViewIfNeeded();
+    await expect(lastControl).toBeInViewport();
+    expect(await nav.evaluate((element) => element.scrollTop)).toBe(
+      navPosition,
+    );
+    expect(
+      await body.evaluate(
+        (element) => element.scrollWidth <= element.clientWidth + 1,
+      ),
+    ).toBe(true);
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth + 1,
+      ),
+    ).toBe(true);
+    await body.evaluate((element) => {
+      element.scrollTop = 0;
+    });
+    await nav.evaluate((element) => {
+      element.scrollTop = 0;
+    });
+    await expect(
+      page.locator(".desktop-settings-preview-card p"),
+    ).toContainText("ready");
+    await page.screenshot({
+      path: info.outputPath(`native-desktop-${size.width}x${size.height}.png`),
+    });
+  }
+});
+
 async function enter(page: Page, info: TestInfo, section = "extensions") {
   const desktop = info.project.name.startsWith("settings-desktop");
   await page.goto(desktop ? "/desktop-settings" : `/settings/${section}`);
