@@ -1624,8 +1624,8 @@ class ConversationService:
                 await self._emit_avatar(accepted, "state", "thinking", priority=60)
             history = await self._repository.prepare_history(accepted.generation_id, history)
             if (
-                self._resolve_device_turn is not None
-                and options.origin in {"home_assistant", "voice"}
+                options.origin in {"home_assistant", "voice"}
+                and self._resolve_device_turn is not None
                 and (options.allowed_skill_ids is None or "home.light" in options.allowed_skill_ids)
                 and options.allow_tools
                 and trigger == "user"
