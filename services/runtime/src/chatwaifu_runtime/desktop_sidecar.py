@@ -103,7 +103,7 @@ def main(arguments: list[str] | None = None) -> int:
             return 0
 
         # These imports intentionally happen after the packaged resource and writable
-        # data roots are exported. Pipecat imports NLTK while the Runtime graph loads.
+        # data roots are exported.
         import uvicorn
 
         from chatwaifu_runtime.config.settings import load_settings
@@ -327,7 +327,6 @@ def prepare_environment(
     target.setdefault("CHATWAIFU_TTS__PROVIDER", "fake")
     target.setdefault("CHATWAIFU_TTS__DEFAULT_PROVIDER", "fake")
     target.setdefault("CHATWAIFU_TTS__WORKERS", "{}")
-    target.setdefault("NLTK_DATA", str(resolved_resources / "nltk_data"))
     return target
 
 

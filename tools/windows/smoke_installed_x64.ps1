@@ -53,7 +53,6 @@ $RequiredRuntimeResources = @(
     "runtime-sidecar\_internal\config\default.toml",
     "runtime-sidecar\_internal\characters\default\character.yaml",
     "runtime-sidecar\_internal\skills\builtin\runtime-status\chatwaifu.yaml",
-    "runtime-sidecar\_internal\nltk_data\tokenizers\punkt_tab\.chatwaifu-source.sha256",
     "runtime-sidecar\_internal\pipecat\audio\vad\data\silero_vad.onnx"
 )
 $ConfigRoot = Join-Path (Join-Path $env:APPDATA $AppIdentifier) "runtime"

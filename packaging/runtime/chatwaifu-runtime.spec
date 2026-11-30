@@ -23,7 +23,6 @@ datas = [
         str(ROOT / "services/runtime/src/chatwaifu_runtime/external_channels/preset_stickers"),
         "chatwaifu_runtime/external_channels/preset_stickers",
     ),
-    (str(ROOT / ".local" / "nltk_data"), "nltk_data"),
     (
         str(PIPECAT_ROOT / "audio" / "vad" / "data" / "silero_vad.onnx"),
         "pipecat/audio/vad/data",

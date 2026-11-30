@@ -34,7 +34,6 @@ server-unit:
 
 bootstrap:
 	$(UV) sync --all-packages --all-groups
-	$(MAKE) setup-nltk-data
 	$(PNPM) install --frozen-lockfile
 	$(CARGO) fetch --locked
 	$(MAKE) generate-protocol
