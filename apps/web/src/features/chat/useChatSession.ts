@@ -31,10 +31,12 @@ import { useVoiceInput } from "./useVoiceInput";
 
 export type ChatSessionOptions = {
   playbackEnabled?: boolean;
+  nativeVoicePlaying?: boolean;
 };
 
 export function useChatSession({
   playbackEnabled = true,
+  nativeVoicePlaying = false,
 }: ChatSessionOptions = {}) {
   const avatar = useChatAvatar();
   const {
@@ -64,6 +66,7 @@ export function useChatSession({
     useState<SubtitlePlaybackProgress | null>(null);
   const activeGeneration = useRef<string | null>(null);
   const voiceConnected = useRef(false);
+  const nativeVoice = useRef(nativeVoicePlaying);
   const playbackCoordinator = useRef<PlaybackCoordinator | null>(null);
   const socketClient = useRef<RuntimeSocketClient | null>(null);
   const textProjector = useRef<StreamingTextProjector | null>(null);
@@ -87,7 +90,9 @@ export function useChatSession({
   const onVoiceConnectionChange = useCallback(
     (connected: boolean) => {
       voiceConnected.current = connected;
-      playbackCoordinator.current?.setRemoteConnected(connected);
+      playbackCoordinator.current?.setRemoteConnected(
+        connected || nativeVoice.current,
+      );
       if (!connected) {
         dispatch({ type: "voice_status", activity: "idle" });
         setAvatarState("idle");
@@ -95,6 +100,13 @@ export function useChatSession({
     },
     [setAvatarState],
   );
+
+  useEffect(() => {
+    nativeVoice.current = nativeVoicePlaying;
+    playbackCoordinator.current?.setRemoteConnected(
+      nativeVoicePlaying || voiceConnected.current,
+    );
+  }, [nativeVoicePlaying]);
 
   const onVoicePlaybackReceipt = useCallback(
     (receipt: Parameters<typeof acknowledgePlayback>[1]) => {
@@ -139,7 +151,9 @@ export function useChatSession({
         onLipSyncStart: startLipSync,
         onLipSyncStop: stopLipSync,
       });
-      playbackCoordinator.current.setRemoteConnected(voiceConnected.current);
+      playbackCoordinator.current.setRemoteConnected(
+        voiceConnected.current || nativeVoice.current,
+      );
     }
     return playbackCoordinator.current;
   }, [

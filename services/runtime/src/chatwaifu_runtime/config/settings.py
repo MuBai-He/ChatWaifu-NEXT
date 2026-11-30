@@ -184,6 +184,8 @@ class RealtimeConfig(BaseModel):
     input_sample_rate: int = Field(default=16_000, ge=8_000, le=48_000)
     output_sample_rate: int = Field(default=24_000, ge=8_000, le=48_000)
     vad_confidence: float = Field(default=0.7, ge=0, le=1)
+    wetype_port: int | None = Field(default=None, ge=1, le=65535)
+    wetype_token: SecretStr | None = None
     vad_start_ms: int = Field(default=160, ge=0, le=2_000)
     vad_stop_ms: int = Field(default=650, ge=50, le=5_000)
     pre_roll_ms: int = Field(default=320, ge=0, le=2_000)
@@ -419,7 +421,12 @@ class Settings(BaseSettings):
         public["stt"] = self.stt.model_dump(mode="json", exclude={"worker_token"})
         public["tts"] = self.tts.model_dump(mode="json", exclude={"worker_token"})
         public["realtime"] = self.realtime.model_dump(
-            mode="json", exclude={"openai": {"api_key"}, "ice_servers": {"__all__": {"credential"}}}
+            mode="json",
+            exclude={
+                "openai": {"api_key"},
+                "ice_servers": {"__all__": {"credential"}},
+                "wetype_token": True,
+            },
         )
         public["public_web"] = self.public_web.model_dump(
             mode="json", exclude={"firecrawl_api_key", "jina_api_key", "crawl4ai_api_token"}

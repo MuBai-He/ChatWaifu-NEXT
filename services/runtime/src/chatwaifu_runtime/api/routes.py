@@ -1091,6 +1091,22 @@ async def create_webrtc_offer(
         raise HTTPException(status_code=404, detail="session not found")
     if not container.settings.realtime.enabled:
         raise HTTPException(status_code=503, detail="realtime media is disabled")
+    if body.voice_output == "xiaoai" and (
+        body.activation_mode != "wake_word"
+        or body.engine != "cascade"
+        or not container.home_lights.speaker_configured
+    ):
+        raise HTTPException(status_code=400, detail="小爱播报需要已配置的级联语音终端")
+    if body.activation_mode == "wake_word":
+        config = container.settings.realtime
+        if config.wetype_port is None or config.input_sample_rate != 16_000 or config.echo_enabled:
+            raise HTTPException(status_code=503, detail="语音终端尚未配置")
+        if body.engine not in {"cascade", "openai_live"}:
+            raise HTTPException(status_code=400, detail="语音终端需要明确选择通话引擎")
+        if session.user_scope != "local" or session.scene_id is not None:
+            raise HTTPException(status_code=403, detail="语音终端需要主人私聊")
+        if await container.channel_proactive_repository.is_channel_session(session_id):
+            raise HTTPException(status_code=403, detail="语音终端需要桌面会话")
     try:
         return await container.voice_media.offer(
             session_id,
@@ -1099,6 +1115,7 @@ async def create_webrtc_offer(
             pc_id=body.pc_id,
             restart_pc=body.restart_pc,
             activation_mode=body.activation_mode,
+            voice_output=body.voice_output,
             engine=body.engine,
             replace_pc_id=body.replace_pc_id,
         )

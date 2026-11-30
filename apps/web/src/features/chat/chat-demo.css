@@ -1587,7 +1587,7 @@
   z-index: 4;
   top: 17%;
   left: 6%;
-  max-width: 330px;
+  max-width: min(26rem, 38vw);
   color: rgb(255 247 252 / 82%);
   text-shadow: 0 3px 24px rgb(0 0 0 / 46%);
   pointer-events: none;
@@ -1603,11 +1603,14 @@
 
 .vn-character-title h1 {
   margin: 0;
+  overflow: hidden;
   font-family: "Yu Mincho", "Hiragino Mincho ProN", Georgia, serif;
   font-size: clamp(2.5rem, 5vw, 5rem);
   font-weight: 400;
   line-height: 1;
   letter-spacing: 0.04em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .vn-character-title span {
