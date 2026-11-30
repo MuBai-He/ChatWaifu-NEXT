@@ -116,3 +116,164 @@ details.tts-configuration-wide-field {
     margin-left: 0;
   }
 }
+
+/* Voice rows own their columns; generic preference rows must not stretch them. */
+.voice-settings-section > .desktop-settings-voice-card {
+  container-type: inline-size;
+}
+.voice-settings-section {
+  display: grid;
+  min-width: 0;
+  gap: 16px;
+}
+.settings-shell .voice-settings-section > .desktop-settings-group {
+  margin-top: 0;
+}
+.settings-shell .voice-settings-section .desktop-settings-group > div {
+  gap: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.settings-shell .voice-settings-section .desktop-settings-select-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 300px);
+  gap: 16px;
+  padding: 14px 0 0;
+  border-bottom: 0;
+}
+.settings-shell .voice-settings-section .desktop-settings-select-row > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.settings-shell .voice-settings-section .desktop-settings-select-row select {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+.settings-shell .voice-settings-section .desktop-settings-provider {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) max-content;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px 0;
+}
+.settings-shell .voice-settings-section .desktop-settings-provider > div {
+  min-width: 0;
+  gap: 4px;
+}
+.settings-shell
+  .voice-settings-section
+  .desktop-settings-provider
+  :is(strong, small) {
+  display: block;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.settings-shell .voice-settings-section .desktop-settings-provider > span {
+  max-width: 110px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  color: var(--settings-muted);
+  background: var(--settings-raised);
+  font: inherit;
+  font-size: 12px;
+}
+.voice-settings-pending {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 14px;
+  color: var(--settings-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.voice-settings-pending button {
+  min-height: 40px;
+  flex-shrink: 0;
+  padding: 8px 14px;
+  border: 1px solid var(--settings-control-border);
+  border-radius: 10px;
+  color: var(--settings-accent);
+  background: var(--settings-control-background);
+  cursor: pointer;
+}
+.voice-settings-pending button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.settings-shell .voice-settings-section .tts-configuration-panel > header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  min-width: 0;
+}
+.tts-configuration-panel {
+  container-type: inline-size;
+}
+.tts-configuration-panel > header :is(h2, p) {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.tts-configuration-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 16px;
+  min-width: 0;
+}
+.tts-configuration-controls .tts-configuration-selector {
+  flex: 1 1 220px;
+  min-width: 0;
+  max-width: 100%;
+}
+.tts-configuration-controls .tts-configuration-selector select {
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+.settings-shell .tts-configuration-controls .desktop-settings-toggle-row {
+  min-height: 40px;
+  flex: 0 0 auto;
+  gap: 12px;
+  padding: 0;
+  border: 0;
+}
+.tts-configuration-controls small:empty {
+  display: none;
+}
+fieldset.tts-configuration-fields {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.tts-configuration-fields :is(label, span, small) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+@container (max-width: 540px) {
+  .tts-configuration-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@container (max-width: 480px) {
+  .settings-shell .voice-settings-section .desktop-settings-select-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+}
+.settings-shell .voice-settings-section .desktop-settings-provider > i.ready {
+  background: var(--settings-success, #65a979);
+}
+.settings-shell
+  .voice-settings-section
+  .desktop-settings-provider
+  > i.unavailable {
+  background: var(--settings-warning, #d09a4d);
+}

@@ -149,10 +149,27 @@ test("voice provider fields and actions share settings styling", async ({
   if (info.project.name.startsWith("settings-desktop"))
     await nav.getByRole("button", { name: /^声音 / }).click();
   const panel = page.getByRole("region", { name: "TTS Provider 设置" });
+  await expect(panel).toHaveCount(0);
+  await page.setViewportSize({ width: 960, height: 700 });
+  await page.locator(".settings-scroll").evaluate((element) => {
+    element.scrollTop = 0;
+  });
+  await page.screenshot({
+    path: info.outputPath("voice-before-provider-selection.png"),
+  });
+  const voices = page.getByRole("combobox", { name: "选择角色语音" });
+  await expect(
+    voices.getByRole("option", { name: "阿里云百炼" }),
+  ).toBeEnabled();
+  await voices.selectOption({ label: "阿里云百炼" });
   await expect(
     panel.getByRole("combobox", { name: "TTS 配置入口" }),
   ).toBeEnabled();
-  for (const size of dimensions) {
+  for (const size of [
+    ...dimensions,
+    { width: 960, height: 700, name: "native-default" },
+    { width: 720, height: 540, name: "native-minimum" },
+  ]) {
     await page.setViewportSize({ width: size.width, height: size.height });
     const save = panel.getByRole("button", { name: "保存配置", exact: true });
     await save.scrollIntoViewIfNeeded();
@@ -199,6 +216,30 @@ test("voice provider fields and actions share settings styling", async ({
       );
     expect(fields.length).toBeGreaterThan(5);
     expect(fields.every((field) => field.gap >= 6 && field.inside)).toBe(true);
+    const providers = await page
+      .locator(".voice-settings-section .desktop-settings-provider")
+      .evaluateAll((rows) =>
+        rows.map((row) => {
+          const bounds = row.getBoundingClientRect();
+          const dot = row.querySelector("i")!.getBoundingClientRect();
+          const content = row.querySelector("div")!.getBoundingClientRect();
+          const status = row
+            .querySelector(":scope > span")!
+            .getBoundingClientRect();
+          return {
+            display: getComputedStyle(row).display,
+            inside:
+              dot.left >= bounds.left &&
+              content.left >= dot.right &&
+              status.left >= content.right &&
+              status.right <= bounds.right + 1,
+          };
+        }),
+      );
+    expect(providers.length).toBeGreaterThan(0);
+    expect(providers.every((row) => row.display === "grid" && row.inside)).toBe(
+      true,
+    );
     await expect(page.getByRole("heading", { level: 1 })).toBeInViewport();
     expect(
       await page.evaluate(
@@ -206,6 +247,9 @@ test("voice provider fields and actions share settings styling", async ({
       ),
     ).toBe(true);
     await containedControls(page);
+    await panel.evaluate((element) =>
+      element.scrollIntoView({ block: "start" }),
+    );
     await page.screenshot({
       path: info.outputPath(`${size.name}-voice-controls.png`),
     });
