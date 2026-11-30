@@ -427,6 +427,46 @@ describe("McpConnectionsPanel", () => {
     expect(createMcpConnection).not.toHaveBeenCalled();
   });
 
+  it("keeps the newly selected editor after an earlier capability refresh completes", async () => {
+    const second = {
+      ...localConnection,
+      connection_id: "22222222-2222-4222-8222-222222222222",
+      name: "第二个连接",
+      capabilities: emptyCapabilities("22222222-2222-4222-8222-222222222222"),
+    };
+    vi.mocked(getMcpConnections).mockResolvedValue([localConnection, second]);
+    let finish!: (value: typeof localConnection.capabilities) => void;
+    const response = new Promise<typeof localConnection.capabilities>(
+      (resolve) => {
+        finish = resolve;
+      },
+    );
+    vi.mocked(getMcpCapabilities).mockReturnValue(response);
+    render(
+      <McpConnectionsPanel sessionId={sessionId} presentation="embedded" />,
+    );
+    await screen.findByDisplayValue("本地笔记");
+    fireEvent.click(screen.getByRole("button", { name: "刷新能力" }));
+    await waitFor(() => expect(getMcpCapabilities).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole("button", { name: /第二个连接/ }));
+    await act(async () => {
+      finish({
+        ...localConnection.capabilities,
+        tools: [{ name: "旧连接的迟到能力", input_schema: {} }],
+      });
+      await response;
+    });
+    expect(screen.getByLabelText<HTMLInputElement>("MCP 连接名称").value).toBe(
+      "第二个连接",
+    );
+    expect(screen.queryByText("旧连接的迟到能力")).toBeNull();
+    expect(screen.queryByText(/已发现.*个工具/)).toBeNull();
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: "刷新能力" })
+        .disabled,
+    ).toBe(false);
+  });
+
   it("discards a resource result that arrives after leaving the selected connection", async () => {
     vi.mocked(getMcpConnections).mockResolvedValue([
       {

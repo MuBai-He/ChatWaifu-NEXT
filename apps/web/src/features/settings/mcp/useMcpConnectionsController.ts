@@ -78,6 +78,7 @@ export function useMcpConnectionsController(
       setDraft((current) => ({ ...current, bearerToken: "" }));
       setCapabilityResult(null);
       setPromptArguments("{}");
+      setNotice(null);
     };
   }, [open, setNotice]);
 
@@ -116,6 +117,12 @@ export function useMcpConnectionsController(
     setDraft((current) => ({ ...current, bearerToken: "" }));
     setCapabilityResult(null);
     setPromptArguments("{}");
+    setNotice(null);
+  };
+
+  const captureSelection = () => {
+    const requestEpoch = epoch.current.value;
+    return () => requestEpoch === epoch.current.value;
   };
 
   const save = async () => {
@@ -124,6 +131,7 @@ export function useMcpConnectionsController(
       setNotice({ tone: "error", text: validation.error });
       return;
     }
+    const isCurrent = captureSelection();
     const wasNew = selectedId === null;
     const saved = await run(
       "save",
@@ -136,13 +144,15 @@ export function useMcpConnectionsController(
         success: wasNew ? "MCP 连接已创建" : "MCP 连接已保存",
         error: "保存 MCP 连接失败",
       },
+      isCurrent,
     );
     if (!saved) return;
     setConnections((current) => upsertConnection(current, saved));
-    select(saved, false);
+    if (isCurrent()) select(saved, false);
   };
 
   const toggle = async (connection: McpConnectionSnapshot) => {
+    const isCurrent = captureSelection();
     const updated = await run(
       `toggle:${connection.connection_id}`,
       () =>
@@ -154,14 +164,17 @@ export function useMcpConnectionsController(
         success: connection.enabled ? "MCP 连接已停用" : "MCP 连接已启用",
         error: "切换 MCP 连接失败",
       },
+      isCurrent,
     );
     if (!updated) return;
     setConnections((current) => upsertConnection(current, updated));
-    if (selectedId === updated.connection_id) select(updated, false);
+    if (isCurrent() && selectedId === updated.connection_id)
+      select(updated, false);
   };
 
   const clearToken = async () => {
     if (!selectedConnection) return;
+    const isCurrent = captureSelection();
     const updated = await run(
       `clear-token:${selectedConnection.connection_id}`,
       () =>
@@ -173,14 +186,16 @@ export function useMcpConnectionsController(
           clear_bearer_token: true,
         }),
       { success: "Bearer Token 已移除", error: "移除 Bearer Token 失败" },
+      isCurrent,
     );
     if (!updated) return;
     setConnections((current) => upsertConnection(current, updated));
-    select(updated, false);
+    if (isCurrent()) select(updated, false);
   };
 
   const remove = async (connection: McpConnectionSnapshot) => {
     if (!window.confirm(`确定删除 MCP 连接“${connection.name}”吗？`)) return;
+    const isCurrent = captureSelection();
     const removedId = await run(
       `delete:${connection.connection_id}`,
       async () => {
@@ -188,13 +203,16 @@ export function useMcpConnectionsController(
         return connection.connection_id;
       },
       { success: "MCP 连接已删除", error: "删除 MCP 连接失败" },
+      isCurrent,
     );
     if (!removedId) return;
-    const remaining = connections.filter(
+    setConnections((current) =>
+      current.filter((candidate) => candidate.connection_id !== removedId),
+    );
+    if (!isCurrent() || selectedId !== removedId) return;
+    const next = connections.find(
       (candidate) => candidate.connection_id !== removedId,
     );
-    setConnections(remaining);
-    const next = remaining[0];
     if (next) select(next, false);
     else createNew(false);
   };
@@ -204,6 +222,7 @@ export function useMcpConnectionsController(
       setNotice({ tone: "info", text: "请先保存连接，再测试握手。" });
       return;
     }
+    const isCurrent = captureSelection();
     const tested = await run(
       `test:${selectedConnection.connection_id}`,
       () => testMcpConnection(selectedConnection.connection_id),
@@ -217,10 +236,11 @@ export function useMcpConnectionsController(
         },
         error: "MCP 连接测试失败",
       },
+      isCurrent,
     );
     if (!tested) return;
     setConnections((current) => upsertConnection(current, tested));
-    select(tested, false);
+    if (isCurrent()) select(tested, false);
   };
 
   const refreshCapabilities = async () => {
@@ -228,6 +248,7 @@ export function useMcpConnectionsController(
       setNotice({ tone: "info", text: "请先保存连接，再读取能力。" });
       return;
     }
+    const isCurrent = captureSelection();
     const next = await run(
       `capabilities:${selectedConnection.connection_id}`,
       () => getMcpCapabilities(selectedConnection.connection_id),
@@ -237,8 +258,9 @@ export function useMcpConnectionsController(
           `已发现 ${result.tools.length} 个工具、${result.resources.length} 个资源、${result.resource_templates.length} 个资源模板、${result.prompts.length} 个提示模板`,
         error: "读取 MCP 能力失败",
       },
+      isCurrent,
     );
-    if (next) setCapabilities(next);
+    if (next && isCurrent()) setCapabilities(next);
   };
 
   const readResource = async (uri: string) => {
@@ -250,7 +272,7 @@ export function useMcpConnectionsController(
       });
       return;
     }
-    const requestEpoch = epoch.current.value;
+    const isCurrent = captureSelection();
     const result = await run(
       `resource:${uri}`,
       () => readMcpResource(sessionId, selectedConnection.connection_id, uri),
@@ -258,8 +280,9 @@ export function useMcpConnectionsController(
         success: "已创建资源读取任务，请在 Skills 中确认权限",
         error: "读取 MCP 资源失败",
       },
+      isCurrent,
     );
-    if (result !== undefined && requestEpoch === epoch.current.value)
+    if (result !== undefined && isCurrent())
       setCapabilityResult(formatMcpResult(result));
   };
 
@@ -277,7 +300,7 @@ export function useMcpConnectionsController(
       setNotice({ tone: "error", text: args });
       return;
     }
-    const requestEpoch = epoch.current.value;
+    const isCurrent = captureSelection();
     const result = await run(
       `prompt:${name}`,
       () =>
@@ -286,8 +309,9 @@ export function useMcpConnectionsController(
         success: "已创建 Prompt 读取任务，请在 Skills 中确认权限",
         error: "获取 MCP Prompt 失败",
       },
+      isCurrent,
     );
-    if (result !== undefined && requestEpoch === epoch.current.value)
+    if (result !== undefined && isCurrent())
       setCapabilityResult(formatMcpResult(result));
   };
 
