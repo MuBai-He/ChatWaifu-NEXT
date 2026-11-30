@@ -20,7 +20,9 @@ if TYPE_CHECKING:
     from chatwaifu_runtime.agent.tool_calling import ProjectedAgentTool
     from chatwaifu_runtime.sessions.identity import TrustedConversationIdentity
 
-type ConversationOrigin = Literal["local_text", "voice", "proactive", "external_channel"]
+type ConversationOrigin = Literal[
+    "local_text", "voice", "proactive", "external_channel", "home_assistant"
+]
 type ConversationOutputMode = Literal["text", "audio", "avatar"]
 type ConversationChatType = Literal["direct", "group"]
 
@@ -259,6 +261,7 @@ class ConversationTurnOptions:
     origin: ConversationOrigin = "local_text"
     output_modes: frozenset[ConversationOutputMode] = frozenset({"text", "audio", "avatar"})
     allow_tools: bool = True
+    allow_skill_confirmation: bool = True
     allowed_skill_ids: frozenset[str] | None = None
     contextual_skill_ids: frozenset[str] = frozenset()
     source_context: ConversationSourceContext | None = None

@@ -57,6 +57,7 @@ from chatwaifu_runtime.conversation.models import (
     REDACTED_ASSISTANT_PLACEHOLDER,
     ConfirmedConversationTurn,
     ConversationHistoryEntry,
+    ConversationOrigin,
     ConversationSourceContext,
     ConversationTurnOptions,
     GenerationAccepted,
@@ -115,6 +116,8 @@ class _ActiveGeneration:
     completing: bool = False
     coverage_valid: bool = True
     revoked: bool = False
+    user_origin: ConversationOrigin | None = None
+    user_committed: bool = False
 
 
 class ConversationService:
@@ -138,6 +141,9 @@ class ConversationService:
         photo_annotations: PhotoAnnotationService | None = None,
         source_context: SourceContextPort | None = None,
         source_answer_frames: bool = False,
+        resolve_device_turn: (
+            Callable[[GenerationAccepted, str, str | None], Awaitable[str | None]] | None
+        ) = None,
     ) -> None:
         self._repository = repository
         self._reset_repository = reset_repository
@@ -155,6 +161,7 @@ class ConversationService:
         self._photo_recall = photo_recall
         self._source_context = source_context
         self._source_answer_frames = source_answer_frames
+        self._resolve_device_turn = resolve_device_turn
         self._source_answer_coverage = SourceAnswerCoverageStore()
         self._avatar_planner = SemanticAvatarCuePlanner()
         self._models = models
@@ -348,6 +355,7 @@ class ConversationService:
                 task=None,
                 turn_id=turn_id,
                 audio_stream_id=audio_stream_id,
+                user_origin="voice",
             )
             try:
                 await self._publisher.publish_persisted(persisted_generation)
@@ -394,6 +402,13 @@ class ConversationService:
                 extra={"session_id": str(session_id), "turn_id": str(turn_id)},
             )
             return
+        active = self._active.get(session_id)
+        if (
+            active is not None
+            and active.generation_id == generation_id
+            and active.turn_id == turn_id
+        ):
+            active.user_committed = bool(text.strip())
         try:
             await self._publisher.publish_persisted(persisted_user)
         except Exception:
@@ -922,6 +937,8 @@ class ConversationService:
                     generation_id=accepted.generation_id,
                     turn_id=accepted.turn_id,
                     task=task,
+                    user_origin=options.origin,
+                    user_committed=True,
                 )
             except asyncio.CancelledError:
                 await self._cancelled(
@@ -1234,6 +1251,30 @@ class ConversationService:
             await self._cancelled(accepted, reason=reason)
             self._active.pop(session_id, None)
         return True
+
+    def current_user_turn_origin(
+        self, session_id: UUID, turn_id: UUID | None, generation_id: UUID | None
+    ) -> ConversationOrigin | None:
+        active = self._active.get(session_id)
+        if (
+            active is None
+            or turn_id is None
+            or generation_id is None
+            or active.turn_id != turn_id
+            or self.active_generation_id(session_id) != generation_id
+            or not active.user_committed
+        ):
+            return None
+        return active.user_origin
+
+    async def wait_for_text_result(self, accepted: GenerationAccepted) -> str | None:
+        active = self._active.get(accepted.session_id)
+        if active is not None and active.generation_id == accepted.generation_id and active.task:
+            await asyncio.shield(active.task)
+        result = await self._repository.generation_result(accepted.generation_id)
+        if result is not None and result.state is GenerationState.COMPLETED:
+            return result.output_text
+        return None
 
     def active_generation_id(self, session_id: UUID) -> UUID | None:
         active = self._active.get(session_id)
@@ -1582,6 +1623,31 @@ class ConversationService:
                     )
                 await self._emit_avatar(accepted, "state", "thinking", priority=60)
             history = await self._repository.prepare_history(accepted.generation_id, history)
+            if (
+                options.origin in {"home_assistant", "voice"}
+                and self._resolve_device_turn is not None
+                and (options.allowed_skill_ids is None or "home.light" in options.allowed_skill_ids)
+                and options.allow_tools
+                and trigger == "user"
+            ):
+                await self._check_generation_guard(accepted, options)
+                direct = await self._resolve_device_turn(
+                    accepted, user_text, _previous_local_user_text(history, options.source_context)
+                )
+                self._ensure_generation_context(accepted, memory_context)
+                if direct is not None:
+                    await self._emit_generic(
+                        accepted, "assistant.text_delta", {"text": direct}, ephemeral=True
+                    )
+                    if segmenter is not None:
+                        await deliver_segment(direct)
+                    await self._complete(
+                        accepted,
+                        direct,
+                        emit_avatar=options.emits("avatar"),
+                        source_context=options.source_context,
+                    )
+                    return
             photo_recall = PhotoRecall()
             if (
                 self._photo_recall is not None
@@ -1790,6 +1856,7 @@ class ConversationService:
                     generation_id=accepted.generation_id,
                 ),
                 allow_tools=trigger == "user" and options.allow_tools,
+                allow_skill_confirmation=options.allow_skill_confirmation,
                 llm=snapshot.chat_provider,
                 tools=snapshot.visible_tools,
                 source_context=sources,

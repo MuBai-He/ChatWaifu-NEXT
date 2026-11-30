@@ -1,3 +1,4 @@
+import { HomeAssistantSettingsSection } from "./HomeAssistantSettingsSection";
 import { useState, useSyncExternalStore } from "react";
 import { AgentSettingsSection } from "../agent-settings/AgentSettingsSection";
 import { ChannelsSettingsSection } from "../channels-settings/ChannelsSettingsSection";
@@ -68,6 +69,15 @@ const sections = defineSettingsRegistry<CommonSettingsContext>()([
     group: "能力与任务",
     keywords: ["Agent", "开发", "审批"],
     component: AgentSettingsSection,
+  },
+  {
+    id: "home-assistant",
+    label: "智能家居",
+    description: "Home Assistant 灯具与动作授权",
+    icon: "skills",
+    group: "连接与设备",
+    keywords: ["HA", "灯光", "照明"],
+    component: HomeAssistantSettingsSection,
   },
   {
     id: "extensions",

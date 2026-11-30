@@ -782,6 +782,7 @@ class AgentTurnOrchestrator:
         turn_id: UUID,
         ensure_current: Callable[[], None],
         allow_tools: bool = True,
+        allow_skill_confirmation: bool = True,
         llm: LlmProvider | None = None,
         tools: tuple[ProjectedAgentTool, ...] | None = None,
         source_context: SourceContextPacket | None = None,
@@ -1273,6 +1274,7 @@ class AgentTurnOrchestrator:
                 discovery=discovery,
                 on_discovery_call=on_discovery_call,
                 durable_execution=continue_after_write,
+                allow_skill_confirmation=allow_skill_confirmation,
             )
             call_count += len(calls)
             exchange_list.append(
@@ -1719,6 +1721,7 @@ class AgentTurnOrchestrator:
         discovery: DiscoverySession | None = None,
         on_discovery_call: Callable[[], Awaitable[None]] | None = None,
         durable_execution: bool = False,
+        allow_skill_confirmation: bool = True,
     ) -> tuple[LlmToolResult, ...]:
         if len(calls) > max_calls:
             return tuple(
@@ -1784,6 +1787,7 @@ class AgentTurnOrchestrator:
                         generation_id=generation_id,
                         origin="agent",
                         provider_tool_call_id=call.call_id,
+                        allow_confirmation=allow_skill_confirmation,
                     )
                     active_run_id = created.skill_run_id
                     ensure_current()

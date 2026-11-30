@@ -477,6 +477,56 @@ async def test_empty_final_reply_preserves_executed_tools_and_does_not_retry(
 
 
 @pytest.mark.asyncio
+async def test_voice_tool_round_rejects_confirmation_instead_of_waiting() -> None:
+    modes: list[bool] = []
+
+    class ConfirmationGateway(_WaitingGateway):
+        async def invoke(
+            self,
+            session_id: UUID,
+            invocation: SkillInvocation,
+            *,
+            principal: str = "local_user",
+            turn_id: UUID | None = None,
+            generation_id: UUID | None = None,
+            origin: Literal["manual", "agent", "external_mcp"] = "manual",
+            provider_tool_call_id: str | None = None,
+            allow_confirmation: bool = True,
+            require_cloud_readonly: bool = False,
+        ) -> SkillRunSnapshot:
+            modes.append(allow_confirmation)
+            raise PermissionError("confirmation_required")
+
+    llm = _ScriptedLlm(
+        [
+            (
+                LlmToolCallRequested(LlmToolCall("read", "runtime_status_read", {})),
+                LlmResponseCompleted("tool_calls"),
+            ),
+            (LlmTextDelta("需要在界面确认。"), LlmResponseCompleted("stop")),
+        ]
+    )
+    gateway = ConfirmationGateway()
+    agent = AgentTurnOrchestrator(llm, gateway, _Router((_Projection(),)))
+
+    async with asyncio.timeout(2):
+        chunks = [
+            text
+            async for text in agent.stream(
+                _request("查询这个设备"),
+                session_id=uuid4(),
+                turn_id=uuid4(),
+                ensure_current=lambda: None,
+                allow_skill_confirmation=False,
+            )
+        ]
+
+    assert modes == [False]
+    assert not gateway.wait_started.is_set()
+    assert len(chunks) == 1 and "没有取得成功结果" in chunks[0]
+
+
+@pytest.mark.asyncio
 async def test_stale_completion_is_cancelled_instead_of_reported_as_empty() -> None:
     current = True
 

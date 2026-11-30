@@ -1,0 +1,9 @@
+{
+  "domain": "cw2_home",
+  "name": "ChatWaifu NEXT",
+  "config_flow": true,
+  "dependencies": ["conversation", "http", "light"],
+  "iot_class": "local_push",
+  "version": "0.1.0",
+  "documentation": "https://github.com/MuBai-He/ChatWaifu-NEXT"
+}

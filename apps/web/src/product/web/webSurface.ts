@@ -12,7 +12,7 @@ export function resolveWebSurface(pathname: string): WebSurface {
   if (pathname === "/settings/channels") return "channels-settings";
   if (
     pathname === "/settings" ||
-    /^\/settings\/(models|voice|extensions|memory|knowledge|personal-assistant|connection)$/.test(
+    /^\/settings\/(models|voice|extensions|memory|knowledge|personal-assistant|home-assistant|connection)$/.test(
       pathname,
     )
   )

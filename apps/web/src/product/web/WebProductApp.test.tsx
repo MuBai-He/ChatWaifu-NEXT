@@ -16,6 +16,7 @@ describe("Web product surfaces", () => {
       "/settings/memory",
       "/settings/knowledge",
       "/settings/extensions",
+      "/settings/home-assistant",
       "/settings/personal-assistant",
       "/settings/connection",
     ])

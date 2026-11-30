@@ -28,6 +28,7 @@ from chatwaifu_protocol.channel_settings import ChannelRuntimePolicy
 from chatwaifu_protocol.channels import ChannelInboundTextMessage
 from chatwaifu_protocol.harness import EvidenceRef, KnowledgeExcerpt
 from chatwaifu_protocol.memory import MemoryRecordDraft
+from chatwaifu_protocol.skills import SkillInvocation
 from pydantic import SecretStr
 
 from chatwaifu_runtime import __version__
@@ -43,7 +44,7 @@ from chatwaifu_runtime.agent.review import HarnessReviewService
 from chatwaifu_runtime.agent.task_ports import TaskContextChanged
 from chatwaifu_runtime.agent.task_skills import TaskSkills
 from chatwaifu_runtime.agent.tasks import AgentTaskService
-from chatwaifu_runtime.agent.tool_calling import AgentTurnOrchestrator
+from chatwaifu_runtime.agent.tool_calling import AgentTurnOrchestrator, cancel_skill_run_safely
 from chatwaifu_runtime.agent.work_matcher import WorkMatcher
 from chatwaifu_runtime.agent.workspace import WorkspaceSkills
 from chatwaifu_runtime.api.guard import WebSocketTicketStore
@@ -57,6 +58,7 @@ from chatwaifu_runtime.companion.ambient import AmbientCompanionService
 from chatwaifu_runtime.companion.resources import ResourceLifecycleService
 from chatwaifu_runtime.companion.settings import CompanionSettingsService
 from chatwaifu_runtime.config.settings import OpenAIRealtimeConfig, Settings
+from chatwaifu_runtime.conversation.models import GenerationAccepted
 from chatwaifu_runtime.conversation.service import ConversationService
 from chatwaifu_runtime.eventing.hub import EventHub
 from chatwaifu_runtime.eventing.publisher import EventPublisher
@@ -96,6 +98,8 @@ from chatwaifu_runtime.external_channels.service import (
 from chatwaifu_runtime.external_channels.settings import ChannelSettingsService
 from chatwaifu_runtime.external_channels.stickers import PresetStickerCatalog
 from chatwaifu_runtime.external_channels.voice import ChannelVoiceSkill
+from chatwaifu_runtime.home_assistant.commands import resolve_command, summarize_result
+from chatwaifu_runtime.home_assistant.service import HomeAssistantLights
 from chatwaifu_runtime.index_orchestration.service import IndexRebuildService
 from chatwaifu_runtime.information.service import PersonalInformationService
 from chatwaifu_runtime.knowledge.contracts import Citation, QueryRequest
@@ -340,6 +344,9 @@ class RuntimeContainer:
             self.artifacts,
             settings.skills_dir,
         )
+        self.home_lights = HomeAssistantLights(
+            settings.home_assistant, settings.data_dir, self._home_owner_turn
+        )
         self.runtime_skills = RuntimeSkillService(
             settings.skills_dir,
             settings.data_dir,
@@ -351,7 +358,13 @@ class RuntimeContainer:
             sandbox_launcher=sandbox_launcher,
             mcp_private_origins=settings.security.mcp_private_origins,
             public_web_config=settings.public_web,
-            authorized_generation_handlers={"channel_voice": self.channel_voice},
+            authorized_generation_handlers={
+                "channel_voice": self.channel_voice,
+                **({"home_light": self.home_lights} if self.home_lights.configured else {}),
+            },
+            unavailable_builtins=(
+                frozenset() if self.home_lights.configured else frozenset({"home.light"})
+            ),
             shared_generation_handler_targets=frozenset({"channel_voice"}),
             generation_permission_policy=ChannelPublicWebPolicy(
                 self.external_channel_repository,
@@ -476,6 +489,7 @@ class RuntimeContainer:
             models=self.model_configurations,
             source_context=self.runtime_skills,
             source_answer_frames=source_answer_frames,
+            resolve_device_turn=self._resolve_home_command,
         )
         self.sticker_repository = SqliteStickerLibraryRepository(self.database)
         self.sticker_usage: StickerUsageRepository = SQLiteStickerUsageRepository(self.database)
@@ -1640,6 +1654,52 @@ class RuntimeContainer:
             # Historical and paused scenes retain this exclusion after resets.
             return False
         return not await self.channel_proactive_repository.is_channel_session(session_id)
+
+    async def _resolve_home_command(
+        self, accepted: GenerationAccepted, text: str, previous: str | None
+    ) -> str | None:
+        request = resolve_command(text, self.home_lights.config.devices, previous)
+        if request is None or not self.home_lights.configured:
+            return None
+        run = None
+        try:
+            run = await self.runtime_skills.invoke(
+                accepted.session_id,
+                SkillInvocation(
+                    skill_id="home.light",
+                    capability="operate",
+                    arguments=request.model_dump(mode="json", exclude_none=True),
+                ),
+                principal="character_agent",
+                origin="agent",
+                turn_id=accepted.turn_id,
+                generation_id=accepted.generation_id,
+                provider_tool_call_id=f"home-voice-{accepted.generation_id}",
+                allow_confirmation=False,
+            )
+            done = await self.runtime_skills.wait_for_terminal(run.skill_run_id)
+        except asyncio.CancelledError:
+            if run is not None:
+                await cancel_skill_run_safely(self.runtime_skills, run.skill_run_id)
+            raise
+        except (KeyError, ValueError, PermissionError):
+            return f"{request.target}当前无法操作，请检查家居授权。"
+        if done.result is None:
+            return f"{request.target}未确认完成，请检查设备状态。"
+        return summarize_result(request, done.result.data)
+
+    async def _home_owner_turn(self, context: GenerationSkillContext) -> bool:
+        session = await self.sessions.get_session(context.session_id)
+        if session is None or session.user_scope != "local" or session.scene_id is not None:
+            return False
+        if await self.channel_proactive_repository.is_channel_session(context.session_id):
+            return False
+        origin = self.conversation.current_user_turn_origin(
+            context.session_id, context.turn_id, context.generation_id
+        )
+        return origin in {"local_text", "home_assistant"} or (
+            origin == "voice" and self.settings.home_assistant.voice_enabled
+        )
 
     def _channel_active_generation(self, session_id: UUID) -> UUID | None:
         return self.conversation.active_generation_id(session_id)

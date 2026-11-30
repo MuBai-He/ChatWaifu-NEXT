@@ -1,0 +1,39 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "ChatWaifu NEXT",
+        "data": {
+          "control_key": "Device control key",
+          "light_entities": "Allowed light entity IDs, separated by commas",
+          "assist_url": "CW2 HTTPS origin (optional)",
+          "assist_key": "CW2 Assist key (optional)",
+          "assist_owner": "Home Assistant owner user ID (optional)",
+          "extra_entities": "Climate and cover entities (comma separated)"
+        }
+      },
+      "reconfigure": {
+        "title": "ChatWaifu NEXT",
+        "data": {
+          "control_key": "Device control key",
+          "light_entities": "Allowed light entity IDs, separated by commas",
+          "assist_url": "CW2 HTTPS origin (optional)",
+          "assist_key": "CW2 Assist key (optional)",
+          "assist_owner": "Home Assistant owner user ID (optional)",
+          "extra_entities": "Climate and cover entities (comma separated)"
+        }
+      }
+    },
+    "error": {
+      "invalid_key": "Enter a distinct key with at least 32 letters or digits.",
+      "invalid_entities": "Enter one to 32 light entity IDs.",
+      "invalid_url": "Enter the verified HTTPS origin for CW2.",
+      "invalid_owner": "Enter the active Home Assistant owner user ID.",
+      "invalid_devices": "Enter valid climate or cover entity IDs."
+    },
+    "abort": {
+      "already_configured": "ChatWaifu NEXT is already configured.",
+      "reconfigure_successful": "ChatWaifu NEXT configuration updated."
+    }
+  }
+}
