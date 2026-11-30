@@ -51,6 +51,7 @@ class VoiceMediaService:
         pc_id: str | None,
         restart_pc: bool,
         activation_mode: str,
+        voice_output: str = "local",
         engine: CallEngine | None = None,
         replace_pc_id: str | None = None,
     ) -> dict[str, str]:
@@ -62,6 +63,7 @@ class VoiceMediaService:
                 pc_id=pc_id,
                 restart_pc=restart_pc,
                 activation_mode=activation_mode,
+                voice_output=voice_output,
                 engine=engine,
                 replace_pc_id=replace_pc_id,
             ),

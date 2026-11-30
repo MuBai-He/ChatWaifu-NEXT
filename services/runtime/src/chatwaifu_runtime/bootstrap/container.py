@@ -802,6 +802,7 @@ class RuntimeContainer:
                 conversation=self.conversation,
                 audio_assets=self.audio_assets,
                 stt=self.stt,
+                speak_xiaoai=self.home_lights.speak,
                 companion_settings=self.companion_settings,
                 activity=self.activity,
                 resource_activity=self.resources.touch,

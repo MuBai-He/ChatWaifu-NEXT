@@ -4,11 +4,16 @@ import "./features/chat/chat-demo.css";
 import "./features/chat/skill-confirmation-prompt.css";
 
 import { mountProduct } from "./product/mountProduct";
+import { LocalWakeFeedback } from "./product/web/LocalWakeFeedback";
 import { WebProductApp } from "./product/web/WebProductApp";
 import { resolveWebSurface } from "./product/web/webSurface";
 import "./features/settings/settings-controls.css";
 
 const surface = resolveWebSurface(window.location.pathname);
+const localWakeFeedback =
+  surface === "application" &&
+  import.meta.env.VITE_CW2_LOCAL_WAKE_FEEDBACK === "1" &&
+  window.location.hostname === "127.0.0.1";
 const embeddedKnowledge =
   surface === "knowledge" &&
   new URLSearchParams(window.location.search).get("embedded") === "1";
@@ -21,6 +26,7 @@ mountProduct({
     ) : (
       <RuntimeConnectionGate showSwitch={surface === "application"}>
         <WebProductApp surface={surface} />
+        {localWakeFeedback ? <LocalWakeFeedback /> : null}
       </RuntimeConnectionGate>
     ),
 });

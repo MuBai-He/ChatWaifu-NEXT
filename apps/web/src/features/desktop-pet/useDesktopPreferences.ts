@@ -10,6 +10,7 @@ export type DesktopPreferences = {
 };
 
 type DesktopHostPreferences = {
+  voice_terminal_configured?: boolean;
   always_on_top?: boolean;
   click_through?: boolean;
   overlay_visible?: boolean;
@@ -35,6 +36,7 @@ export function useDesktopPreferences() {
   const [preferences, setPreferences] = useState(defaultPreferences);
   const preferencesRef = useRef(preferences);
   const [loading, setLoading] = useState(true);
+  const [nativeVoiceConfigured, setNativeVoiceConfigured] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const desktopHost = "__TAURI_INTERNALS__" in window;
@@ -69,7 +71,12 @@ export function useDesktopPreferences() {
           const stored = await invoke<DesktopHostPreferences>(
             "get_desktop_preferences",
           );
-          if (active) apply(fromHostPreferences(stored));
+          if (active) {
+            setNativeVoiceConfigured(
+              stored?.voice_terminal_configured === true,
+            );
+            apply(fromHostPreferences(stored));
+          }
           return;
         }
 
@@ -186,6 +193,7 @@ export function useDesktopPreferences() {
     saving,
     error,
     desktopHost,
+    nativeVoiceConfigured,
     setDisplay,
     setAlwaysOnTop,
     setClickThrough,

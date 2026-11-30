@@ -1,4 +1,5 @@
 import { VoiceCallMenu } from "../chat/VoiceCallMenu";
+import { OWNER_SCOPE, readConversationScope } from "../chat/conversationScope";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AssistantDelivery } from "../personal-assistant/AssistantDelivery";
 import { ProductIcon } from "../../components/ProductIcon";
@@ -19,7 +20,37 @@ import {
   shouldAutoOpenDesktopOnboarding,
 } from "../desktop-settings/desktopOnboarding";
 
+const nativeVoiceLabels: Record<string, string> = {
+  standby: "待命 · 你好宁宁",
+  muted: "麦克风已静音",
+  unbound: "等待主人会话",
+  connecting: "正在连接语音",
+  listening: "正在聆听",
+  transcribing: "正在识别",
+  speaking: "宁宁正在说话",
+  speaking_xiaoai: "小爱正在播报",
+  follow_up: "可以继续说",
+  live: "实时通话",
+  call: "实时通话",
+  live_disabled: "实时通话尚未启用",
+  error: "语音连接暂不可用",
+  offline: "语音终端离线",
+};
+
 export function DesktopPetPage() {
+  const [nativeVoice, setNativeVoice] = useState<string | null>(null);
+  const nativeVoicePlaying =
+    nativeVoice !== null &&
+    [
+      "connecting",
+      "listening",
+      "transcribing",
+      "speaking",
+      "speaking_xiaoai",
+      "follow_up",
+      "live",
+      "call",
+    ].includes(nativeVoice);
   const {
     canvasRef,
     snapshot,
@@ -44,7 +75,7 @@ export function DesktopPetPage() {
     toggleVoice,
     interruptActive,
     send,
-  } = useChatSession({ playbackEnabled: true });
+  } = useChatSession({ playbackEnabled: true, nativeVoicePlaying });
   const [controlError, setControlError] = useState<string | null>(null);
   const [displaySettingsOpen, setDisplaySettingsOpen] = useState(false);
   const [draft, setDraft] = useState("");
@@ -55,9 +86,67 @@ export function DesktopPetPage() {
   const {
     preferences,
     desktopHost,
+    nativeVoiceConfigured,
     error: preferenceError,
     setDisplay,
   } = useDesktopPreferences();
+  useEffect(() => {
+    if (!nativeVoiceConfigured) return;
+    let active = true;
+    let timer: number | undefined;
+    const ownerSession =
+      connection === "connected" && !resetting && sessionId
+        ? readConversationScope()
+            .then((scope) =>
+              scope.participant_id === OWNER_SCOPE.participant_id &&
+              scope.scene_id === null
+                ? sessionId
+                : null,
+            )
+            .catch(() => null)
+        : Promise.resolve(null);
+    async function poll() {
+      try {
+        const [{ invoke }, boundSession] = await Promise.all([
+          import("@tauri-apps/api/core"),
+          ownerSession,
+        ]);
+        if (!active) return;
+        const state = await invoke<string | null>("sync_voice_terminal", {
+          sessionId: boundSession,
+        });
+        if (!active) return;
+        setNativeVoice(
+          typeof state === "string" && Object.hasOwn(nativeVoiceLabels, state)
+            ? state
+            : "offline",
+        );
+      } catch {
+        if (active) setNativeVoice("offline");
+      }
+      if (active) timer = window.setTimeout(() => void poll(), 400);
+    }
+    void poll();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [nativeVoiceConfigured, sessionId, connection, resetting]);
+
+  async function toggleNativeVoice() {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      setNativeVoice(
+        await invoke<string | null>("sync_voice_terminal", {
+          sessionId: null,
+          muted: nativeVoice !== "muted",
+        }),
+      );
+    } catch {
+      setControlError("无法切换麦克风静音");
+    }
+  }
+
   const isInteractiveAtPoint = useCallback(
     (clientX: number, clientY: number) =>
       hitTest(clientX, clientY).length > 0 ||
@@ -310,60 +399,80 @@ export function DesktopPetPage() {
         >
           <ProductIcon name="captions" />
         </button>
-        <button
-          className={
-            "voice " +
-            (voiceConnected
-              ? "active"
-              : voiceState === "unsupported"
-                ? "unavailable"
-                : "ready")
-          }
-          type="button"
-          onClick={() => void toggleVoice()}
-          disabled={!canUseVoice}
-          aria-label={
-            voiceConnected
-              ? "断开麦克风"
-              : voiceState === "unsupported"
-                ? "检查麦克风不可用原因"
-                : "连接麦克风"
-          }
-          aria-pressed={voiceConnected}
-          title={
-            voiceConnected
-              ? "断开麦克风"
-              : voiceState === "unsupported"
-                ? "麦克风暂不可用，点击查看原因"
-                : "连接麦克风"
-          }
-        >
-          <ProductIcon name="microphone" />
-        </button>
-        <VoiceCallMenu
-          call={voiceCall}
-          disabled={!canUseVoice}
-          onSettings={() => void openControlCenter()}
-          onInterrupt={() => void interruptActive()}
-        />
-        {voiceConnected && voiceActivationMode === "push_to_talk" ? (
+        {nativeVoice !== null ? (
           <button
-            className={voiceTransmitting ? "active transmitting" : ""}
+            className={nativeVoicePlaying ? "voice active" : "voice ready"}
             type="button"
-            onPointerDown={(event) => {
-              event.currentTarget.setPointerCapture?.(event.pointerId);
-              beginDesktopPushToTalk();
-            }}
-            onPointerUp={endDesktopPushToTalk}
-            onPointerCancel={endDesktopPushToTalk}
-            onBlur={endDesktopPushToTalk}
-            aria-label="按住说话"
-            aria-pressed={voiceTransmitting}
-            title="按住说话"
+            onClick={() => void toggleNativeVoice()}
+            aria-label={
+              nativeVoice === "muted" ? "恢复语音唤醒" : "静音语音终端"
+            }
+            aria-pressed={nativeVoice === "muted"}
+            title={nativeVoiceLabels[nativeVoice] ?? "语音终端"}
           >
-            <ProductIcon name="pushToTalk" />
+            <ProductIcon name="microphone" />
+            <span className="desktop-pet-voice-status" role="status">
+              {nativeVoiceLabels[nativeVoice] ?? "语音终端"}
+            </span>
           </button>
-        ) : null}
+        ) : (
+          <>
+            <button
+              className={
+                "voice " +
+                (voiceConnected
+                  ? "active"
+                  : voiceState === "unsupported"
+                    ? "unavailable"
+                    : "ready")
+              }
+              type="button"
+              onClick={() => void toggleVoice()}
+              disabled={!canUseVoice}
+              aria-label={
+                voiceConnected
+                  ? "断开麦克风"
+                  : voiceState === "unsupported"
+                    ? "检查麦克风不可用原因"
+                    : "连接麦克风"
+              }
+              aria-pressed={voiceConnected}
+              title={
+                voiceConnected
+                  ? "断开麦克风"
+                  : voiceState === "unsupported"
+                    ? "麦克风暂不可用，点击查看原因"
+                    : "连接麦克风"
+              }
+            >
+              <ProductIcon name="microphone" />
+            </button>
+            <VoiceCallMenu
+              call={voiceCall}
+              disabled={!canUseVoice}
+              onSettings={() => void openControlCenter()}
+              onInterrupt={() => void interruptActive()}
+            />
+            {voiceConnected && voiceActivationMode === "push_to_talk" ? (
+              <button
+                className={voiceTransmitting ? "active transmitting" : ""}
+                type="button"
+                onPointerDown={(event) => {
+                  event.currentTarget.setPointerCapture?.(event.pointerId);
+                  beginDesktopPushToTalk();
+                }}
+                onPointerUp={endDesktopPushToTalk}
+                onPointerCancel={endDesktopPushToTalk}
+                onBlur={endDesktopPushToTalk}
+                aria-label="按住说话"
+                aria-pressed={voiceTransmitting}
+                title="按住说话"
+              >
+                <ProductIcon name="pushToTalk" />
+              </button>
+            ) : null}
+          </>
+        )}
       </nav>
 
       {avatarWarning || error || preferenceError || controlError ? (

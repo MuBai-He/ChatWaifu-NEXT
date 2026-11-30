@@ -1,0 +1,6 @@
+aiortc==1.15.0
+av==17.1.0
+httpx==0.28.1
+numpy==2.4.4
+sherpa-onnx==2.0.3
+sherpa-onnx-core==2.0.3

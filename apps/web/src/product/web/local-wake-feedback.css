@@ -1,0 +1,10 @@
+.local-wake-ring {
+  position: fixed;
+  z-index: 100;
+  inset: 0;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 2px rgb(255 228 249 / 92%),
+    inset 0 0 22px 4px rgb(238 159 246 / 78%),
+    inset 0 0 56px 12px rgb(179 119 248 / 46%);
+}

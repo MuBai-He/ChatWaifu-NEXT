@@ -5,6 +5,7 @@ mod client_connection;
 mod google_oauth;
 mod runtime_health;
 mod sidecar;
+mod voice_terminal;
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -144,9 +145,22 @@ fn development_control_center_url(app: &AppHandle) -> Option<tauri::Url> {
     Some(dev_url)
 }
 
+#[derive(Serialize)]
+struct DesktopPreferencesView {
+    #[serde(flatten)]
+    preferences: DesktopPreferences,
+    voice_terminal_configured: bool,
+}
+
 #[tauri::command]
-fn get_desktop_preferences(state: State<'_, DesktopState>) -> Result<DesktopPreferences, String> {
-    Ok(lock_preferences(&state)?.clone())
+fn get_desktop_preferences(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<DesktopPreferencesView, String> {
+    Ok(DesktopPreferencesView {
+        preferences: lock_preferences(&state)?.clone(),
+        voice_terminal_configured: voice_terminal::configured(&app),
+    })
 }
 
 #[tauri::command]
@@ -332,6 +346,7 @@ pub fn run() {
             google_oauth::cancel_google_oauth,
             show_control_center,
             get_desktop_preferences,
+            voice_terminal::sync_voice_terminal,
             set_avatar_overlay_always_on_top,
             set_avatar_overlay_click_through,
             set_avatar_overlay_visible,

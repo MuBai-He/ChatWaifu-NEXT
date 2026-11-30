@@ -1,0 +1,18 @@
+[Unit]
+Description=ChatWaifu NEXT LubanCat voice terminal
+After=pipewire-pulse.service wireplumber.service
+Wants=pipewire-pulse.service wireplumber.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+UMask=0077
+Environment=PYTHONUNBUFFERED=1
+ExecStartPre=/usr/bin/amixer -q -c U0x46d0x81b cset "name=Mic Capture Volume" 13
+ExecStart=%h/.local/share/chatwaifu-voice/venv/bin/python %h/.local/share/chatwaifu-voice/current/voice.py %h/.config/local.chatwaifu.next
+Restart=always
+RestartSec=4
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

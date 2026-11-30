@@ -20,9 +20,42 @@ from chatwaifu_runtime.realtime.pipecat.processor import (
     build_playback_marker,
 )
 from chatwaifu_runtime.realtime.stt import FasterWhisperWorkerSttBackend
+from chatwaifu_runtime.realtime.wetype import WeTypeStream
 from fastapi.testclient import TestClient
-from pipecat.frames.frames import Frame, InterruptionFrame, OutputAudioRawFrame
+from pipecat.frames.frames import (
+    Frame,
+    InterruptionFrame,
+    OutputAudioRawFrame,
+    OutputTransportMessageUrgentFrame,
+)
 from pipecat.processors.frame_processor import FrameDirection
+from websockets.asyncio.server import ServerConnection, serve
+
+
+@pytest.mark.asyncio
+async def test_wetype_stream_sends_preroll_before_end_and_uses_only_final() -> None:
+    received: list[str | bytes] = []
+
+    async def relay(socket: ServerConnection) -> None:
+        await socket.send('{"type":"ready"}')
+        received.append(await socket.recv())
+        await socket.send('{"type":"partial","text":"打开走廊灯"}')
+        received.append(await socket.recv())
+        received.append(await socket.recv())
+        await socket.send('{"type":"final","text":"走廊灯不用打开"}')
+
+    async with serve(relay, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        stream = WeTypeStream(port, 5)
+        try:
+            stream.feed(b"pre-roll")
+            stream.feed(b"command")
+            result = await stream.finish()
+        finally:
+            await stream.close()
+
+    assert received == [b"pre-roll", b"command", '{"type":"end"}']
+    assert result == SttResult("走廊灯不用打开", "zh", "wetype")
 
 
 def test_utterance_buffer_keeps_preroll_and_bounds_recording() -> None:
@@ -346,6 +379,7 @@ class _VoiceBridgeTestHarness:
         self,
         *,
         activation_mode: str = "open_mic",
+        wetype_port: int | None = None,
         wake_phrase_enabled: bool = True,
         wake_phrases: tuple[str, ...] = ("宁宁", "绫地宁宁"),
     ) -> None:
@@ -431,6 +465,7 @@ class _VoiceBridgeTestHarness:
             activity=self.activity,
             resource_activity=MagicMock(),
             activation_mode=activation_mode,
+            wetype_port=wetype_port,
         )
         self.processor._identity = self.identity
         self.processor._task_manager = task_manager
@@ -439,6 +474,26 @@ class _VoiceBridgeTestHarness:
     async def drain_tasks(self) -> None:
         if self.created_tasks:
             await asyncio.gather(*self.created_tasks)
+
+
+@pytest.mark.asyncio
+async def test_terminal_wake_only_asr_variant_keeps_listening_without_committing() -> None:
+    harness = _VoiceBridgeTestHarness(activation_mode="wake_word", wetype_port=8766)
+    stream = MagicMock(spec=WeTypeStream)
+    stream.finish = AsyncMock(return_value=SttResult("你好，牛牛。", "zh", "wetype"))
+    stream.close = AsyncMock()
+
+    await harness.processor._transcribe(harness.identity, b"wake audio", stream)
+
+    harness.conversation.submit_voice_transcript.assert_not_called()
+    harness.stt.cancel.assert_not_called()
+    assert not harness.emitted_events
+    assert any(
+        isinstance(frame, OutputTransportMessageUrgentFrame)
+        and frame.message == {"type": "chatwaifu.voice_terminal", "state": "follow_up"}
+        for frame in harness.pushed_frames
+    )
+    stream.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio

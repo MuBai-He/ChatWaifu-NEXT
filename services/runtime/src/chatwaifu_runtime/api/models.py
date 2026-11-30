@@ -140,8 +140,9 @@ class WebRtcOfferRequest(BaseModel):
     type: Literal["offer"] = "offer"
     pc_id: str | None = Field(default=None, min_length=1, max_length=256)
     restart_pc: bool = False
-    activation_mode: Literal["push_to_talk", "open_mic"] = "push_to_talk"
+    activation_mode: Literal["push_to_talk", "open_mic", "wake_word"] = "push_to_talk"
     engine: Literal["cascade", "openai", "openai_live", "fake"] | None = None
+    voice_output: Literal["local", "xiaoai"] = "local"
     replace_pc_id: str | None = Field(default=None, min_length=1, max_length=256)
 
 

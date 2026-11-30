@@ -100,7 +100,8 @@
 .desktop-pet-shell:focus-within .desktop-pet-actions,
 .desktop-pet-shell:focus-within .desktop-pet-composer,
 .desktop-pet-shell[data-actions-active="true"] .desktop-pet-actions,
-.desktop-pet-shell[data-actions-active="true"] .desktop-pet-composer {
+.desktop-pet-shell[data-actions-active="true"] .desktop-pet-composer,
+.desktop-pet-actions:has(.desktop-pet-voice-status) {
   opacity: 1;
   pointer-events: auto;
   transform: translateY(0);
@@ -183,6 +184,10 @@
   gap: 6px;
 }
 
+.desktop-pet-shell:has(.desktop-pet-voice-status) .desktop-pet-composer {
+  right: 210px;
+}
+
 .desktop-pet-display-settings {
   position: absolute;
   z-index: 18;
@@ -253,6 +258,19 @@
   border-color: rgb(231 176 211 / 50%);
   color: rgb(255 218 241 / 92%);
   background: rgb(84 42 84 / 84%);
+}
+
+.desktop-pet-actions button.voice:has(.desktop-pet-voice-status) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: auto;
+  padding-inline: 7px;
+  white-space: nowrap;
+}
+
+.desktop-pet-voice-status {
+  font-size: 0.65rem;
 }
 
 .desktop-pet-actions button.unavailable {

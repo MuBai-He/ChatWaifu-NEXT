@@ -56,6 +56,7 @@ class WebRtcOffer:
     pc_id: str | None = None
     restart_pc: bool = False
     activation_mode: str = "push_to_talk"
+    voice_output: str = "local"
     engine: CallEngine | None = None
     replace_pc_id: str | None = None
 
@@ -71,6 +72,7 @@ class WebRtcCandidate:
 class _PcConnectionSnapshot:
     snapshot: RealtimeConnectionSnapshot
     bridge_factory: Callable[[UUID], Awaitable[CloudMediaBridge]] | None
+    voice_output: str = "local"
 
 
 class PipecatMediaAdapter:
@@ -84,6 +86,7 @@ class PipecatMediaAdapter:
         conversation: ConversationService,
         audio_assets: AudioAssetStore,
         stt: SttBackend,
+        speak_xiaoai: Callable[[str], Awaitable[bool]] | None = None,
         companion_settings: CompanionSettingsService,
         activity: ActivityTracker,
         resource_activity: Callable[[], None],
@@ -108,6 +111,7 @@ class PipecatMediaAdapter:
         self._conversation = conversation
         self._audio_assets = audio_assets
         self._stt = stt
+        self._speak_xiaoai = speak_xiaoai
         self._companion_settings = companion_settings
         self._activity = activity
         self._resource_activity = resource_activity
@@ -429,13 +433,15 @@ class PipecatMediaAdapter:
                     created_connections.append(connection)
                     if self._closing:
                         raise RuntimeError("Realtime adapter closed during admission")
+                    if connection.pc_id in self._tasks and not self._tasks[connection.pc_id].done():
+                        return
                     self._pc_snapshots[connection.pc_id] = _PcConnectionSnapshot(
-                        snapshot=snapshot, bridge_factory=bridge_factory
+                        snapshot=snapshot,
+                        bridge_factory=bridge_factory,
+                        voice_output=offer.voice_output,
                     )
                     if prepared is not None:
                         self._prepared_bridges[connection.pc_id] = prepared
-                    if connection.pc_id in self._tasks and not self._tasks[connection.pc_id].done():
-                        return
                     task = asyncio.create_task(
                         self._run_connection(session_id, connection, offer.activation_mode),
                         name=f"webrtc-{connection.pc_id}",
@@ -543,6 +549,7 @@ class PipecatMediaAdapter:
         watcher_task: asyncio.Task[None] | None = None
 
         pc_record = self._pc_snapshots.get(connection.pc_id)
+        voice_output = pc_record.voice_output if pc_record is not None else "local"
         current_snapshot = pc_record.snapshot if pc_record is not None else self._capture_snapshot()
         current_bridge_factory = (
             pc_record.bridge_factory
@@ -605,6 +612,13 @@ class PipecatMediaAdapter:
                     activity=self._activity,
                     resource_activity=self._resource_activity,
                     activation_mode=activation_mode,
+                    wetype_port=self._config.wetype_port,
+                    wetype_token=(
+                        self._config.wetype_token.get_secret_value()
+                        if self._config.wetype_token
+                        else None
+                    ),
+                    speak_xiaoai=self._speak_xiaoai if voice_output == "xiaoai" else None,
                 )
                 pipeline = Pipeline([transport.input(), vad, bridge, transport.output()])
 
