@@ -42,8 +42,11 @@ class RegistryEntry:
 
 
 class SkillRegistry:
-    def __init__(self, builtin_root: Path) -> None:
+    def __init__(
+        self, builtin_root: Path, unavailable_builtins: frozenset[str] = frozenset()
+    ) -> None:
         self._builtin_root = builtin_root
+        self._unavailable_builtins = unavailable_builtins
         self._entries: dict[str, RegistryEntry] = {}
 
     def reload(
@@ -54,6 +57,8 @@ class SkillRegistry:
         entries: dict[str, RegistryEntry] = {}
         for manifest_path in sorted(self._builtin_root.glob("*/chatwaifu.yaml")):
             entry = _load_skill(manifest_path, source="builtin")
+            if entry.definition.skill_id in self._unavailable_builtins:
+                continue
             _insert(entries, entry)
         for plugin, root, enabled in plugins:
             for relative in plugin.skills:

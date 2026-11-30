@@ -130,6 +130,7 @@ class RuntimeSkillService:
         mcp_private_origins: tuple[str, ...] = (),
         public_web_config: PublicWebConfig | None = None,
         session_builtin_handlers: dict[str, SessionBuiltinHandler] | None = None,
+        unavailable_builtins: frozenset[str] = frozenset(),
         authorized_generation_handlers: dict[str, AuthorizedGenerationHandler] | None = None,
         generation_permission_policy: GenerationPermissionPolicy | None = None,
         shared_generation_handler_targets: frozenset[str] = frozenset(),
@@ -140,7 +141,7 @@ class RuntimeSkillService:
         self._providers = providers
         self._stt_provider = stt_provider
         self._version = version
-        self._registry = SkillRegistry(root / "builtin")
+        self._registry = SkillRegistry(root / "builtin", unavailable_builtins)
         self._plugins = PluginManager(
             repository,
             data_dir / "plugins",

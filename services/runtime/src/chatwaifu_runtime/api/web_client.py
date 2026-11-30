@@ -7,6 +7,7 @@ from starlette.staticfiles import StaticFiles
 from chatwaifu_runtime.config.settings import Settings
 
 WEB_CLIENT_PREFIX = "/web-client"
+LIVE2D_PUBLIC_PREFIX = "/vendor/live2d"
 WEB_CLIENT_PAGES = frozenset(
     {
         "/",
@@ -18,6 +19,7 @@ WEB_CLIENT_PAGES = frozenset(
         "/settings/models",
         "/settings/voice",
         "/settings/extensions",
+        "/settings/home-assistant",
         "/settings/memory",
         "/settings/knowledge",
         "/settings/personal-assistant",
@@ -30,7 +32,10 @@ def is_web_client_request(settings: Settings, path: str, method: str) -> bool:
     return bool(
         settings.runtime.web_client_dir is not None
         and method in {"GET", "HEAD"}
-        and (path in WEB_CLIENT_PAGES or path.startswith(f"{WEB_CLIENT_PREFIX}/"))
+        and (
+            path in WEB_CLIENT_PAGES
+            or path.startswith((f"{WEB_CLIENT_PREFIX}/", f"{LIVE2D_PUBLIC_PREFIX}/"))
+        )
     )
 
 
@@ -42,6 +47,10 @@ def mount_web_client(app: FastAPI, settings: Settings) -> None:
     if not index.is_file():
         raise ValueError("runtime_web_client_build_missing")
     app.mount(WEB_CLIENT_PREFIX, StaticFiles(directory=root), name="runtime-web-client")
+    live2d_root = root / "vendor" / "live2d"
+    if live2d_root.is_dir():
+        # The shared avatar manifest and Cubism shaders use root-relative URLs.
+        app.mount(LIVE2D_PUBLIC_PREFIX, StaticFiles(directory=live2d_root), name="web-live2d")
 
     def page() -> FileResponse:
         return FileResponse(

@@ -1,0 +1,80 @@
+{
+  "schema_version": "1.0",
+  "instructions": "SKILL.md",
+  "definition": {
+    "skill_id": "home.light",
+    "version": "1.0.0",
+    "name": "家庭灯光与设备",
+    "description": "查询和控制已授权的家居设备。灯光、灯带、走廊灯、亮度、色温、空调、制冷、温度、窗帘、开度，light, brightness, climate, cover.",
+    "capabilities": [
+      {
+        "name": "operate",
+        "description": "target 使用设备名称。含糊时追问，短追问沿用前文明确设备。所有灯仅用于查状态或开关。灯具亮度为百分比、色温为 Kelvin。空调切模式使用 action=mode，另填 mode（auto/cool/heat/dry/fan_only），setpoint 使用摄氏度。窗帘 open/close/stop 不带数值，position 为 0–100。moving 或 accepted 仅表示正在执行。",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "action": {
+              "type": "string",
+              "enum": [
+                "read",
+                "on",
+                "off",
+                "brightness",
+                "temperature",
+                "mode",
+                "setpoint",
+                "open",
+                "close",
+                "stop",
+                "position"
+              ]
+            },
+            "value": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 12000
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "cool",
+                "heat",
+                "dry",
+                "fan_only"
+              ]
+            }
+          },
+          "required": [
+            "target",
+            "action"
+          ],
+          "additionalProperties": false
+        },
+        "output_schema": {
+          "type": "object"
+        },
+        "side_effect": "write",
+        "required_permissions": [
+          "home.light"
+        ],
+        "confirmation_required": true,
+        "timeout_seconds": 25
+      }
+    ],
+    "interruptible": true,
+    "background_allowed": false,
+    "execution_modes": [
+      "interactive"
+    ]
+  },
+  "adapter": {
+    "kind": "builtin",
+    "handler": "home_light"
+  }
+}

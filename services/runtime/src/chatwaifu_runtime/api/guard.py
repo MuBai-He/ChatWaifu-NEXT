@@ -410,6 +410,11 @@ class LocalClientGuardMiddleware:
                 await self.app(scope, receive, send)
                 return
 
+            if path == "/v1/home-assistant/assist" and scope.get("method") == "POST":
+                # The dedicated Assist endpoint authenticates its own scoped key.
+                await self.app(scope, receive, send)
+                return
+
             if CHANNEL_EXEMPT_RE.match(path):
                 await self.app(scope, receive, send)
                 return

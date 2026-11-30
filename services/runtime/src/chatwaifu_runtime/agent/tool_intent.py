@@ -76,6 +76,7 @@ _QUESTION = re.compile(
 )
 _EXTERNAL_FACT = re.compile(
     r"法规|规定|政策|航班|天气|预报|汇率|价格|股价|运行状态|运行情况|"
+    r"(?:空调|窗帘|灯带|灯).{0,12}(?:现在|当前|设定温度|开着|关着|开度|几度|多少度)|"
     r"(?:我的|今天的|明天的)(?:日历|日程|待办|提醒|笔记|文件)|"
     r"\b(?:regulations?|polic(?:y|ies)|flights?|weather|forecast|exchange\s+rate|"
     r"stock\s+price|my\s+(?:calendar|agenda|tasks?|reminders?|notes?|files?))\b",

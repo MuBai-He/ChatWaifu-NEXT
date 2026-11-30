@@ -1,3 +1,4 @@
+import { HomeAssistantSettingsSection } from "../settings/HomeAssistantSettingsSection";
 import {
   MemorySettingsSection,
   ExtensionsSettingsSection,
@@ -108,6 +109,15 @@ export const desktopSettingsRegistry =
       group: "记忆与资料",
       keywords: ["知识地图", "图谱", "关系", "来源", "冲突"],
       component: KnowledgeSettingsSection,
+    },
+    {
+      id: "home-assistant",
+      label: "智能家居",
+      description: "Home Assistant 灯具与动作授权",
+      icon: "skills",
+      group: "连接与设备",
+      keywords: ["HA", "灯光", "照明"],
+      component: HomeAssistantSettingsSection,
     },
     {
       id: "extensions",

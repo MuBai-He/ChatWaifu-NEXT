@@ -12,6 +12,9 @@ from fastapi.testclient import TestClient
 def settings(tmp_path: Path) -> Settings:
     web = tmp_path / "web"
     (web / "assets").mkdir(parents=True)
+    live2d = web / "vendor" / "live2d"
+    live2d.mkdir(parents=True)
+    (live2d / "live2dcubismcore.min.js").write_text("/* built Live2D public asset */")
     (web / "index.html").write_text("<!doctype html><title>Login shell</title>")
     (web / "assets/app.js").write_text("console.log('public app')")
     (tmp_path / "private.txt").write_text("PRIVATE-CONTENT")
@@ -37,10 +40,16 @@ def test_pages_assets_and_private_api_boundary(settings: Settings) -> None:
             assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
             assert client.head(path).status_code == 200
         assert client.get("/web-client/assets/app.js").status_code == 200
+        assert client.get("/vendor/live2d/live2dcubismcore.min.js").status_code == 200
+        assert client.get("/vendor/private.txt").status_code == 401
         assert client.get("/v1/characters").status_code == 401
         assert client.get("/v1/runtime/password").status_code == 401
         assert client.post("/").status_code == 401
-        for path in ["/web-client/../private.txt", "/web-client/%2e%2e%2fprivate.txt"]:
+        for path in [
+            "/web-client/../private.txt",
+            "/web-client/%2e%2e%2fprivate.txt",
+            "/vendor/live2d/%2e%2e%2f%2e%2e%2f%2e%2e%2fprivate.txt",
+        ]:
             response = client.get(path)
             assert response.status_code in [401, 404]
             assert "PRIVATE-CONTENT" not in response.text
@@ -63,6 +72,7 @@ def test_default_runtime_keeps_existing_root_authentication(settings: Settings) 
     with TestClient(create_app(disabled)) as client:
         assert client.get("/").status_code == 401
         assert client.get("/web-client/assets/app.js").status_code == 401
+        assert client.get("/vendor/live2d/live2dcubismcore.min.js").status_code == 401
 
 
 def test_web_directory_is_operator_only(settings: Settings) -> None:

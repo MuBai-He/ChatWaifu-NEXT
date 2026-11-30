@@ -10,16 +10,16 @@ Runtime 的 MCP Host 已支持 Streamable HTTP。私网目标需要操作员在�
 
 ```toml
 [security]
-mcp_private_origins = ["http://192.168.10.216:8123"]
+mcp_private_origins = ["http://10.78.78.115:8123"]
 ```
 
-也可用服务器环境变量 `CHATWAIFU_SECURITY__MCP_PRIVATE_ORIGINS='["http://192.168.10.216:8123"]'`。修改后重启 Runtime。只接受 RFC1918 IPv4 字面地址，匹配协议、IP 和端口；不能配置通配符、DNS 名、路径、凭据或 metadata/link-local 地址。
+也可用服务器环境变量 `CHATWAIFU_SECURITY__MCP_PRIVATE_ORIGINS='["http://10.78.78.115:8123"]'`。修改后重启 Runtime。只接受 RFC1918 IPv4 字面地址，匹配协议、IP 和端口；不能配置通配符、DNS 名、路径、凭据或 metadata/link-local 地址。
 
 ## 接入步骤
 
-1. 从常驻 Runtime 所在机器确认能访问 HA。Mac 能访问不代表服务器也能访问；2026-10-08 已从常驻 Runtime 机器验证网络可达。
+1. 从常驻 Runtime 所在机器确认能访问 HA。以 Runtime 主机的连通性为准。2026-11-30 将正式连接切到 HA 的 NetBird 设备地址，旧 LAN 地址从 Runtime 主机访问超时。
 2. 在 HA 的设备与服务中添加官方 Model Context Protocol Server 集成，选择对 AI 暴露的设备。
-3. 在 ChatWaifu 现有 MCP 管理页添加 Streamable HTTP 连接：URL `http://192.168.10.216:8123/api/mcp`，开启远程访问，network policy 为 `allow`、sandbox 为 `disabled`。HA 访问令牌只填秘密输入框，由 Runtime 的秘密存储保管。
+3. 在 ChatWaifu 现有 MCP 管理页添加 Streamable HTTP 连接：URL `http://10.78.78.115:8123/api/mcp`，开启远程访问，network policy 为 `allow`、sandbox 为 `disabled`。HA 访问令牌只填秘密输入框，由 Runtime 的秘密存储保管。
 4. 测试连接和发现工具，先读状态。保持现有 Skill 权限、调用确认与主人私聊限制。
 5. 用用户选定的一盏灯验证控制与状态回读，再扩大实体范围。不要以工具调用成功代替真实灯具确认。
 
@@ -46,3 +46,45 @@ mcp_private_origins = ["http://192.168.10.216:8123"]
 官方文档：[MCP Server](https://www.home-assistant.io/integrations/mcp_server/)。
 
 社区参考：[Cannot connect Claude or Cursor to HA MCP_Server](https://community.home-assistant.io/t/cannot-connect-claude-or-cursor-to-ha-mcp-server/874621)。该帖讨论旧版 SSE 代理配置，与本次 `resources/templates/list` 缺失不是同一故障；本次修复依据实际 HA 响应与 Runtime 回归测试。
+
+## 授权后直接控制灯光
+
+新接入由 CW2 的设置和内置 `home.light` Skill 管理，权限精确到实体和动作。部署分三阶段，先确认文字控灯，再启用 Assist，最后启用 CW2 语音。家庭设备由 HA 管理，当前四盏候选为主灯、走廊灯、窗边氛围灯和床底灯。灯带 2 待核对实物。屏幕挂灯的五个相对控制按钮留到单独验收。
+
+### 文字对话
+
+1. 先验证 Runtime 自身的 `/v1/runtime/health`，再从常驻 Runtime 主机验证 HA 私网入口。2026-11-29 验证了现有 NetBird 设备地址可达 HA，HA 主机也能通过正式域名访问 CW2 HTTPS。旧家庭 LAN 地址从 Runtime 主机访问超时。
+2. 将 [cw2_home 集成](../../deploy/home-assistant/custom_components/cw2_home) 安装到 HA 的 `custom_components/cw2_home`，重启 HA，然后在设备与服务中添加 **ChatWaifu NEXT**。输入一个单独生成的 32–128 位字母数字密钥，以及首批四个 `light.*` 实体 ID。实体在 HA 中还要向 Assist 暴露。ESPHome 灯带 1 对应窗边氛围灯，灯带 3 对应床底灯。
+3. 合并以下设置到服务使用的 `runtime.toml`，按 HA 的实际实体 ID 填写四个条目。这些地址和实体 ID 都由操作员配置。
+
+```toml
+[home_assistant]
+origin = "http://192.168.1.20:8123"
+
+[[home_assistant.lights]]
+entity_id = "light.hallway"
+name = "走廊灯"
+
+[[home_assistant.lights]]
+entity_id = "light.bed_strip"
+name = "床底灯"
+aliases = ["床底灯带"]
+brightness = true
+temperature = true
+```
+
+将同一个设备控制密钥写入 Runtime 的私有环境变量 `CHATWAIFU_HOME_ASSISTANT__CONTROL_KEY`，重启 Runtime。HTTP 地址应在可信私网或加密隧道内，仅接受准确的私有 IPv4 来源。实际生产配置里加入主灯和窗边氛围灯，主灯只允许查询与开关，窗边氛围灯的能力与床底灯一致。
+
+4. 在 CW2 **设置 → 智能家居** 勾选每盏灯可直接执行的动作并保存。也可先点「勾选全部已接入灯具的动作」，核对后保存。默认无授权。已有通用 HA MCP 连接通过一次性确认独立工作。切换到新入口后，可在 Runtime 禁用该 HA MCP 连接，避免对话同时选择两个 HA 工具。
+5. 在主人私聊分别验收状态、开、关、调亮度及色温，并同时观察实物。测试「关所有灯」、不明确的「把灯带调暗」、撤销授权和设备离线。切断连接后先查询实际状态。关键词「所有灯」只覆盖此目录内按动作逐项授权的灯。
+6. 要暂停控制，可在 CW2 清空授权，或禁用 HA 集成。切到不同 HA 实例前清空旧授权，再配置新目录和密钥。
+
+### HA Assist
+
+文字验收后，另外生成一个专用 Assist 密钥，通过 `CHATWAIFU_HOME_ASSISTANT__ASSIST_KEY` 交给 Runtime。需要其他角色时配置 `assist_character_id`。重新配置 HA 集成，填受信任的 CW2 HTTPS 来源、同一个 Assist 密钥和你的 HA 用户 ID。在独立的 Assist 配置中把对话代理选为 **ChatWaifu NEXT**，关闭该配置的优先本地处理，让指令经过 CW2 的设备授权。使用登录后的 HA 界面先验文字。设备身份或空用户上下文无法替代个人身份。
+
+验收「打开床底灯」后接「调到 20%」，观察是否保持在同一个 Assist 会话。另用一个未绑定账号验证请求会被拒绝。切换当前 Assist 配置的对话代理可回退。
+
+### CW2 实时语音
+
+通过前两阶段后，将 `home_assistant.voice_enabled` 设为 `true` 并重启 Runtime。先用级联语音，再测 OpenAI Live。同一实体沿用已配置的动作权限。分别在动作发出前和发出后改口，再测试断线重连。以实物变化和 HA 回读为准，任何失去当前轮次的回复均不得进入旧通话播放。此开关默认关闭，可通过恢复为 `false` 回退。

@@ -16,6 +16,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from chatwaifu_runtime.config.group_discussion import GroupDiscussionConfig
 from chatwaifu_runtime.config.mcp_policy import private_mcp_origin
+from chatwaifu_runtime.home_assistant.config import HomeAssistantConfig
 
 
 def _resource_root() -> Path:
@@ -385,6 +386,7 @@ class Settings(BaseSettings):
     security: SecurityConfig = SecurityConfig()
     personal_assistant: PersonalAssistantConfig = PersonalAssistantConfig()
     knowledge: KnowledgeConfig = KnowledgeConfig()
+    home_assistant: HomeAssistantConfig = HomeAssistantConfig()
     llm: LlmConfig = LlmConfig()
     tts: TtsConfig = TtsConfig()
     realtime: RealtimeConfig = RealtimeConfig()
@@ -406,7 +408,8 @@ class Settings(BaseSettings):
 
     def public_dict(self) -> dict[str, object]:
         public = self.model_dump(
-            mode="json", exclude={"security", "llm", "stt", "tts", "realtime", "public_web"}
+            mode="json",
+            exclude={"security", "llm", "stt", "tts", "realtime", "public_web", "home_assistant"},
         )
         public["runtime"] = self.runtime.model_dump(mode="json", exclude={"web_client_dir"})
         public["knowledge"] = self.knowledge.model_dump(
