@@ -17,7 +17,7 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Literal, cast
+from typing import Literal, Protocol, cast
 from uuid import UUID, uuid4
 
 from chatwaifu_protocol.base import PrivacyLevel
@@ -43,6 +43,7 @@ from chatwaifu_runtime.realtime.cloud.contracts import (
     RealtimeContextComponent,
     RealtimeContextPatch,
     RealtimeSessionIntent,
+    RealtimeSessionLineage,
     RealtimeSessionOpenRequest,
     RealtimeSkillCapability,
     RealtimeToolDefinition,
@@ -351,6 +352,29 @@ class RealtimeContextPatchBuilder:
         return hasher.hexdigest()
 
 
+class AuthorizedSessionBackend[SessionT](Protocol):
+    @property
+    def backend_id(self) -> str: ...
+
+    async def open_session(self, request: AuthorizedRealtimeSessionOpenRequest) -> SessionT: ...
+
+
+class AuthorizedContextSink(Protocol):
+    @property
+    def lineage(self) -> RealtimeSessionLineage: ...
+
+    async def update_context(self, patch: RealtimeContextPatch) -> None: ...
+
+
+class AuthorizedToolResultSink(Protocol):
+    @property
+    def session_id(self) -> UUID: ...
+
+    async def submit_tool_result(
+        self, call_id: str, output: str, generation_id: UUID | None = None
+    ) -> None: ...
+
+
 class CloudEgressGateway:
     """Authoritative gate for cloud realtime context egress and provider session initiation."""
 
@@ -405,9 +429,9 @@ class CloudEgressGateway:
             conversation_history=conversation_history,
         )
 
-    async def open_session(
+    async def open_session[SessionT](
         self,
-        backend: CloudRealtimeBackend,
+        backend: AuthorizedSessionBackend[SessionT],
         intent_or_request: RealtimeSessionIntent | RealtimeSessionOpenRequest,
         *,
         safety_contract: str | None = None,
@@ -417,7 +441,7 @@ class CloudEgressGateway:
         skills: Sequence[RealtimeSkillCapability] | None = None,
         tools: Sequence[RealtimeToolDefinition] = (),
         conversation_history: Sequence[ConfirmedConversationTurn] | None = None,
-    ) -> CloudRealtimeSession:
+    ) -> SessionT:
         """Enforce policy, build context patch, write durable audit, and open provider session.
 
         Fail-closed invariant: If audit persistence fails, zero provider calls are made.
@@ -501,7 +525,10 @@ class CloudEgressGateway:
             if tools
             else 0
         )
-        if len(tools) > 8 or tool_bytes > 32_768:
+        tool_count_limit, tool_byte_limit = (
+            (64, 98_304) if backend_id == "openai_live" else (8, 32_768)
+        )
+        if len(tools) > tool_count_limit or tool_bytes > tool_byte_limit:
             raise ValueError("Cloud tool definitions exceed the connection budget")
         component_kinds = {c.kind for c in patch.components}
         if tools:
@@ -583,7 +610,7 @@ class CloudEgressGateway:
 
     async def update_context(
         self,
-        session: CloudRealtimeSession,
+        session: AuthorizedContextSink,
         backend_id: str,
         *,
         safety_contract: str | None = None,
@@ -726,7 +753,7 @@ class CloudEgressGateway:
 
     async def evaluate_and_submit_tool_result(
         self,
-        session: CloudRealtimeSession,
+        session: AuthorizedToolResultSink,
         backend_id: str,
         *,
         call_id: str,

@@ -117,6 +117,20 @@ const session = {
   ttsSwitching: false,
   voiceState: "disconnected" as VoiceConnectionState,
   voiceConnected: false,
+  voiceCall: {
+    connected: false,
+    canSendDuringVoice: true,
+    engine: null,
+    selected: null,
+    pendingEngine: null,
+    switching: false,
+    switchError: null,
+    muted: false,
+    selectEngine: vi.fn(),
+    setCallMuted: vi.fn(),
+    switchNow: vi.fn(),
+    cancelSwitch: vi.fn(),
+  },
   voiceDevices: [],
   voiceDeviceId: "",
   voiceInputLevel: 0,
@@ -132,7 +146,7 @@ const session = {
   refreshVoiceDevices: vi.fn(),
   toggleVoice: vi.fn(),
   changeTtsProvider: vi.fn(),
-  send: vi.fn(),
+  send: vi.fn(() => Promise.resolve(true)),
   interruptActive: vi.fn(),
   resetAll: vi.fn().mockResolvedValue(true),
   refreshMemories: vi.fn().mockResolvedValue(undefined),
@@ -457,7 +471,7 @@ describe("ChatWaifu usable demo", () => {
 
   it("sends typed messages from the desktop-pet hover composer", async () => {
     window.history.replaceState({}, "", "/desktop-pet");
-    session.send.mockResolvedValueOnce(undefined);
+    session.send.mockResolvedValueOnce(true);
 
     render(<CurrentProduct />);
 
@@ -471,8 +485,22 @@ describe("ChatWaifu usable demo", () => {
 
     await waitFor(() => {
       expect(session.send).toHaveBeenCalledWith("今天一起学 Python 吧");
+      expect((messageBox as HTMLInputElement).value).toBe("");
     });
-    expect((messageBox as HTMLInputElement).value).toBe("");
+  });
+
+  it("offers the same temporary GPT-Live choice on web and desktop", () => {
+    for (const route of ["/", "/desktop-pet"]) {
+      window.history.replaceState({}, "", route);
+      const view = render(<CurrentProduct />);
+      fireEvent.click(screen.getByLabelText("选择本次通话方式"));
+      fireEvent.click(screen.getByRole("button", { name: /GPT‑Live/ }));
+      expect(session.voiceCall.selectEngine).toHaveBeenLastCalledWith(
+        "openai_live",
+      );
+      view.unmount();
+    }
+    expect(session.voiceCall.selectEngine).toHaveBeenCalledTimes(2);
   });
 
   it("reveals desktop-pet controls from pointer presence without focus", () => {

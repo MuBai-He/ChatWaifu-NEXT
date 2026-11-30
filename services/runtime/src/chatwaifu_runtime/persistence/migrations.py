@@ -1631,4 +1631,14 @@ MIGRATIONS = (
     (49, HARNESS_MIGRATION),
     (50, CALENDAR_PUSH_MIGRATION),
     (51, HARNESS_METRICS_MIGRATION),
+    (
+        52,
+        """
+        ALTER TABLE realtime_configurations ADD COLUMN live_voice TEXT NOT NULL DEFAULT 'marin';
+        ALTER TABLE realtime_configurations ADD COLUMN live_responses_model TEXT NOT NULL
+            DEFAULT 'gpt-6-luna';
+        ALTER TABLE realtime_configurations ADD COLUMN live_egress_consent INTEGER NOT NULL
+            DEFAULT 0 CHECK(live_egress_consent IN (0, 1));
+        """,
+    ),
 )

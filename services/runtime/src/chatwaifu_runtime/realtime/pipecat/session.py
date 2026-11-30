@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from uuid import UUID
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
@@ -36,12 +36,14 @@ from chatwaifu_runtime.realtime.cloud.context import (
     EgressGrant,
     PolicyDeniedError,
 )
-from chatwaifu_runtime.realtime.cloud.media import CloudRealtimeMediaBridge
+from chatwaifu_runtime.realtime.cloud.factory import CloudMediaBridge
+from chatwaifu_runtime.realtime.cloud.live_media import LiveMediaBridge
 from chatwaifu_runtime.realtime.configuration import (
+    CallEngine,
     RealtimeConfigurationService,
     RealtimeConnectionSnapshot,
 )
-from chatwaifu_runtime.realtime.contracts import SttBackend
+from chatwaifu_runtime.realtime.contracts import SttBackend, VoiceTurnIdentity
 from chatwaifu_runtime.realtime.pipecat.processor import VoiceDomainBridgeProcessor
 
 _LOGGER = logging.getLogger(__name__)
@@ -54,6 +56,8 @@ class WebRtcOffer:
     pc_id: str | None = None
     restart_pc: bool = False
     activation_mode: str = "push_to_talk"
+    engine: CallEngine | None = None
+    replace_pc_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +70,7 @@ class WebRtcCandidate:
 @dataclass(slots=True)
 class _PcConnectionSnapshot:
     snapshot: RealtimeConnectionSnapshot
-    bridge_factory: Callable[[UUID], Awaitable[CloudRealtimeMediaBridge]] | None
+    bridge_factory: Callable[[UUID], Awaitable[CloudMediaBridge]] | None
 
 
 class PipecatMediaAdapter:
@@ -83,13 +87,13 @@ class PipecatMediaAdapter:
         companion_settings: CompanionSettingsService,
         activity: ActivityTracker,
         resource_activity: Callable[[], None],
-        cloud_bridge_factory: Callable[[UUID], Awaitable[CloudRealtimeMediaBridge]] | None = None,
+        cloud_bridge_factory: Callable[[UUID], Awaitable[CloudMediaBridge]] | None = None,
         configuration_service: RealtimeConfigurationService | None = None,
         egress_gateway: CloudEgressGateway | Callable[[], CloudEgressGateway] | None = None,
         bridge_factory_builder: (
             Callable[
                 [RealtimeConnectionSnapshot],
-                Callable[[UUID], Awaitable[CloudRealtimeMediaBridge]],
+                Callable[[UUID], Awaitable[CloudMediaBridge]],
             ]
             | None
         ) = None,
@@ -127,7 +131,8 @@ class PipecatMediaAdapter:
         self._session_locks: dict[UUID, asyncio.Lock] = {}
         self._admin_lock = asyncio.Lock()
         self._session_lock_users: dict[UUID, int] = {}
-        self._prepared_bridges: dict[str, CloudRealtimeMediaBridge] = {}
+        self._live_bridges: dict[str, LiveMediaBridge] = {}
+        self._prepared_bridges: dict[str, CloudMediaBridge] = {}
         self._pc_snapshots: dict[str, _PcConnectionSnapshot] = {}
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
         self._connections: dict[str, SmallWebRTCConnection] = {}
@@ -156,26 +161,71 @@ class PipecatMediaAdapter:
             _api_key=raw_key,
         )
 
+    def _select_engine(
+        self, snapshot: RealtimeConnectionSnapshot, engine: CallEngine | None
+    ) -> RealtimeConnectionSnapshot:
+        if engine is None:
+            return snapshot
+        if engine == "cascade":
+            return replace(snapshot, connection_mode="cascade")
+        if engine == "fake":
+            if snapshot.engine != "fake":
+                raise ValueError("测试语音模式不可用")
+            return snapshot
+        return replace(snapshot, connection_mode="cloud_realtime", cloud_backend=engine)
+
+    def check_engine(self, session_id: UUID, engine: CallEngine | None) -> CallEngine:
+        target = self._select_engine(self._capture_snapshot(), engine)
+        self._validate_admission(target, session_id, grant=False)
+        return target.engine
+
+    def _live_bridge(self, session_id: UUID, pc_id: str) -> LiveMediaBridge:
+        bridge = self._live_bridges.get(pc_id)
+        if bridge is None or self._sessions.get(pc_id) != session_id:
+            raise ValueError("这通 Live 通话已经结束或切换")
+        return bridge
+
+    def has_live_call(self, session_id: UUID) -> bool:
+        return any(
+            self._sessions.get(pc_id) == session_id and not bridge.closed_event.is_set()
+            for pc_id, bridge in self._live_bridges.items()
+        )
+
+    async def submit_live_text(
+        self, session_id: UUID, pc_id: str, text: str, message_id: UUID
+    ) -> VoiceTurnIdentity:
+        return await self._live_bridge(session_id, pc_id).submit_text(text, message_id)
+
+    async def interrupt_live(self, session_id: UUID, pc_id: str) -> None:
+        await self._live_bridge(session_id, pc_id).interrupt_call()
+
     def _get_egress_gateway(self) -> CloudEgressGateway | None:
         if callable(self._egress_gateway):
             return self._egress_gateway()
         return self._egress_gateway
 
-    def _validate_admission(self, snapshot: RealtimeConnectionSnapshot, session_id: UUID) -> None:
+    def _validate_admission(
+        self, snapshot: RealtimeConnectionSnapshot, session_id: UUID, *, grant: bool = True
+    ) -> None:
         if snapshot.connection_mode != "cloud_realtime":
             return
-        if snapshot.cloud_backend == "openai":
-            if not snapshot.model.strip():
+        if snapshot.cloud_backend in {"openai", "openai_live"}:
+            if snapshot.cloud_backend == "openai" and not snapshot.model.strip():
                 raise ValueError("云端语音配置无效，未配置模型。")
             if not snapshot.api_key or not snapshot.api_key.strip():
                 raise ValueError("云端语音配置无效，未配置 API Key。")
-        if not snapshot.cloud_egress_consent:
+        consent = (
+            snapshot.live_egress_consent
+            if snapshot.cloud_backend == "openai_live"
+            else snapshot.cloud_egress_consent
+        )
+        if not consent:
             raise PermissionError("云端语音未获授权，请检查出网设置。")
         egress_gw = self._get_egress_gateway()
         if egress_gw is not None:
             if egress_gw.policy_mode == "deny":
                 raise PermissionError("云端语音未获授权，请检查出网设置。")
-            if egress_gw.policy_mode == "ask":
+            if grant and egress_gw.policy_mode == "ask":
                 allowed_kinds = {
                     "safety",
                     "persona",
@@ -197,7 +247,7 @@ class PipecatMediaAdapter:
 
     def _resolve_bridge_factory(
         self, snapshot: RealtimeConnectionSnapshot
-    ) -> Callable[[UUID], Awaitable[CloudRealtimeMediaBridge]] | None:
+    ) -> Callable[[UUID], Awaitable[CloudMediaBridge]] | None:
         if snapshot.connection_mode == "cascade":
             return None
         bootstrap_key = self._config.openai.api_key
@@ -260,8 +310,8 @@ class PipecatMediaAdapter:
     async def _prepare_cloud_bridge(
         self,
         session_id: UUID,
-        bridge_factory: Callable[[UUID], Awaitable[CloudRealtimeMediaBridge]] | None,
-    ) -> CloudRealtimeMediaBridge:
+        bridge_factory: Callable[[UUID], Awaitable[CloudMediaBridge]] | None,
+    ) -> CloudMediaBridge:
         if bridge_factory is None:
             raise ValueError("Cloud realtime is not configured")
         try:
@@ -312,7 +362,16 @@ class PipecatMediaAdapter:
                     else:
                         bridge_factory = self._resolve_bridge_factory(snapshot)
                 else:
-                    self._validate_admission(snapshot, session_id)
+                    if offer.replace_pc_id is not None and any(
+                        owner == session_id
+                        and pc_id != offer.replace_pc_id
+                        and pc_id in self._tasks
+                        and not self._tasks[pc_id].done()
+                        for pc_id, owner in self._sessions.items()
+                    ):
+                        raise ValueError("当前通话已切换，请刷新语音状态")
+                    snapshot = self._select_engine(snapshot, offer.engine)
+                    self._validate_admission(snapshot, session_id, grant=False)
                     bridge_factory = self._resolve_bridge_factory(snapshot)
 
                 if not is_renegotiation:
@@ -361,8 +420,9 @@ class PipecatMediaAdapter:
 
                 created_tasks: list[asyncio.Task[None]] = []
                 created_connections: list[SmallWebRTCConnection] = []
-                prepared: CloudRealtimeMediaBridge | None = None
+                prepared: CloudMediaBridge | None = None
                 if not is_renegotiation and snapshot.connection_mode == "cloud_realtime":
+                    self._validate_admission(snapshot, session_id)
                     prepared = await self._prepare_cloud_bridge(session_id, bridge_factory)
 
                 async def start_connection(connection: SmallWebRTCConnection) -> None:
@@ -394,7 +454,7 @@ class PipecatMediaAdapter:
                         raise RuntimeError("WebRTC signaling did not produce an answer")
                     if self._closing:
                         raise RuntimeError("Realtime adapter closed during admission")
-                    return answer
+                    return {**answer, "engine": snapshot.engine}
                 except BaseException:
                     try:
                         for task in created_tasks:
@@ -478,7 +538,7 @@ class PipecatMediaAdapter:
         connection: SmallWebRTCConnection,
         activation_mode: str,
     ) -> None:
-        cloud_bridge: CloudRealtimeMediaBridge | None = None
+        cloud_bridge: CloudMediaBridge | None = None
         worker: PipelineWorker | None = None
         watcher_task: asyncio.Task[None] | None = None
 
@@ -524,6 +584,8 @@ class PipecatMediaAdapter:
                 cloud_bridge = self._prepared_bridges.pop(connection.pc_id, None)
                 if cloud_bridge is None:
                     cloud_bridge = await current_bridge_factory(session_id)
+                if isinstance(cloud_bridge, LiveMediaBridge):
+                    self._live_bridges[connection.pc_id] = cloud_bridge
                 pipeline = Pipeline([transport.input(), vad, cloud_bridge, transport.output()])
             else:
                 bridge = VoiceDomainBridgeProcessor(
@@ -608,6 +670,7 @@ class PipecatMediaAdapter:
             error = task.exception()
             if error is not None:
                 _LOGGER.error("Realtime connection %s ended: %s", pc_id, type(error).__name__)
+        self._live_bridges.pop(pc_id, None)
         self._tasks.pop(pc_id, None)
         self._sessions.pop(pc_id, None)
         self._pc_snapshots.pop(pc_id, None)

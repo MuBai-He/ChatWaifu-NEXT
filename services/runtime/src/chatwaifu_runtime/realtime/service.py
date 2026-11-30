@@ -3,6 +3,8 @@
 from typing import Protocol
 from uuid import UUID
 
+from chatwaifu_runtime.realtime.configuration import CallEngine
+from chatwaifu_runtime.realtime.contracts import VoiceTurnIdentity
 from chatwaifu_runtime.realtime.pipecat.session import (
     WebRtcCandidate,
     WebRtcOffer,
@@ -14,6 +16,16 @@ class BackendMediaAdapter(Protocol):
     def active_connections(self) -> int: ...
 
     async def offer(self, session_id: UUID, offer: WebRtcOffer) -> dict[str, str]: ...
+
+    def check_engine(self, session_id: UUID, engine: CallEngine | None) -> CallEngine: ...
+
+    def has_live_call(self, session_id: UUID) -> bool: ...
+
+    async def submit_live_text(
+        self, session_id: UUID, pc_id: str, text: str, message_id: UUID
+    ) -> VoiceTurnIdentity: ...
+
+    async def interrupt_live(self, session_id: UUID, pc_id: str) -> None: ...
 
     async def patch(self, pc_id: str, candidates: list[WebRtcCandidate]) -> None: ...
 
@@ -39,6 +51,8 @@ class VoiceMediaService:
         pc_id: str | None,
         restart_pc: bool,
         activation_mode: str,
+        engine: CallEngine | None = None,
+        replace_pc_id: str | None = None,
     ) -> dict[str, str]:
         return await self._adapter.offer(
             session_id,
@@ -48,8 +62,24 @@ class VoiceMediaService:
                 pc_id=pc_id,
                 restart_pc=restart_pc,
                 activation_mode=activation_mode,
+                engine=engine,
+                replace_pc_id=replace_pc_id,
             ),
         )
+
+    def check_engine(self, session_id: UUID, engine: CallEngine | None) -> CallEngine:
+        return self._adapter.check_engine(session_id, engine)
+
+    def has_live_call(self, session_id: UUID) -> bool:
+        return self._adapter.has_live_call(session_id)
+
+    async def submit_live_text(
+        self, session_id: UUID, pc_id: str, text: str, message_id: UUID
+    ) -> VoiceTurnIdentity:
+        return await self._adapter.submit_live_text(session_id, pc_id, text, message_id)
+
+    async def interrupt_live(self, session_id: UUID, pc_id: str) -> None:
+        await self._adapter.interrupt_live(session_id, pc_id)
 
     async def patch(
         self,

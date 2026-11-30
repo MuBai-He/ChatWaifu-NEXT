@@ -1,3 +1,4 @@
+import { VoiceCallMenu } from "../chat/VoiceCallMenu";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AssistantDelivery } from "../personal-assistant/AssistantDelivery";
 import { ProductIcon } from "../../components/ProductIcon";
@@ -33,6 +34,7 @@ export function DesktopPetPage() {
     resetting,
     sessionId,
     voiceState,
+    voiceCall,
     voiceConnected,
     voiceActivationMode,
     voiceTransmitting,
@@ -40,6 +42,7 @@ export function DesktopPetPage() {
     beginPushToTalk,
     endPushToTalk,
     toggleVoice,
+    interruptActive,
     send,
   } = useChatSession({ playbackEnabled: true });
   const [controlError, setControlError] = useState<string | null>(null);
@@ -144,11 +147,11 @@ export function DesktopPetPage() {
 
   const sendDraft = async () => {
     const text = draft.trim();
-    if (!text || !canSend || sending) return;
-    setDraft("");
+    if (!text || !canSend || sending || !voiceCall.canSendDuringVoice) return;
     setSending(true);
     try {
-      await send(text);
+      if (await send(text))
+        setDraft((current) => (current === draft ? "" : current));
     } finally {
       setSending(false);
     }
@@ -273,7 +276,12 @@ export function DesktopPetPage() {
           type="submit"
           aria-label="发送文字消息"
           title="发送"
-          disabled={!canSend || sending || !draft.trim()}
+          disabled={
+            !canSend ||
+            sending ||
+            !voiceCall.canSendDuringVoice ||
+            !draft.trim()
+          }
         >
           <ProductIcon name="send" />
         </button>
@@ -332,6 +340,12 @@ export function DesktopPetPage() {
         >
           <ProductIcon name="microphone" />
         </button>
+        <VoiceCallMenu
+          call={voiceCall}
+          disabled={!canUseVoice}
+          onSettings={() => void openControlCenter()}
+          onInterrupt={() => void interruptActive()}
+        />
         {voiceConnected && voiceActivationMode === "push_to_talk" ? (
           <button
             className={voiceTransmitting ? "active transmitting" : ""}

@@ -696,7 +696,7 @@
   color: var(--settings-muted);
   font-size: 13px;
 }
-.settings-shell.settings-controls .realtime-field :is(input, select) {
+.settings-shell.settings-controls .realtime-field > :is(input, select) {
   font-size: 14px;
   color: var(--settings-text);
   background: var(--settings-control-background);

@@ -29,6 +29,11 @@ export function RealtimeConfigurationPanel({
     useState<RealtimeConfigurationSnapshot | null>(null);
   const [connectionMode, setConnectionMode] =
     useState<RealtimeConnectionMode>("cascade");
+  const [backend, setBackend] = useState<"openai" | "openai_live">("openai");
+  const [liveVoice, setLiveVoice] = useState("marin");
+  const [liveResponsesModel, setLiveResponsesModel] = useState("gpt-6-luna");
+  const [liveConsent, setLiveConsent] = useState(false);
+  const [showLive, setShowLive] = useState(false);
   const [model, setModel] = useState("");
   const [voice, setVoice] = useState("marin");
   const [transcriptionModel, setTranscriptionModel] = useState(
@@ -63,6 +68,10 @@ export function RealtimeConfigurationPanel({
   const applySnapshot = useCallback((data: RealtimeConfigurationSnapshot) => {
     setSnapshot(data);
     setConnectionMode(data.connection_mode);
+    setBackend(data.cloud_backend === "openai_live" ? "openai_live" : "openai");
+    setLiveVoice(data.live_voice ?? "marin");
+    setLiveResponsesModel(data.live_responses_model ?? "gpt-6-luna");
+    setLiveConsent(data.live_egress_consent ?? false);
     setModel(data.model);
     setVoice(data.voice || "marin");
     setTranscriptionModel(data.transcription_model || "gpt-4o-mini-transcribe");
@@ -229,6 +238,8 @@ export function RealtimeConfigurationPanel({
     dirtyRef.current = true;
   };
 
+  const supportsLive = snapshot?.live_voice !== undefined;
+
   const handleSave = async () => {
     if (loading || saving || !snapshot) return;
 
@@ -254,7 +265,18 @@ export function RealtimeConfigurationPanel({
       schema_version: "1.0",
       expected_revision: snapshot.revision,
       connection_mode: connectionMode,
-      cloud_backend: "openai",
+      cloud_backend: backend,
+      ...(supportsLive &&
+      (backend === "openai_live" ||
+        liveConsent !== (snapshot.live_egress_consent ?? false) ||
+        liveVoice !== (snapshot.live_voice ?? "marin") ||
+        liveResponsesModel !== (snapshot.live_responses_model ?? "gpt-6-luna"))
+        ? {
+            live_voice: liveVoice.trim() || "marin",
+            live_responses_model: liveResponsesModel.trim() || "gpt-6-luna",
+            live_egress_consent: liveConsent,
+          }
+        : {}),
       model: model.trim(),
       voice: voice.trim() || "marin",
       transcription_model:
@@ -310,6 +332,56 @@ export function RealtimeConfigurationPanel({
     missingRequirements.push("API Key");
   if (!cloudEgressConsent) missingRequirements.push("云端传输授权");
   const isCloudIncomplete = missingRequirements.length > 0;
+  const liveDefault =
+    connectionMode === "cloud_realtime" && backend === "openai_live";
+
+  const apiKeyField = (
+    <div className="realtime-field">
+      <span>
+        OpenAI API Key
+        {apiKeyConfigured ? (
+          <span className="realtime-badge-configured"> · 已配置</span>
+        ) : (
+          <span className="realtime-badge-missing"> · 未配置</span>
+        )}
+      </span>
+      <input
+        type="password"
+        aria-label="OpenAI API Key"
+        value={apiKey}
+        disabled={disabled || clearApiKey}
+        placeholder={
+          clearApiKey
+            ? "保存后将清除已有密钥"
+            : apiKeyConfigured
+              ? "留空保持原密钥"
+              : "输入 OpenAI API Key"
+        }
+        autoComplete="new-password"
+        onChange={(e) => {
+          setApiKey(e.target.value);
+          markDirty();
+        }}
+      />
+      {apiKeyConfigured && (
+        <label className="realtime-checkbox-row realtime-clear-key-row">
+          <input
+            type="checkbox"
+            aria-label="清除已配置的 API Key"
+            checked={clearApiKey}
+            disabled={disabled}
+            onChange={(e) => {
+              const checked = e.target.checked;
+              setClearApiKey(checked);
+              if (checked) setApiKey("");
+              markDirty();
+            }}
+          />
+          <span>清除已配置的 API Key</span>
+        </label>
+      )}
+    </div>
+  );
 
   return (
     <section
@@ -319,7 +391,7 @@ export function RealtimeConfigurationPanel({
       <header>
         <div>
           <h2>实时语音设置</h2>
-          <p>选择现有角色声线，或使用 OpenAI 自然实时语音。</p>
+          <p>选择通话引擎，配置相应的模型、音色和工具。</p>
         </div>
         {loading && !snapshot && (
           <span className="realtime-loading-badge" role="status">
@@ -331,7 +403,7 @@ export function RealtimeConfigurationPanel({
         )}
       </header>
 
-      {connectionMode === "cloud_realtime" && (
+      {connectionMode === "cloud_realtime" && !liveDefault && (
         <div className="realtime-notice-banner" role="note">
           OpenAI
           直接处理声音并生成语音，使用其预设音色。此模式不会使用已配置的角色声线。
@@ -347,24 +419,35 @@ export function RealtimeConfigurationPanel({
 
       <div className="realtime-mode-selector-group">
         <label className="realtime-field realtime-field-wide">
-          <span>连接模式</span>
+          <span>默认通话方式</span>
           <select
             aria-label="连接模式"
-            value={connectionMode}
+            value={liveDefault ? "openai_live" : connectionMode}
             disabled={disabled}
             onChange={(e) => {
-              setConnectionMode(e.target.value as RealtimeConnectionMode);
+              const mode = e.target.value;
+              setConnectionMode(
+                mode === "cascade" ? "cascade" : "cloud_realtime",
+              );
+              if (mode !== "cascade")
+                setBackend(mode === "openai_live" ? "openai_live" : "openai");
               markDirty();
             }}
           >
             <option value="cascade">级联语音（现有角色声线）</option>
             <option value="cloud_realtime">自然实时语音（OpenAI）</option>
+            <option value="openai_live" disabled={!supportsLive}>
+              GPT‑Live 1.1（连续对话）
+            </option>
           </select>
           <small>
             {connectionMode === "cascade"
               ? "级联模式：语音转文字 → 对话模型回复 → 角色声音朗读。"
               : "实时模式：语音模型直接听取声音并生成语音。"}
           </small>
+          {snapshot && !supportsLive && (
+            <small>当前连接的 Runtime 版本尚未支持 GPT‑Live。</small>
+          )}
         </label>
       </div>
 
@@ -373,7 +456,7 @@ export function RealtimeConfigurationPanel({
           当前为级联语音模式，沿用已配置的角色声音。无需填写 OpenAI Realtime
           配置；是否联网取决于语音识别、对话模型和语音合成各自的设置。
         </div>
-      ) : (
+      ) : !liveDefault ? (
         <>
           <div className="realtime-fields-grid">
             <label className="realtime-field">
@@ -429,56 +512,10 @@ export function RealtimeConfigurationPanel({
                   markDirty();
                 }}
               />
-              <small>
-                用户实时语音转写模型（默认为 gpt-4o-mini-transcribe）。
-              </small>
+              <small>此 Realtime 模式的字幕和对话记录使用这个转写模型。</small>
             </label>
 
-            <div className="realtime-field">
-              <span>
-                OpenAI API Key
-                {apiKeyConfigured ? (
-                  <span className="realtime-badge-configured"> · 已配置</span>
-                ) : (
-                  <span className="realtime-badge-missing"> · 未配置</span>
-                )}
-              </span>
-              <input
-                type="password"
-                aria-label="OpenAI API Key"
-                value={apiKey}
-                disabled={disabled || clearApiKey}
-                placeholder={
-                  clearApiKey
-                    ? "保存后将清除已有密钥"
-                    : apiKeyConfigured
-                      ? "留空保持原密钥"
-                      : "输入 OpenAI API Key"
-                }
-                autoComplete="new-password"
-                onChange={(e) => {
-                  setApiKey(e.target.value);
-                  markDirty();
-                }}
-              />
-              {apiKeyConfigured && (
-                <label className="realtime-checkbox-row realtime-clear-key-row">
-                  <input
-                    type="checkbox"
-                    aria-label="清除已配置的 API Key"
-                    checked={clearApiKey}
-                    disabled={disabled}
-                    onChange={(e) => {
-                      const checked = e.target.checked;
-                      setClearApiKey(checked);
-                      if (checked) setApiKey("");
-                      markDirty();
-                    }}
-                  />
-                  <span>清除已配置的 API Key</span>
-                </label>
-              )}
-            </div>
+            {apiKeyField}
           </div>
 
           <label className="realtime-checkbox-row">
@@ -495,7 +532,7 @@ export function RealtimeConfigurationPanel({
             <div>
               <strong>允许云端只读工具调用</strong>
               <small>
-                在实时语音中仅允许调用内置只读工具（写入或需人工确认的工具将被隔离）。
+                此模式只提供内置只读工具。关闭后通话内的工具不可用，也不会弹出确认卡。
               </small>
             </div>
           </label>
@@ -530,7 +567,92 @@ export function RealtimeConfigurationPanel({
             </div>
           )}
         </>
-      )}
+      ) : null}
+
+      <details
+        open={liveDefault || showLive}
+        onToggle={(event) => {
+          if (!liveDefault) setShowLive(event.currentTarget.open);
+        }}
+      >
+        <summary>GPT‑Live 1.1 配置</summary>
+        {(showLive || liveDefault) && !supportsLive && (
+          <p>升级当前连接的 Runtime 后，可以配置语音主模型的音色和委派模型。</p>
+        )}
+        {(showLive || liveDefault) && supportsLive && (
+          <>
+            <div className="realtime-fields-grid">
+              <label className="realtime-field">
+                <span>语音主模型</span>
+                <input value="gpt-live-1.1" readOnly />
+                <small>直接听取并生成语音，同时返回字幕所需的转写。</small>
+              </label>
+              <label className="realtime-field">
+                <span>Live 音色</span>
+                <input
+                  value={liveVoice}
+                  disabled={disabled}
+                  onChange={(e) => {
+                    setLiveVoice(e.target.value);
+                    markDirty();
+                  }}
+                />
+              </label>
+              <label className="realtime-field">
+                <span>委派模型（Responses）</span>
+                <input
+                  value={liveResponsesModel}
+                  disabled={disabled}
+                  onChange={(e) => {
+                    setLiveResponsesModel(e.target.value);
+                    markDirty();
+                  }}
+                />
+                <small>处理需要推理或调用工具的委派任务。</small>
+              </label>
+              {(liveDefault || connectionMode === "cascade") && apiKeyField}
+            </div>
+            <label className="realtime-checkbox-row">
+              <input
+                type="checkbox"
+                checked={liveConsent}
+                disabled={disabled}
+                onChange={(e) => {
+                  setLiveConsent(e.target.checked);
+                  markDirty();
+                }}
+              />
+              <span>
+                允许 GPT‑Live 在通话中持续向 OpenAI
+                发送麦克风音频和经授权的对话上下文。
+              </span>
+            </label>
+            {(liveDefault || connectionMode === "cascade") && (
+              <label className="realtime-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={cloudToolsEnabled}
+                  disabled={disabled}
+                  onChange={(e) => {
+                    setCloudToolsEnabled(e.target.checked);
+                    markDirty();
+                  }}
+                />
+                <div>
+                  <strong>允许 GPT‑Live 调用授权工具</strong>
+                  <small>
+                    开启后按工具权限执行，需确认的操作会显示确认卡。关闭后通话内的工具不可用。
+                    与自然实时语音共用此开关。
+                  </small>
+                </div>
+              </label>
+            )}
+            {!liveDefault && connectionMode === "cloud_realtime" && (
+              <p>GPT‑Live 与自然实时语音共用上方的工具开关。</p>
+            )}
+          </>
+        )}
+      </details>
 
       {snapshot && snapshot.active_connections > 0 && (
         <div className="realtime-active-connections-notice" role="status">

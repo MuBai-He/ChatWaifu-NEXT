@@ -95,12 +95,15 @@ class SubmitTextRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     text: str = Field(min_length=1, max_length=20_000)
+    voice_pc_id: str | None = Field(default=None, min_length=1, max_length=256)
+    message_id: UUID | None = None
 
 
 class InterruptRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reason: str = Field(default="user_interruption", min_length=1, max_length=200)
+    voice_pc_id: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 class ResetSessionRequest(BaseModel):
@@ -138,6 +141,8 @@ class WebRtcOfferRequest(BaseModel):
     pc_id: str | None = Field(default=None, min_length=1, max_length=256)
     restart_pc: bool = False
     activation_mode: Literal["push_to_talk", "open_mic"] = "push_to_talk"
+    engine: Literal["cascade", "openai", "openai_live", "fake"] | None = None
+    replace_pc_id: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 class WebRtcIceCandidate(BaseModel):

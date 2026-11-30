@@ -8,7 +8,7 @@ from typing import Literal
 from chatwaifu_runtime.persistence.database import Database
 
 type ConnectionMode = Literal["cascade", "cloud_realtime"]
-type CloudBackend = Literal["openai", "fake"]
+type CloudBackend = Literal["openai", "openai_live", "fake"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +25,9 @@ class RealtimeConfigurationRecord:
     cloud_egress_consent: bool
     secret_key_ref: str | None
     updated_at: str
+    live_voice: str = "marin"
+    live_responses_model: str = "gpt-6-luna"
+    live_egress_consent: bool = False
 
 
 class SQLiteRealtimeConfigurationRepository:
@@ -39,7 +42,8 @@ class SQLiteRealtimeConfigurationRepository:
                 """
                 SELECT id, schema_version, revision, connection_mode, cloud_backend,
                        model, voice, transcription_model, cloud_tools_enabled,
-                       cloud_egress_consent, secret_key_ref, updated_at
+                       cloud_egress_consent, secret_key_ref, updated_at,
+                       live_voice, live_responses_model, live_egress_consent
                 FROM realtime_configurations
                 WHERE id = 'default'
                 """
@@ -61,6 +65,9 @@ class SQLiteRealtimeConfigurationRepository:
                 cloud_egress_consent=bool(row[9]),
                 secret_key_ref=str(row[10]) if row[10] is not None else None,
                 updated_at=str(row[11]),
+                live_voice=str(row[12]),
+                live_responses_model=str(row[13]),
+                live_egress_consent=bool(row[14]),
             )
 
     async def insert_configuration(self, record: RealtimeConfigurationRecord) -> None:
@@ -70,8 +77,9 @@ class SQLiteRealtimeConfigurationRepository:
                 INSERT INTO realtime_configurations (
                     id, schema_version, revision, connection_mode, cloud_backend,
                     model, voice, transcription_model, cloud_tools_enabled,
-                    cloud_egress_consent, secret_key_ref, updated_at
-                ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cloud_egress_consent, secret_key_ref, updated_at,
+                       live_voice, live_responses_model, live_egress_consent
+                ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.schema_version,
@@ -85,6 +93,9 @@ class SQLiteRealtimeConfigurationRepository:
                     int(record.cloud_egress_consent),
                     record.secret_key_ref,
                     record.updated_at,
+                    record.live_voice,
+                    record.live_responses_model,
+                    int(record.live_egress_consent),
                 ),
             )
 
@@ -105,7 +116,10 @@ class SQLiteRealtimeConfigurationRepository:
                     cloud_tools_enabled = ?,
                     cloud_egress_consent = ?,
                     secret_key_ref = ?,
-                    updated_at = ?
+                    updated_at = ?,
+                    live_voice = ?,
+                    live_responses_model = ?,
+                    live_egress_consent = ?
                 WHERE id = 'default' AND revision = ?
                 """,
                 (
@@ -120,6 +134,9 @@ class SQLiteRealtimeConfigurationRepository:
                     int(record.cloud_egress_consent),
                     record.secret_key_ref,
                     record.updated_at,
+                    record.live_voice,
+                    record.live_responses_model,
+                    int(record.live_egress_consent),
                     expected_revision,
                 ),
             )

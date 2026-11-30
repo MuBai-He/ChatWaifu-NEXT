@@ -63,7 +63,9 @@ class RealtimeSocket(Protocol):
 type SocketConnector = Callable[[str, str, float], Awaitable[RealtimeSocket]]
 
 
-async def _connect(url: str, api_key: str, handshake_seconds: float) -> RealtimeSocket:
+async def connect_realtime_socket(
+    url: str, api_key: str, handshake_seconds: float
+) -> RealtimeSocket:
     # WebSocket debug logging can contain handshake headers and raw audio/text.
     wire_logger = logging.Logger("chatwaifu.openai_realtime.wire", level=logging.WARNING)
     wire_logger.addHandler(logging.NullHandler())
@@ -77,6 +79,9 @@ async def _connect(url: str, api_key: str, handshake_seconds: float) -> Realtime
         compression=None,
         logger=wire_logger,
     )
+
+
+_connect = connect_realtime_socket
 
 
 class OpenAIRealtimeBackend:

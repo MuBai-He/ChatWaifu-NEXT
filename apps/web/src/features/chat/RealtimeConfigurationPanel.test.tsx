@@ -81,6 +81,57 @@ describe("RealtimeConfigurationPanel", () => {
     vi.restoreAllMocks();
   });
 
+  it("keeps GPT-Live model and delegation separate from Realtime transcription", async () => {
+    vi.mocked(realtimeClient.getRealtimeConfiguration).mockResolvedValueOnce({
+      ...sampleSnapshot,
+      live_voice: "marin",
+      live_responses_model: "gpt-6-luna",
+      live_egress_consent: false,
+    });
+
+    render(<RealtimeConfigurationPanel />);
+
+    const option = await screen.findByRole<HTMLOptionElement>("option", {
+      name: /GPT‑Live 1.1/,
+    });
+    await waitFor(() => expect(option.disabled).toBe(false));
+    fireEvent.change(screen.getByLabelText("连接模式"), {
+      target: { value: "openai_live" },
+    });
+
+    const voiceModel = screen.getByLabelText<HTMLInputElement>(/语音主模型/);
+    expect(voiceModel.value).toBe("gpt-live-1.1");
+    expect(voiceModel.readOnly).toBe(true);
+    expect(screen.queryByLabelText("转写模型")).toBeNull();
+
+    fireEvent.change(screen.getByLabelText(/委派模型（Responses）/), {
+      target: { value: "gpt-6-sol" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+
+    await waitFor(() =>
+      expect(realtimeClient.updateRealtimeConfiguration).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cloud_backend: "openai_live",
+          live_responses_model: "gpt-6-sol",
+          transcription_model: sampleSnapshot.transcription_model,
+        }),
+        expect.any(AbortSignal),
+      ),
+    );
+  });
+
+  it("tells the owner when the connected Runtime lacks GPT-Live", async () => {
+    render(<RealtimeConfigurationPanel />);
+    expect(
+      await screen.findByText(/Runtime 版本尚未支持 GPT‑Live/),
+    ).toBeTruthy();
+    const option = screen.getByRole<HTMLOptionElement>("option", {
+      name: /GPT‑Live 1.1/,
+    });
+    expect(option.disabled).toBe(true);
+  });
+
   it("loadredactedconfiguredkeyblank: loads redacted configured key with blank input and configured status", async () => {
     vi.mocked(realtimeClient.getRealtimeConfiguration).mockResolvedValueOnce({
       ...sampleSnapshot,

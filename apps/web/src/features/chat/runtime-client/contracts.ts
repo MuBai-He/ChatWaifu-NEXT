@@ -411,7 +411,11 @@ export type RealtimeConnectionMode = z.infer<
   typeof realtimeConnectionModeSchema
 >;
 
-export const realtimeCloudBackendSchema = z.enum(["openai", "fake"]);
+export const realtimeCloudBackendSchema = z.enum([
+  "openai",
+  "openai_live",
+  "fake",
+]);
 export type RealtimeCloudBackend = z.infer<typeof realtimeCloudBackendSchema>;
 
 export const realtimeConfigurationSnapshotSchema = z
@@ -427,6 +431,9 @@ export const realtimeConfigurationSnapshotSchema = z
     cloud_egress_consent: z.boolean(),
     api_key_configured: z.boolean(),
     active_connections: z.number().int().nonnegative(),
+    live_voice: z.string().optional(),
+    live_responses_model: z.string().optional(),
+    live_egress_consent: z.boolean().optional(),
   })
   .passthrough();
 
@@ -439,7 +446,7 @@ export const realtimeConfigurationUpdateSchema = z
     schema_version: z.literal("1.0"),
     expected_revision: z.number().int().nonnegative(),
     connection_mode: realtimeConnectionModeSchema,
-    cloud_backend: z.literal("openai"),
+    cloud_backend: z.enum(["openai", "openai_live"]),
     model: z.string(),
     voice: z.string(),
     transcription_model: z.string(),
@@ -447,6 +454,9 @@ export const realtimeConfigurationUpdateSchema = z
     cloud_egress_consent: z.boolean(),
     api_key: z.string().nullable().optional(),
     clear_api_key: z.boolean().optional(),
+    live_voice: z.string().optional(),
+    live_responses_model: z.string().optional(),
+    live_egress_consent: z.boolean().optional(),
   })
   .passthrough();
 

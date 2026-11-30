@@ -1,0 +1,95 @@
+.voice-call-menu {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+  font-size: 0.8rem;
+}
+
+.voice-call-menu details > summary {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.35rem 0.5rem;
+  cursor: pointer;
+  list-style: none;
+  white-space: nowrap;
+}
+
+.voice-call-menu summary::-webkit-details-marker {
+  display: none;
+}
+
+.voice-call-menu-options,
+.voice-call-menu-status {
+  display: grid;
+  gap: 0.3rem;
+  padding: 0.45rem;
+  border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+  border-radius: 0.65rem;
+  background: #35203b;
+  color: #fff5fc;
+}
+
+.voice-call-menu-options {
+  position: absolute;
+  z-index: 10;
+  inset-inline-start: 0;
+  bottom: calc(100% + 0.35rem);
+  width: min(14rem, 70vw);
+}
+
+.voice-call-menu .voice-call-menu-options button,
+.voice-call-menu .voice-call-menu-status button {
+  color: inherit;
+  font-size: 0.8rem;
+}
+
+.voice-call-menu .voice-call-menu-options button {
+  width: 100%;
+  align-items: start;
+  text-align: start;
+}
+
+.voice-call-menu .voice-call-menu-options small {
+  display: block;
+  color: #efbddc;
+  font-size: 0.72rem;
+  letter-spacing: normal;
+}
+
+.voice-call-menu-status {
+  position: absolute;
+  z-index: 9;
+  bottom: calc(100% + 0.35rem);
+  inset-inline-start: 0;
+  min-width: min(13rem, 60vw);
+}
+
+.desktop-pet-actions .voice-call-menu > details > summary {
+  min-height: 30px;
+  padding-block: 0;
+  border: 1px solid rgb(255 224 242 / 36%);
+  border-radius: 3px 10px;
+  color: rgb(255 245 251 / 90%);
+  background: rgb(53 27 56 / 76%);
+}
+
+.desktop-pet-actions .voice-call-menu button {
+  display: block;
+  width: auto;
+  height: auto;
+  min-height: 30px;
+  padding: 0.35rem 0.5rem;
+}
+
+.desktop-pet-actions .voice-call-menu-options,
+.desktop-pet-actions .voice-call-menu-status {
+  inset-inline-start: auto;
+  inset-inline-end: 0;
+}
+
+.desktop-pet-actions .voice-call-menu-options button {
+  width: 100%;
+}

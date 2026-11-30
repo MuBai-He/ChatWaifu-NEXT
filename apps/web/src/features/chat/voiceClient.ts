@@ -16,6 +16,8 @@ export type VoiceConnectionState =
   | "connected"
   | "failed";
 
+export type VoiceEngine = "cascade" | "openai" | "openai_live" | "fake";
+
 export type VoiceActivationMode = "push_to_talk" | "open_mic";
 
 export interface VoiceDevice {
@@ -29,6 +31,7 @@ export interface VoiceClientCallbacks {
   onDevicesChange: (devices: VoiceDevice[], selectedDeviceId: string) => void;
   onPlaybackReceipt: (receipt: PlaybackAckReceipt) => void;
   onError: (message: string) => void;
+  onEngineChange?: (engine: VoiceEngine | null) => void;
 }
 
 interface RemotePlaybackSegment {
@@ -85,6 +88,8 @@ export class BrowserVoiceClient {
   private requestedDeviceId = "";
   private activeDeviceId = "";
   private activePcId: string | null = null;
+  private engine: VoiceEngine | null = null;
+  private liveUserSpeaking = false;
   private activeRuntime: RuntimeConnection | null = null;
   private activeSessionId: string | null = null;
   private connectionEpoch = 0;
@@ -122,7 +127,46 @@ export class BrowserVoiceClient {
       }));
   }
 
-  async connect(sessionId: string, deviceId?: string): Promise<void> {
+  get connection(): { engine: VoiceEngine; pcId: string } | null {
+    return this.engine && this.activePcId
+      ? { engine: this.engine, pcId: this.activePcId }
+      : null;
+  }
+
+  get hasPendingMedia(): boolean {
+    return (
+      this.remotePlayback.length > 0 ||
+      (this.engine === "openai_live" && this.liveUserSpeaking)
+    );
+  }
+
+  async checkEngine(
+    sessionId: string,
+    engine?: VoiceEngine,
+  ): Promise<VoiceEngine> {
+    const runtime = await resolveRuntimeConnection();
+    const query = engine ? `?engine=${engine}` : "";
+    const response = await runtimeFetchWithConnection(
+      runtime,
+      `/v1/sessions/${sessionId}/webrtc/engine${query}`,
+      { cache: "no-store", signal: AbortSignal.timeout(10_000) },
+    );
+    if (!response.ok) {
+      const body = (await response.json().catch(() => null)) as {
+        detail?: string;
+      } | null;
+      throw new Error(body?.detail ?? "无法检查通话方式");
+    }
+    const result = (await response.json()) as { engine: VoiceEngine };
+    return result.engine;
+  }
+
+  async connect(
+    sessionId: string,
+    deviceId?: string,
+    engine?: VoiceEngine,
+    replacePcId?: string,
+  ): Promise<void> {
     if (this.disposed) return;
     const unavailableReason = BrowserVoiceClient.unavailableReason();
     if (unavailableReason) {
@@ -131,6 +175,7 @@ export class BrowserVoiceClient {
       throw new Error(unavailableReason);
     }
     this.desiredConnected = true;
+    this.engine = engine ?? null;
     this.sessionId = sessionId;
     this.requestedDeviceId = deviceId ?? "";
     this.reconnectAttempt = 0;
@@ -139,7 +184,7 @@ export class BrowserVoiceClient {
     this.installDeviceListener();
     const currentEpoch = this.connectionEpoch + 1;
     try {
-      await this.establish(false);
+      await this.establish(false, replacePcId);
     } catch (error: unknown) {
       if (this.connectionEpoch !== currentEpoch || !this.desiredConnected) {
         return;
@@ -163,8 +208,11 @@ export class BrowserVoiceClient {
     this.stopRemotePlayback(undefined, "interrupted");
     if (sessionId) this.sessionId = sessionId;
     await this.teardownConnection(true);
-    if (!this.disposed && !this.desiredConnected)
+    if (!this.disposed && !this.desiredConnected) {
+      this.engine = null;
+      this.callbacks.onEngineChange?.(null);
       this.callbacks.onStateChange("disconnected");
+    }
   }
 
   async dispose(sessionId?: string): Promise<void> {
@@ -186,6 +234,12 @@ export class BrowserVoiceClient {
 
   setActivationMode(mode: VoiceActivationMode): void {
     this.activationMode = mode;
+  }
+
+  stopLiveOutput(): void {
+    if (this.connection?.engine !== "openai_live") return;
+    if (this.output) this.output.muted = true;
+    this.stopRemotePlayback(undefined, "interrupted");
   }
 
   stopRemotePlayback(
@@ -223,13 +277,25 @@ export class BrowserVoiceClient {
     if (this.remotePlayback.length === 0) this.cancelPlaybackFrame();
   }
 
-  private async establish(reconnecting: boolean): Promise<void> {
+  private async establish(
+    reconnecting: boolean,
+    replacePcId?: string,
+  ): Promise<void> {
     const epoch = ++this.connectionEpoch;
     const targetSessionId = this.sessionId;
     if (!targetSessionId) {
       throw new Error("浏览器语音未指定会话 ID。");
     }
-    await this.teardownConnection(true);
+    this.stopRemotePlayback(undefined, "interrupted");
+    const previous = replacePcId ? this.activeRuntime : null;
+    if (previous && replacePcId) {
+      void runtimeFetchWithConnection(
+        previous,
+        `/v1/sessions/${targetSessionId}/webrtc?pc_id=${encodeURIComponent(replacePcId)}`,
+        { method: "DELETE", signal: AbortSignal.timeout(5_000) },
+      ).catch(() => undefined);
+    }
+    await this.teardownConnection(!replacePcId);
     if (!this.isDesired(epoch)) return;
     this.callbacks.onStateChange(reconnecting ? "reconnecting" : "requesting");
 
@@ -299,10 +365,11 @@ export class BrowserVoiceClient {
     this.dataChannel = dataChannel;
     dataChannel.onmessage = (event) => {
       if (this.isDesired(epoch) && peer === this.peer)
-        this.handleTransportMessage(event.data);
+        this.handleVoiceMessage(event.data);
     };
     for (const track of stream.getAudioTracks()) peer.addTrack(track, stream);
     peer.ontrack = (event) => {
+      if (!this.isDesired(epoch) || peer !== this.peer) return;
       const remoteStream = event.streams[0] ?? new MediaStream([event.track]);
       output.srcObject = remoteStream;
       void output.play().catch((error: unknown) => {
@@ -357,7 +424,10 @@ export class BrowserVoiceClient {
         body: JSON.stringify({
           sdp: local.sdp,
           type: "offer",
-          activation_mode: this.activationMode,
+          activation_mode:
+            this.engine === "openai_live" ? "open_mic" : this.activationMode,
+          ...(this.engine ? { engine: this.engine } : {}),
+          ...(replacePcId ? { replace_pc_id: replacePcId } : {}),
         }),
       },
     );
@@ -378,6 +448,7 @@ export class BrowserVoiceClient {
     }
     const answer = (await response.json()) as RTCSessionDescriptionInit & {
       pc_id?: string;
+      engine?: VoiceEngine;
     };
     if (!this.isDesired(epoch)) {
       if (answer.pc_id && targetSessionId) {
@@ -392,10 +463,32 @@ export class BrowserVoiceClient {
       return;
     }
     this.activePcId = answer.pc_id ?? null;
+    this.engine = answer.engine ?? this.engine ?? "cascade";
+    this.callbacks.onEngineChange?.(this.engine);
     await peer.setRemoteDescription(answer);
     const devices = await this.listInputDevices().catch(() => []);
     if (this.isDesired(epoch))
       this.callbacks.onDevicesChange(devices, this.activeDeviceId);
+  }
+
+  private handleVoiceMessage(data: unknown): void {
+    if (this.engine === "openai_live" && typeof data === "string") {
+      try {
+        const message = JSON.parse(data) as {
+          type?: string;
+          kind?: string;
+          value?: unknown;
+        } | null;
+        if (message?.type === "chatwaifu.live_activity") {
+          if (message.kind === "user_speaking")
+            this.liveUserSpeaking = message.value === true;
+          return;
+        }
+      } catch {
+        return;
+      }
+    }
+    this.handleTransportMessage(data);
   }
 
   private async resolveDeviceForConnection(
@@ -667,6 +760,7 @@ export class BrowserVoiceClient {
     const targetSessionId = this.activeSessionId;
     const runtime = this.activeRuntime;
     this.activePcId = null;
+    this.liveUserSpeaking = false;
     this.activeSessionId = null;
     this.activeRuntime = null;
     this.cancelHealthyTimer();

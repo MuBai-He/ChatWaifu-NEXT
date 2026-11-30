@@ -1,4 +1,4 @@
-import { useCallback, type RefObject } from "react";
+import { useCallback, useRef, type RefObject } from "react";
 
 import {
   getMemory,
@@ -13,6 +13,9 @@ import type { MemoryItem, TtsProviderSnapshot } from "./types";
 interface ChatSessionCommandOptions {
   sessionId: string | null;
   connection: "connecting" | "connected" | "offline";
+  getLivePcId: () => string | null;
+  stopLiveOutput: () => void;
+  voiceSwitching: boolean;
   activeGenerationRef: RefObject<string | null>;
   resetting: boolean;
   ttsSwitching: boolean;
@@ -39,6 +42,9 @@ export function useChatSessionCommands({
   sessionId,
   connection,
   activeGenerationRef,
+  getLivePcId,
+  stopLiveOutput,
+  voiceSwitching,
   resetting,
   ttsSwitching,
   ttsProviderId,
@@ -63,35 +69,61 @@ export function useChatSessionCommands({
     activeGenerationRef.current = null;
   }, [activeGenerationRef, stopAudio, stopText]);
 
+  const pendingText = useRef<{ key: string; messageId: string } | null>(null);
   const send = useCallback(
     async (text: string) => {
       const normalized = text.trim();
-      if (!sessionId || !normalized) return;
+      if (!sessionId || !normalized || voiceSwitching) return false;
       primePlayback();
       if (connection !== "connected") {
         setError("Runtime 事件通道尚未连接，请稍等片刻再发送。");
-        return;
+        return false;
       }
       setError(null);
-      cancelActiveOutput();
+      const pcId = getLivePcId();
+      if (!pcId) cancelActiveOutput();
       try {
-        await submitText(sessionId, normalized);
+        if (pcId) {
+          const key = JSON.stringify([sessionId, pcId, normalized]);
+          if (pendingText.current?.key !== key) {
+            pendingText.current = { key, messageId: crypto.randomUUID() };
+          }
+          await submitText(sessionId, normalized, {
+            pcId,
+            messageId: pendingText.current.messageId,
+          });
+          pendingText.current = null;
+        } else {
+          await submitText(sessionId, normalized);
+        }
+        return true;
       } catch (error: unknown) {
         setError(errorMessage(error, "消息发送失败"));
+        return false;
       }
     },
-    [cancelActiveOutput, connection, primePlayback, sessionId, setError],
+    [
+      cancelActiveOutput,
+      connection,
+      getLivePcId,
+      primePlayback,
+      sessionId,
+      setError,
+      voiceSwitching,
+    ],
   );
 
   const interruptActive = useCallback(async () => {
     if (!sessionId) return;
     cancelActiveOutput();
+    const pcId = getLivePcId();
+    if (pcId) stopLiveOutput();
     try {
-      await interrupt(sessionId);
+      await interrupt(sessionId, pcId ?? undefined);
     } catch (error: unknown) {
       setError(errorMessage(error, "打断失败"));
     }
-  }, [cancelActiveOutput, sessionId, setError]);
+  }, [cancelActiveOutput, getLivePcId, sessionId, setError, stopLiveOutput]);
 
   const changeTtsProvider = useCallback(
     async (providerId: string) => {

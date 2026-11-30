@@ -445,9 +445,9 @@ class ConversationService:
         provider: str = "cloud_realtime",
         utterance_id: UUID | None = None,
     ) -> None:
+        if not text:
+            return
         if role == "user":
-            if not text:
-                return
             if utterance_id is None:
                 # Fail closed: never fabricate utterance identity from turn_id
                 # or generation_id. The coordinator must supply the admitted one.
@@ -484,7 +484,7 @@ class ConversationService:
                 "occurred_at": datetime.now(UTC),
                 "source": "runtime.conversation",
                 "privacy": PrivacyLevel.LOCAL,
-                "payload": {"text_delta": text},
+                "payload": {"text": text},
             }
         )
         await self._publisher.publish_ephemeral(event)

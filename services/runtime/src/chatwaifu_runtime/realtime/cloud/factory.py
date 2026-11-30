@@ -27,16 +27,20 @@ from chatwaifu_runtime.realtime.cloud.context import (
 )
 from chatwaifu_runtime.realtime.cloud.contracts import (
     CloudRealtimeBackend,
+    CloudRealtimeSession,
     RealtimeContextPatch,
     RealtimeSkillCapability,
     RealtimeToolDefinition,
 )
 from chatwaifu_runtime.realtime.cloud.domain import RuntimeRealtimeDomainSink
+from chatwaifu_runtime.realtime.cloud.live import OpenAILiveBackend, OpenAILiveSession
+from chatwaifu_runtime.realtime.cloud.live_media import LiveMediaBridge
 from chatwaifu_runtime.realtime.cloud.media import CloudRealtimeMediaBridge
 from chatwaifu_runtime.realtime.cloud.tools import CloudToolBridge
 from chatwaifu_runtime.runtime_skills.agent_router import (
     ProjectedSkillTool,
     project_cloud_realtime_tools,
+    project_live_tools,
 )
 from chatwaifu_runtime.runtime_skills.service import RuntimeSkillService
 
@@ -92,13 +96,16 @@ def extract_realtime_skills(
     return sorted(capabilities, key=lambda c: c.skill_id)
 
 
+type CloudMediaBridge = CloudRealtimeMediaBridge | LiveMediaBridge
+
+
 class RuntimeCloudRealtimeFactory:
     """Assembles authorized CloudRealtimeMediaBridge instances for Pipecat pipelines."""
 
     def __init__(
         self,
         *,
-        backend: CloudRealtimeBackend,
+        backend: CloudRealtimeBackend | OpenAILiveBackend,
         egress_gateway: CloudEgressGateway,
         conversation: ConversationService,
         sessions: SessionService,
@@ -127,6 +134,20 @@ class RuntimeCloudRealtimeFactory:
         self._tools_enabled = tools_enabled
 
     async def create_bridge(self, session_id: UUID) -> CloudRealtimeMediaBridge:
+        bridge = await self._create_media_bridge(session_id)
+        if not isinstance(bridge, CloudRealtimeMediaBridge):
+            await bridge.cleanup()
+            raise RuntimeError("Per-turn Realtime media configuration required")
+        return bridge
+
+    async def create_live_bridge(self, session_id: UUID) -> LiveMediaBridge:
+        bridge = await self._create_media_bridge(session_id)
+        if not isinstance(bridge, LiveMediaBridge):
+            await bridge.cleanup()
+            raise RuntimeError("Continuous Live media configuration required")
+        return bridge
+
+    async def _create_media_bridge(self, session_id: UUID) -> CloudMediaBridge:
         """Create and wire an authorized CloudRealtimeMediaBridge for session_id."""
         session = await self._sessions.get_session(session_id)
         if session is None:
@@ -186,7 +207,12 @@ class RuntimeCloudRealtimeFactory:
             and capabilities.supports_tool_call
             and isinstance(self._skills_source, RuntimeSkillService)
         ):
-            projected_tools = project_cloud_realtime_tools(self._skills_source.list())
+            project = (
+                project_live_tools
+                if isinstance(self._backend, OpenAILiveBackend)
+                else project_cloud_realtime_tools
+            )
+            projected_tools = project(self._skills_source.list())
 
         tool_defs = tuple(
             RealtimeToolDefinition(
@@ -248,29 +274,30 @@ class RuntimeCloudRealtimeFactory:
             backend_id=self._backend.backend_id,
         )
 
-        tool_bridge = None
-        if capabilities.supports_tool_call and isinstance(self._skills_source, RuntimeSkillService):
-            tools_snapshot = {pt.name: pt for pt in projected_tools}
-            tool_bridge = CloudToolBridge(
+        if isinstance(cloud_session, OpenAILiveSession):
+            live_bridge = LiveMediaBridge(
                 session=cloud_session,
-                skills=self._skills_source,
-                egress_gateway=self._egress_gateway,
-                tools_snapshot=tools_snapshot,
-                backend_id=self._backend.backend_id,
+                admission=self._admission,
+                domain_sink=domain_sink,
+                gateway=self._egress_gateway,
+                skills=self._skills_source
+                if isinstance(self._skills_source, RuntimeSkillService)
+                else None,
+                tools=projected_tools,
+                playback=self._playback,
+            )
+            bridge = None
+        else:
+            live_bridge = None
+            bridge = self._create_turn_bridge(
+                session_id,
+                cloud_session,
+                domain_sink,
+                capabilities.supports_tool_call,
+                projected_tools,
             )
 
-        bridge = CloudRealtimeMediaBridge.create(
-            session_id=session_id,
-            backend_id=self._backend.backend_id,
-            session=cloud_session,
-            admission=self._admission,
-            domain_sink=domain_sink,
-            playback=self._playback,
-            tool_bridge=tool_bridge,
-        )
-        # Rebuild from Runtime authority before each committed utterance. This sees
-        # prior finalized transcripts, including background memory projection, without
-        # racing provider response.create for the current utterance.
+        # Rebuild from Runtime authority at an admitted local input boundary.
         builder = RealtimeContextPatchBuilder()
 
         def fingerprint(patch: RealtimeContextPatch) -> str:
@@ -359,6 +386,14 @@ class RuntimeCloudRealtimeFactory:
         if self._memory.context_revision(context_namespaces) != context_revision:
             await cloud_session.close()
             raise RuntimeError("Context revoked while opening call; reconnect required")
+        if live_bridge is not None:
+            live_bridge.refresh_context = synchronize
+            live_bridge.unregister_context = self._memory.register_context_consumer(
+                context_namespaces, live_bridge.interrupt_call
+            )
+            return live_bridge
+
+        assert bridge is not None
         cleanup = self._memory.register_context_consumer(
             context_namespaces, bridge.coordinator.stop
         )
@@ -369,3 +404,32 @@ class RuntimeCloudRealtimeFactory:
             )
             bridge.set_completion_listener_token(token)
         return bridge
+
+    def _create_turn_bridge(
+        self,
+        session_id: UUID,
+        cloud_session: CloudRealtimeSession,
+        domain_sink: RuntimeRealtimeDomainSink,
+        supports_tool_call: bool,
+        projected_tools: tuple[ProjectedSkillTool, ...],
+    ) -> CloudRealtimeMediaBridge:
+        tool_bridge = None
+        if supports_tool_call and isinstance(self._skills_source, RuntimeSkillService):
+            tools_snapshot = {pt.name: pt for pt in projected_tools}
+            tool_bridge = CloudToolBridge(
+                session=cloud_session,
+                skills=self._skills_source,
+                egress_gateway=self._egress_gateway,
+                tools_snapshot=tools_snapshot,
+                backend_id=self._backend.backend_id,
+            )
+
+        return CloudRealtimeMediaBridge.create(
+            session_id=session_id,
+            backend_id=self._backend.backend_id,
+            session=cloud_session,
+            admission=self._admission,
+            domain_sink=domain_sink,
+            playback=self._playback,
+            tool_bridge=tool_bridge,
+        )

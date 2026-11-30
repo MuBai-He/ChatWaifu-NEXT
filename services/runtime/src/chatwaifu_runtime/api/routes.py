@@ -86,6 +86,7 @@ from chatwaifu_runtime.external_channels.service import (
 )
 from chatwaifu_runtime.providers.model_config import MODEL_ROLES, ModelRole, ModelRoleConfig
 from chatwaifu_runtime.realtime.configuration import (
+    CallEngine,
     RealtimeConfigurationError,
     RealtimeConfigurationResponse,
     RealtimeConfigurationUpdateRequest,
@@ -1059,6 +1060,25 @@ async def runtime_client_configuration(
     )
 
 
+@router.get("/sessions/{session_id}/webrtc/engine")
+async def check_webrtc_engine(
+    request: Request,
+    session_id: UUID,
+    engine: CallEngine | None = None,
+) -> dict[str, str]:
+    container = _container(request)
+    if await container.sessions.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    if not container.settings.realtime.enabled:
+        raise HTTPException(status_code=503, detail="realtime media is disabled")
+    try:
+        return {"engine": container.voice_media.check_engine(session_id, engine)}
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
 @router.post("/sessions/{session_id}/webrtc/offer")
 async def create_webrtc_offer(
     request: Request,
@@ -1079,6 +1099,8 @@ async def create_webrtc_offer(
             pc_id=body.pc_id,
             restart_pc=body.restart_pc,
             activation_mode=body.activation_mode,
+            engine=body.engine,
+            replace_pc_id=body.replace_pc_id,
         )
     except PermissionError as error:
         raise HTTPException(status_code=403, detail=str(error)) from error
@@ -1129,6 +1151,20 @@ async def submit_text_turn(
     _container(request).activity.touch(session_id)
     _container(request).resources.touch()
     try:
+        if body.voice_pc_id is not None:
+            if body.message_id is None or not body.text.strip():
+                raise ValueError("Live 文字消息缺少内容或消息 ID")
+            identity = await _container(request).voice_media.submit_live_text(
+                session_id, body.voice_pc_id, body.text.strip(), body.message_id
+            )
+            return {
+                "session_id": str(identity.session_id),
+                "turn_id": str(identity.turn_id),
+                "generation_id": str(identity.generation_id),
+                "state": "running",
+            }
+        if _container(request).voice_media.has_live_call(session_id):
+            raise ValueError("请在当前 Live 通话窗口发送消息")
         accepted = await _container(request).conversation.submit_text(session_id, body.text)
     except KeyError as error:
         raise HTTPException(status_code=404, detail="session not found") from error
@@ -1146,6 +1182,12 @@ async def submit_text_turn(
 async def interrupt_generation(
     request: Request, session_id: UUID, body: InterruptRequest
 ) -> dict[str, object]:
+    if body.voice_pc_id is not None:
+        try:
+            await _container(request).voice_media.interrupt_live(session_id, body.voice_pc_id)
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        return {"session_id": str(session_id), "interrupted": True}
     interrupted = await _container(request).conversation.cancel(session_id, body.reason)
     return {"session_id": str(session_id), "interrupted": interrupted}
 

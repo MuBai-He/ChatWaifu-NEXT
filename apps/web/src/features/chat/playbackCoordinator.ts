@@ -175,6 +175,10 @@ export class PlaybackCoordinator {
     }
   }
 
+  get hasPendingReceipts(): boolean {
+    return this.reporter.pending;
+  }
+
   reportRemoteReceipt(receipt: PlaybackAckReceipt): void {
     if (
       !this.options.enabled ||

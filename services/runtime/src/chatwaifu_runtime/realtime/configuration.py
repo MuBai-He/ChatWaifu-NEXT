@@ -24,6 +24,9 @@ from chatwaifu_runtime.persistence.sqlite_realtime_config import (
 logger = logging.getLogger(__name__)
 
 
+CallEngine = Literal["cascade", "openai", "openai_live", "fake"]
+
+
 class RealtimeConfigurationError(RuntimeError):
     """Base error for realtime configuration operations."""
 
@@ -47,6 +50,14 @@ class RealtimeConnectionSnapshot:
     cloud_egress_consent: bool
     api_key_configured: bool
     _api_key: str | None = field(default=None, repr=False)
+
+    live_voice: str = "marin"
+    live_responses_model: str = "gpt-6-luna"
+    live_egress_consent: bool = False
+
+    @property
+    def engine(self) -> CallEngine:
+        return "cascade" if self.connection_mode == "cascade" else self.cloud_backend
 
     @property
     def api_key(self) -> str | None:
@@ -78,6 +89,9 @@ class RealtimeConnectionSnapshot:
             "cloud_egress_consent": self.cloud_egress_consent,
             "api_key_configured": self.api_key_configured,
             "active_connections": active_connections,
+            "live_voice": self.live_voice,
+            "live_responses_model": self.live_responses_model,
+            "live_egress_consent": self.live_egress_consent,
         }
 
 
@@ -89,7 +103,7 @@ class RealtimeConfigurationUpdateRequest(BaseModel):
     schema_version: Literal["1.0"] = "1.0"
     expected_revision: int = Field(ge=0)
     connection_mode: ConnectionMode
-    cloud_backend: Literal["openai"] = "openai"
+    cloud_backend: Literal["openai", "openai_live"] = "openai"
     model: str = Field(default="", max_length=256)
     voice: str = Field(default="marin", min_length=1, max_length=256)
     transcription_model: str = Field(default="gpt-4o-mini-transcribe", min_length=1, max_length=256)
@@ -97,6 +111,9 @@ class RealtimeConfigurationUpdateRequest(BaseModel):
     cloud_egress_consent: bool = False
     api_key: str | None = Field(default=None, max_length=1024, repr=False)
     clear_api_key: bool = False
+    live_voice: str | None = Field(default=None, min_length=1, max_length=256)
+    live_responses_model: str | None = Field(default=None, min_length=1, max_length=256)
+    live_egress_consent: bool | None = None
 
     @model_validator(mode="after")
     def validate_api_key_flags(self) -> Self:
@@ -121,6 +138,9 @@ class RealtimeConfigurationResponse(BaseModel):
     cloud_egress_consent: bool
     api_key_configured: bool
     active_connections: int
+    live_voice: str = "marin"
+    live_responses_model: str = "gpt-6-luna"
+    live_egress_consent: bool = False
 
 
 class RealtimeConfigurationService:
@@ -179,6 +199,9 @@ class RealtimeConfigurationService:
                     cloud_egress_consent=record.cloud_egress_consent,
                     api_key_configured=bool(api_key),
                     _api_key=api_key,
+                    live_voice=record.live_voice,
+                    live_responses_model=record.live_responses_model,
+                    live_egress_consent=record.live_egress_consent,
                 )
                 return
 
@@ -306,6 +329,15 @@ class RealtimeConfigurationService:
             cloud_egress_consent=update.cloud_egress_consent,
             secret_key_ref=new_key_ref,
             updated_at=now,
+            live_voice=(update.live_voice or "").strip() or current_record.live_voice,
+            live_responses_model=(
+                (update.live_responses_model or "").strip() or current_record.live_responses_model
+            ),
+            live_egress_consent=(
+                current_record.live_egress_consent
+                if update.live_egress_consent is None
+                else update.live_egress_consent
+            ),
         )
 
         success = await self._repository.update_configuration_cas(
@@ -328,6 +360,9 @@ class RealtimeConfigurationService:
             cloud_egress_consent=new_record.cloud_egress_consent,
             api_key_configured=bool(new_api_key),
             _api_key=new_api_key,
+            live_voice=new_record.live_voice,
+            live_responses_model=new_record.live_responses_model,
+            live_egress_consent=new_record.live_egress_consent,
         )
         try:
             self._secret_store.prune({new_key_ref} if new_key_ref else set())
