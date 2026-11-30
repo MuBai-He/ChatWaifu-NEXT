@@ -11,8 +11,6 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
-from nltk_resources import configure_nltk_data_environment, ensure_punkt_tab
-
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_STATE_DIR = Path.home() / ".local" / "share" / "chatwaifu-server"
 
@@ -137,9 +135,6 @@ def run(state_dir: Path) -> None:
             "Invalid server configuration. Check runtime.toml and server.env; "
             "CHATWAIFU_SECURITY__ADMIN_TOKEN must contain at least 32 characters."
         ) from None
-
-    nltk_root = configure_nltk_data_environment(state_dir / "nltk_data")
-    ensure_punkt_tab(nltk_root)
 
     import uvicorn
     from chatwaifu_runtime.main import create_app

@@ -35,7 +35,6 @@ def test_packaged_environment_separates_resources_from_writable_data(tmp_path: P
     assert prepared["CHATWAIFU_RESOURCE_ROOT"] == str(resources)
     assert prepared["CHATWAIFU_CHARACTERS_DIR"] == str(resources / "characters")
     assert prepared["CHATWAIFU_SKILLS_DIR"] == str(resources / "skills")
-    assert prepared["NLTK_DATA"] == str(resources / "nltk_data")
     assert prepared["CHATWAIFU_CONFIG_DIR"] == str(config)
     assert prepared["CHATWAIFU_DATA_DIR"] == str(data)
     assert config.is_dir()

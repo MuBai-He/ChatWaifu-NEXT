@@ -1031,7 +1031,7 @@ constraints:
   live2d_real_renderer_validated: true
   live2d_real_renderer_validation_scope: local_chromium_macos_tauri_and_native_windows_x64_tauri_private_ayachi_nene_local_only
   pipecat_dependency_added: true
-  pipecat_version: "1.7.0"
+  pipecat_version: "1.14.0"
   browser_microphone_validated: backend_equivalent_audio_and_ui_entry_native_windows_installed_permission_pending
   local_stt_worker: faster-whisper-base-cpu-int8
   local_tts_worker: selectable-qwen3-tts-mlx-qwen3-tts-torch-cuda-and-gpt-sovits-cpufast

@@ -11,8 +11,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-from nltk_resources import configure_nltk_data_environment, ensure_punkt_tab
-
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "packaging" / "runtime" / "chatwaifu-runtime.spec"
 INPUT_VOCABULARY_SHA256 = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
@@ -29,11 +27,6 @@ def main() -> int:
         )
     output_root = ROOT / "dist" / platform_name
     work_root = ROOT / "build" / "pyinstaller" / platform_name
-    nltk_root = configure_nltk_data_environment()
-    ensure_punkt_tab(nltk_root)
-    _verify_pinned_nltk_root(nltk_root)
-    environment = os.environ.copy()
-    environment["NLTK_DATA"] = str(nltk_root)
     subprocess.run(
         [
             sys.executable,
@@ -48,7 +41,6 @@ def main() -> int:
             str(SPEC),
         ],
         cwd=ROOT,
-        env=environment,
         check=True,
     )
     bundle = output_root / "runtime-sidecar"
@@ -79,13 +71,6 @@ def _verify_bundle(bundle: Path, executable: Path) -> None:
         bundle / "_internal" / "skills" / "builtin" / "runtime-status" / "chatwaifu.yaml",
         bundle / "_internal" / "chatwaifu_runtime" / "providers" / "data" / "cl100k_base.tiktoken",
         bundle / "_internal" / "chatwaifu_runtime" / "providers" / "data" / "LICENSE.tiktoken",
-        bundle
-        / "_internal"
-        / "nltk_data"
-        / "tokenizers"
-        / "punkt_tab"
-        / "english"
-        / "abbrev_types.txt",
         bundle / "_internal" / "pipecat" / "audio" / "vad" / "data" / "silero_vad.onnx",
     )
     missing = [str(path) for path in required if not path.is_file()]
@@ -96,18 +81,6 @@ def _verify_bundle(bundle: Path, executable: Path) -> None:
     )
     if hashlib.sha256(vocabulary.read_bytes()).hexdigest() != INPUT_VOCABULARY_SHA256:
         raise RuntimeError("Frozen input reference vocabulary checksum mismatch")
-    _verify_pinned_nltk_root(bundle / "_internal" / "nltk_data")
-
-
-def _verify_pinned_nltk_root(root: Path) -> None:
-    entries = {path.name for path in root.iterdir()}
-    if entries != {"tokenizers"}:
-        raise RuntimeError(f"NLTK bundle must contain only pinned tokenizers, received {entries}")
-    tokenizer_entries = {path.name for path in (root / "tokenizers").iterdir()}
-    if tokenizer_entries != {"punkt_tab"}:
-        raise RuntimeError(
-            f"NLTK tokenizer bundle must contain only punkt_tab, received {tokenizer_entries}"
-        )
 
 
 def _manifest(bundle: Path, executable: Path) -> dict[str, object]:

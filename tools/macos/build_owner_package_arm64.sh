@@ -51,7 +51,6 @@ UV_PROJECT_ENVIRONMENT="$PACKAGING_ENVIRONMENT" uv sync \
   --no-dev \
   --locked
 
-"$PACKAGING_PYTHON" tools/setup_nltk_data.py
 "$PACKAGING_PYTHON" tools/build_runtime_sidecar.py --platform macos
 "$PACKAGING_PYTHON" tools/smoke_runtime_sidecar.py \
   --executable dist/macos/runtime-sidecar/chatwaifu-runtime \

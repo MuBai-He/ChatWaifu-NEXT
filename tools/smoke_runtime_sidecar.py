@@ -18,7 +18,6 @@ from typing import TextIO, cast
 BOOTSTRAP_PREFIX = "CHATWAIFU_BOOTSTRAP "
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON_ENVIRONMENT_KEYS = {
-    "NLTK_DATA",
     "PYTHONHOME",
     "PYTHONIOENCODING",
     "PYTHONPATH",

@@ -141,7 +141,6 @@ try {
         "--all-groups",
         "--locked"
     )
-    Invoke-Checked $VenvPython @("tools/setup_nltk_data.py")
     Invoke-Checked $VenvPython @("tools/run_pnpm.py", "install", "--frozen-lockfile")
     if (-not (Test-PnpmWorkspace)) {
         Write-Warning "pnpm metadata was current but workspace links were missing; rebuilding node_modules."

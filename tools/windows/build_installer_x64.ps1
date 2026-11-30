@@ -366,7 +366,6 @@ try {
         "--no-dev",
         "--locked"
     )
-    Invoke-Checked $PackagingPython @("tools/setup_nltk_data.py")
     Invoke-Checked $PackagingPython @("tools/build_runtime_sidecar.py", "--platform", "windows")
     Assert-X64PeTree $RuntimeRoot
     Assert-RuntimeFileIdentity $RuntimeExecutable
