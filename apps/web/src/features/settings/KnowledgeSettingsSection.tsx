@@ -36,11 +36,11 @@ export function KnowledgeSettingsSection({
       <SettingsSectionIntro
         icon="memory"
         title="知识图谱"
-        description="在完整画布中查看人物、项目、记忆与资料之间的关系。"
+        description="查找记忆、资料与事项，核对来源并探索关系。"
       />
       <SettingsGroup
-        title="个人知识地图"
-        description="图谱保留为独立页面；当前 Runtime 与本人私有会话的访问权限继续生效。"
+        title="个人资料"
+        description="查看本人资料、来源原文及关系地图。"
       >
         <p>
           查看关系地图、记忆与事项、来源原文和修改冲突，也可以带着资料向宁宁提问。
@@ -50,7 +50,7 @@ export function KnowledgeSettingsSection({
             <>
               <p>
                 <a href={address} target="_blank" rel="noopener noreferrer">
-                  在浏览器打开知识图谱 ↗
+                  在浏览器打开个人资料 ↗
                 </a>
               </p>
               <p>
@@ -68,7 +68,7 @@ export function KnowledgeSettingsSection({
         ) : (
           <p>
             <a className="settings-return" href="/knowledge">
-              打开知识图谱 →
+              打开个人资料 →
             </a>
           </p>
         )}

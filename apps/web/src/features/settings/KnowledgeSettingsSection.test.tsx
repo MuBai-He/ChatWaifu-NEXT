@@ -28,7 +28,7 @@ afterEach(() => {
 
 it("keeps browser navigation in the same authenticated origin and tab", () => {
   render(<KnowledgeSettingsSection context={context} />);
-  const link = screen.getByRole("link", { name: "打开知识图谱 →" });
+  const link = screen.getByRole("link", { name: "打开个人资料 →" });
   expect(link.getAttribute("href")).toBe("/knowledge");
   expect(link.getAttribute("target")).toBeNull();
 });
@@ -37,7 +37,7 @@ it("shows a desktop URL without including credentials", async () => {
   vi.mocked(isDesktopHost).mockReturnValue(true);
   render(<KnowledgeSettingsSection context={context} />);
   const link = await screen.findByRole("link", {
-    name: "在浏览器打开知识图谱 ↗",
+    name: "在浏览器打开个人资料 ↗",
   });
   expect(link.getAttribute("href")).toBe("https://runtime.example/knowledge");
   expect(document.body.textContent).not.toContain("PRIVATE-TOKEN");
