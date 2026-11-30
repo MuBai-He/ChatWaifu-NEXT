@@ -4,6 +4,7 @@ import {
   type VoiceActivationMode,
   type VoiceConnectionState,
   type VoiceDevice,
+  type VoiceEngine,
 } from "./voiceClient";
 import type { PlaybackAckReceipt } from "./runtimeClient";
 
@@ -12,6 +13,7 @@ interface VoiceInputOptions {
   onError: (message: string) => void;
   onConnectionChange: (connected: boolean) => void;
   onPlaybackReceipt: (receipt: PlaybackAckReceipt) => void;
+  shouldWaitForSwitch: (live: boolean) => boolean;
 }
 
 export function useVoiceInput({
@@ -19,6 +21,7 @@ export function useVoiceInput({
   onError,
   onConnectionChange,
   onPlaybackReceipt,
+  shouldWaitForSwitch,
 }: VoiceInputOptions) {
   const clientRef = useRef<BrowserVoiceClient | null>(null);
   const [state, setState] = useState<VoiceConnectionState>(() =>
@@ -30,6 +33,21 @@ export function useVoiceInput({
   const [activationMode, setActivationModeState] =
     useState<VoiceActivationMode>("push_to_talk");
   const [transmitting, setTransmitting] = useState(false);
+  const [engine, setEngine] = useState<VoiceEngine | null>(null);
+  const [selected, setSelected] = useState<VoiceEngine | null>(null);
+  const [pendingEngine, setPendingEngine] = useState<VoiceEngine | null>(null);
+  const [switching, setSwitching] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const operation = useRef(0);
+  const operationBusy = useRef(false);
+  const [switchError, setSwitchError] = useState<string | null>(null);
+  const effectiveActivation =
+    engine === "openai_live" ? "open_mic" : activationMode;
+
+  const invalidateOperation = useCallback(() => {
+    operation.current++;
+    operationBusy.current = false;
+  }, []);
 
   useEffect(() => {
     const client = new BrowserVoiceClient({
@@ -44,13 +62,21 @@ export function useVoiceInput({
       },
       onPlaybackReceipt,
       onError,
+      onEngineChange: setEngine,
     });
     clientRef.current = client;
     return () => {
       clientRef.current = null;
+      invalidateOperation();
       void client.dispose(sessionId ?? undefined);
     };
-  }, [onConnectionChange, onError, onPlaybackReceipt, sessionId]);
+  }, [
+    invalidateOperation,
+    onConnectionChange,
+    onError,
+    onPlaybackReceipt,
+    sessionId,
+  ]);
 
   const refreshDevices = useCallback(async () => {
     const available = await clientRef.current?.listInputDevices();
@@ -63,43 +89,100 @@ export function useVoiceInput({
     );
   }, []);
 
-  const connect = useCallback(async () => {
-    if (!sessionId || !clientRef.current) return;
-    clientRef.current.setActivationMode(activationMode);
-    clientRef.current.setCaptureEnabled(activationMode === "open_mic");
-    await clientRef.current
-      .connect(sessionId, deviceId || undefined)
-      .then(refreshDevices)
-      .catch(() => undefined);
-  }, [activationMode, deviceId, refreshDevices, sessionId]);
+  const connect = useCallback(
+    async (target?: VoiceEngine, replacePcId?: string) => {
+      const client = clientRef.current;
+      if (!sessionId || !client || operationBusy.current) return;
+      const epoch = ++operation.current;
+      operationBusy.current = true;
+      setSwitching(true);
+      setSwitchError(null);
+      try {
+        const resolved = await client.checkEngine(sessionId, target);
+        if (operation.current !== epoch) return;
+        setTransmitting(false);
+        const activation =
+          resolved === "openai_live" ? "open_mic" : activationMode;
+        client.setActivationMode(activationMode);
+        client.setCaptureEnabled(!muted && activation === "open_mic");
+        await client.connect(
+          sessionId,
+          deviceId || undefined,
+          resolved,
+          replacePcId,
+        );
+        if (operation.current === epoch) {
+          setSelected(target ?? null);
+          await refreshDevices();
+        }
+      } catch (error) {
+        if (operation.current !== epoch) return;
+        setSwitchError(error instanceof Error ? error.message : "通话连接失败");
+        if (target) setSelected(target);
+      } finally {
+        if (operation.current === epoch) {
+          operationBusy.current = false;
+          setSwitching(false);
+        }
+      }
+    },
+    [activationMode, deviceId, muted, refreshDevices, sessionId],
+  );
 
   const disconnect = useCallback(async () => {
+    operation.current++;
+    operationBusy.current = false;
+    setSelected(null);
+    setPendingEngine(null);
+    setSwitchError(null);
+    setSwitching(false);
+    setMuted(false);
     setTransmitting(false);
     clientRef.current?.setCaptureEnabled(false);
     await clientRef.current?.disconnect(sessionId ?? undefined);
   }, [sessionId]);
 
-  const setActivationMode = useCallback((next: VoiceActivationMode) => {
-    setActivationModeState(next);
+  const setActivationMode = useCallback(
+    (next: VoiceActivationMode) => {
+      setActivationModeState(next);
+      setTransmitting(false);
+      clientRef.current?.setActivationMode(next);
+      if (engine !== "openai_live") {
+        clientRef.current?.setCaptureEnabled(!muted && next === "open_mic");
+      }
+    },
+    [engine, muted],
+  );
+
+  const setCallMuted = (next: boolean) => {
+    setMuted(next);
     setTransmitting(false);
-    clientRef.current?.setActivationMode(next);
-    clientRef.current?.setCaptureEnabled(next === "open_mic");
-  }, []);
+    clientRef.current?.setCaptureEnabled(
+      !next && effectiveActivation === "open_mic",
+    );
+  };
 
   const beginPushToTalk = useCallback(() => {
-    if (state !== "connected" || activationMode !== "push_to_talk") return;
+    if (
+      state !== "connected" ||
+      effectiveActivation !== "push_to_talk" ||
+      muted ||
+      switching
+    )
+      return;
     clientRef.current?.setCaptureEnabled(true);
     setTransmitting(true);
-  }, [activationMode, state]);
+  }, [effectiveActivation, muted, state, switching]);
 
   const endPushToTalk = useCallback(() => {
-    if (activationMode !== "push_to_talk") return;
+    if (effectiveActivation !== "push_to_talk") return;
     clientRef.current?.setCaptureEnabled(false);
     setTransmitting(false);
-  }, [activationMode]);
+  }, [effectiveActivation]);
 
   const toggle = useCallback(async () => {
     if (
+      operationBusy.current ||
       state === "connected" ||
       state === "connecting" ||
       state === "reconnecting" ||
@@ -107,9 +190,68 @@ export function useVoiceInput({
     ) {
       await disconnect();
     } else {
-      await connect();
+      await connect(selected ?? undefined);
     }
-  }, [connect, disconnect, state]);
+  }, [connect, disconnect, selected, state]);
+
+  const switchNow = useCallback(
+    (target: VoiceEngine) => {
+      if (operationBusy.current) return;
+      setPendingEngine(null);
+      void connect(target, clientRef.current?.connection?.pcId);
+    },
+    [connect],
+  );
+
+  const selectEngine = (target: VoiceEngine) => {
+    setSwitchError(null);
+    if (operationBusy.current) return;
+    if (state !== "connected") {
+      setSelected(target);
+      setPendingEngine(null);
+    } else if (target === engine) {
+      setPendingEngine(null);
+    } else if (
+      transmitting ||
+      clientRef.current?.hasPendingMedia ||
+      shouldWaitForSwitch(engine === "openai_live")
+    ) {
+      setPendingEngine(target);
+    } else {
+      switchNow(target);
+    }
+  };
+
+  useEffect(() => {
+    if (!pendingEngine || state !== "connected") return;
+    const timer = window.setInterval(() => {
+      if (
+        !transmitting &&
+        !clientRef.current?.hasPendingMedia &&
+        !shouldWaitForSwitch(engine === "openai_live")
+      ) {
+        switchNow(pendingEngine);
+      }
+    }, 150);
+    return () => window.clearInterval(timer);
+  }, [
+    engine,
+    pendingEngine,
+    shouldWaitForSwitch,
+    state,
+    switchNow,
+    transmitting,
+  ]);
+
+  const getLivePcId = useCallback(() => {
+    const connection = clientRef.current?.connection;
+    return connection?.engine === "openai_live" ? connection.pcId : null;
+  }, []);
+
+  const stopLiveOutput = useCallback(
+    () => clientRef.current?.stopLiveOutput(),
+    [],
+  );
 
   const stopRemotePlayback = useCallback(
     (generationId?: string) =>
@@ -120,10 +262,24 @@ export function useVoiceInput({
   return {
     state,
     connected: state === "connected",
+    canSendDuringVoice:
+      !switching && (engine !== "openai_live" || state === "connected"),
     devices,
     deviceId,
     inputLevel,
-    activationMode,
+    activationMode: effectiveActivation,
+    engine,
+    selected,
+    pendingEngine,
+    switching,
+    switchError,
+    muted,
+    setCallMuted,
+    selectEngine,
+    switchNow,
+    cancelSwitch: () => setPendingEngine(null),
+    getLivePcId,
+    stopLiveOutput,
     transmitting,
     setDeviceId,
     setActivationMode,

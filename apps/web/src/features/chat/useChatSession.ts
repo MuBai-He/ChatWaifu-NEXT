@@ -103,11 +103,25 @@ export function useChatSession({
     [],
   );
 
+  const voiceActivityRef = useRef(view.voiceActivity);
+  useEffect(() => {
+    voiceActivityRef.current = view.voiceActivity;
+  }, [view.voiceActivity]);
+  const shouldWaitForSwitch = useCallback(
+    (live: boolean) =>
+      playbackCoordinator.current?.hasPendingReceipts === true ||
+      (!live &&
+        ["listening", "transcribing", "thinking"].includes(
+          voiceActivityRef.current,
+        )),
+    [],
+  );
   const voice = useVoiceInput({
     sessionId,
     onError: setError,
     onConnectionChange: onVoiceConnectionChange,
     onPlaybackReceipt: onVoicePlaybackReceipt,
+    shouldWaitForSwitch,
   });
   const { stopRemotePlayback } = voice;
 
@@ -235,7 +249,7 @@ export function useChatSession({
           if (generationId === activeGeneration.current) {
             getTextProjector().push(
               generationId,
-              payloadText(event.payload.text),
+              payloadText(event.payload.text_delta ?? event.payload.text),
             );
           }
           break;
@@ -458,6 +472,9 @@ export function useChatSession({
     sessionId,
     connection,
     activeGenerationRef: activeGeneration,
+    getLivePcId: voice.getLivePcId,
+    stopLiveOutput: voice.stopLiveOutput,
+    voiceSwitching: !voice.canSendDuringVoice,
     resetting,
     ttsSwitching,
     ttsProviderId,
@@ -501,6 +518,7 @@ export function useChatSession({
     ttsProviderId,
     ttsSwitching,
     voiceState: voice.state,
+    voiceCall: voice,
     voiceConnected: voice.connected,
     voiceDevices: voice.devices,
     voiceDeviceId: voice.deviceId,

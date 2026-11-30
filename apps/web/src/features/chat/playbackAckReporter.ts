@@ -19,6 +19,10 @@ export class PlaybackAckReporter {
     private readonly retryDelaysMs: readonly number[] = [150, 500, 1_200],
   ) {}
 
+  get pending(): boolean {
+    return this.sending || this.queue.length > 0;
+  }
+
   report(receipt: PlaybackAckReceipt): void {
     if (this.disposed) return;
     if (receipt.phase === "progress" && this.coalesceProgress(receipt)) return;

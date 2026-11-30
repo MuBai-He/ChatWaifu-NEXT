@@ -89,24 +89,34 @@ export async function getSessionEvents(
 export async function submitText(
   sessionId: string,
   text: string,
+  live?: { pcId: string; messageId: string },
 ): Promise<void> {
   await requestRuntime(
     `/v1/sessions/${sessionId}/turns`,
     mutationReceiptSchema,
     {
       method: "POST",
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({
+        text,
+        ...(live ? { voice_pc_id: live.pcId, message_id: live.messageId } : {}),
+      }),
     },
   );
 }
 
-export async function interrupt(sessionId: string): Promise<void> {
+export async function interrupt(
+  sessionId: string,
+  voicePcId?: string,
+): Promise<void> {
   await requestRuntime(
     `/v1/sessions/${sessionId}/interrupt`,
     mutationReceiptSchema,
     {
       method: "POST",
-      body: JSON.stringify({ reason: "user_interruption" }),
+      body: JSON.stringify({
+        reason: "user_interruption",
+        ...(voicePcId ? { voice_pc_id: voicePcId } : {}),
+      }),
     },
   );
 }

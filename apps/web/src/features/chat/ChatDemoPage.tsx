@@ -1,4 +1,5 @@
 import { HarnessActivityNotice } from "./HarnessActivityNotice";
+import { VoiceCallMenu } from "./VoiceCallMenu";
 import { isRemoteRuntime } from "./runtimeEndpoint";
 import { useEffect, useRef, useState } from "react";
 import { BrandMark } from "../../components/BrandMark";
@@ -48,6 +49,7 @@ export function ChatDemoPage({ mediaOwner = true }: ChatDemoPageProps) {
     ttsProviderId,
     ttsSwitching,
     voiceState,
+    voiceCall,
     voiceConnected,
     voiceDevices,
     voiceDeviceId,
@@ -118,11 +120,17 @@ export function ChatDemoPage({ mediaOwner = true }: ChatDemoPageProps) {
     if (historyOpen && history) history.scrollTop = history.scrollHeight;
   }, [historyOpen, messages]);
 
-  const send = () => {
+  const [sending, setSending] = useState(false);
+  const send = async () => {
     const text = draft.trim();
-    if (!text) return;
-    setDraft("");
-    void sendMessage(text);
+    if (!text || sending || !voiceCall.canSendDuringVoice) return;
+    setSending(true);
+    try {
+      if (await sendMessage(text))
+        setDraft((current) => (current === draft ? "" : current));
+    } finally {
+      setSending(false);
+    }
   };
 
   const reset = async () => {
@@ -464,8 +472,18 @@ export function ChatDemoPage({ mediaOwner = true }: ChatDemoPageProps) {
             >
               <ProductIcon name="microphone" />
               <small>VOICE</small>
-              {voiceConnected ? "已连接" : "语音"}
+              {voiceConnected ? "挂断" : "语音"}
             </button>
+            {mediaOwner && (
+              <VoiceCallMenu
+                call={voiceCall}
+                disabled={!sessionId || connection !== "connected" || resetting}
+                onInterrupt={() => void interruptActive()}
+                onSettings={() => {
+                  window.open("/settings", "_blank", "noopener");
+                }}
+              />
+            )}
             {voiceConnected && voiceActivationMode === "push_to_talk" ? (
               <button
                 className={
@@ -526,7 +544,7 @@ export function ChatDemoPage({ mediaOwner = true }: ChatDemoPageProps) {
             className="vn-composer"
             onSubmit={(event) => {
               event.preventDefault();
-              send();
+              void send();
             }}
           >
             <textarea
@@ -535,7 +553,7 @@ export function ChatDemoPage({ mediaOwner = true }: ChatDemoPageProps) {
               onKeyDown={(event) => {
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
-                  send();
+                  void send();
                 }
               }}
               placeholder={`和${character?.display_name ?? "绫地宁宁"}说点什么…`}
@@ -545,7 +563,12 @@ export function ChatDemoPage({ mediaOwner = true }: ChatDemoPageProps) {
             />
             <button
               type="submit"
-              disabled={!canSend || !draft.trim()}
+              disabled={
+                !canSend ||
+                sending ||
+                !voiceCall.canSendDuringVoice ||
+                !draft.trim()
+              }
               aria-label="Send message"
             >
               发送

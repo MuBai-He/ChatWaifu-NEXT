@@ -482,6 +482,40 @@ def is_safe_object_schema(schema: Mapping[str, JsonValue]) -> bool:
 _safe_object_schema = is_safe_object_schema
 
 
+def project_live_tools(definitions: Iterable[SkillDefinition]) -> tuple[ProjectedSkillTool, ...]:
+    """Project locally mediated tools for the Live Responses model."""
+    selected: list[CapabilityCandidate] = []
+    budget = MAX_AGENT_SCHEMA_BUDGET_BYTES
+    for skill in sorted(definitions, key=lambda definition: definition.skill_id):
+        if not skill.enabled or skill.skill_id.startswith(("channel.", "qq.")):
+            continue
+        for capability in sorted(skill.capabilities, key=lambda item: item.name):
+            candidate = project_capability_candidate(
+                skill, capability, query="", require_relevance=False
+            )
+            if candidate is None:
+                continue
+            cost = candidate.schema_bytes + len(candidate.description.encode("utf-8"))
+            if len(selected) < 64 and cost <= budget:
+                selected.append(candidate)
+                budget -= cost
+    names = allocate_tool_names(
+        [item.identity for item in selected], max_length=64, opaque_prefix="cw"
+    )
+    return tuple(
+        ProjectedSkillTool(
+            name=name,
+            skill_id=item.skill.skill_id,
+            capability=item.capability.name,
+            description=item.description,
+            input_schema=item.input_schema,
+            side_effect=item.capability.side_effect,
+            confirmation_required=item.capability.confirmation_required,
+        )
+        for item, name in zip(selected, names, strict=True)
+    )
+
+
 def cloud_realtime_eligible(skill: SkillDefinition, capability: SkillCapability) -> bool:
     """Shared projection/admission policy, rechecked against the current registry."""
     return (
@@ -674,6 +708,8 @@ def _model_description(skill: SkillDefinition, capability: SkillCapability) -> s
             " Runtime rechecks the active authorized QQ reply and generation."
             " This current reply needs no separate desktop confirmation."
         )
+    if skill.source == "builtin" and skill.skill_id == "home.light":
+        confirmation = " Runtime checks the owner turn and saved grants for each light and action."
     if skill.source == "builtin" and skill.skill_id == "qq.account":
         confirmation = (
             " Runtime requires operator-enabled QQ account authority and a live QQ request."

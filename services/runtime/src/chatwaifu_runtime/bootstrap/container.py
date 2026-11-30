@@ -161,9 +161,9 @@ from chatwaifu_runtime.providers.tts_registry import TTS_PROVIDER_REGISTRATIONS
 from chatwaifu_runtime.realtime.admission import RuntimeRealtimeTurnAdmission
 from chatwaifu_runtime.realtime.cloud.context import CloudEgressGateway
 from chatwaifu_runtime.realtime.cloud.contracts import CloudRealtimeBackend
-from chatwaifu_runtime.realtime.cloud.factory import RuntimeCloudRealtimeFactory
+from chatwaifu_runtime.realtime.cloud.factory import CloudMediaBridge, RuntimeCloudRealtimeFactory
 from chatwaifu_runtime.realtime.cloud.fake import FakeCloudRealtimeBackend
-from chatwaifu_runtime.realtime.cloud.media import CloudRealtimeMediaBridge
+from chatwaifu_runtime.realtime.cloud.live import OpenAILiveBackend
 from chatwaifu_runtime.realtime.cloud.openai import OpenAIRealtimeBackend, SocketConnector
 from chatwaifu_runtime.realtime.configuration import (
     RealtimeConfigurationService,
@@ -739,12 +739,13 @@ class RuntimeContainer:
         if self.personal_assistant.accounts is not None:
             self.personal_assistant.accounts.event_write_policy = self._task_event_policy
         self.agent_tasks.capability_gap_handler = self._task_capability_gap
-        cloud_bridge_factory: Callable[[UUID], Awaitable[CloudRealtimeMediaBridge]] | None = None
+        cloud_bridge_factory: Callable[[UUID], Awaitable[CloudMediaBridge]] | None = None
         self.cloud_realtime_backend: CloudRealtimeBackend | None = None
         self.cloud_egress_gateway: CloudEgressGateway | None = None
         self.realtime_admission: RuntimeRealtimeTurnAdmission | None = None
         self.cloud_realtime_factory: RuntimeCloudRealtimeFactory | None = None
         self.cloud_backend_connector: SocketConnector | None = None
+        self.live_backend_connector: SocketConnector | None = None
         self.realtime_configuration = RealtimeConfigurationService(
             self.database,
             settings,
@@ -1719,7 +1720,14 @@ class RuntimeContainer:
 
     def _create_cloud_backend_for_snapshot(
         self, snapshot: RealtimeConnectionSnapshot
-    ) -> CloudRealtimeBackend:
+    ) -> CloudRealtimeBackend | OpenAILiveBackend:
+        if snapshot.cloud_backend == "openai_live":
+            return OpenAILiveBackend(
+                api_key=snapshot.api_key or "",
+                voice=snapshot.live_voice,
+                responses_model=snapshot.live_responses_model,
+                connector=self.live_backend_connector,
+            )
         if snapshot.cloud_backend == "fake":
             return FakeCloudRealtimeBackend()
         connector: SocketConnector | None = cast(
@@ -1754,7 +1762,7 @@ class RuntimeContainer:
 
     def _build_cloud_bridge_factory_for_snapshot(
         self, snapshot: RealtimeConnectionSnapshot
-    ) -> Callable[[UUID], Awaitable[CloudRealtimeMediaBridge]]:
+    ) -> Callable[[UUID], Awaitable[CloudMediaBridge]]:
         backend = self._create_cloud_backend_for_snapshot(snapshot)
         gateway = self._get_or_create_egress_gateway()
         admission = self._get_or_create_realtime_admission()
@@ -1772,7 +1780,11 @@ class RuntimeContainer:
             event_hub=self.event_hub,
             playback=self.playback,
         )
-        return factory.create_bridge
+        return (
+            factory.create_live_bridge
+            if isinstance(backend, OpenAILiveBackend)
+            else factory.create_bridge
+        )
 
 
 async def _drain_cleanup_steps(
