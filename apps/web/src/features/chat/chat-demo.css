@@ -1883,13 +1883,35 @@
 
 .vn-settings-panel select {
   width: 100%;
-  padding: 10px 11px;
+  padding: 10px 34px 10px 11px;
   border: 1px solid rgb(255 255 255 / 13%);
   border-radius: 8px;
   outline: none;
   color: #fff7fc;
-  background: rgb(255 255 255 / 7%);
+  background-color: rgb(255 255 255 / 7%);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath d='m4 6 4 4 4-4' fill='none' stroke='%23fff7fc' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 11px center;
+  background-size: 16px;
   font-size: 0.72rem;
+  -webkit-appearance: none;
+  appearance: none;
+  color-scheme: dark;
+}
+
+.vn-settings-panel select:hover:not(:disabled) {
+  background-color: rgb(255 255 255 / 12%);
+}
+
+.vn-settings-panel select:focus-visible {
+  border-color: rgb(255 183 232 / 72%);
+  box-shadow: 0 0 0 2px rgb(255 183 232 / 18%);
+}
+
+.vn-settings-panel select:disabled {
+  color: rgb(255 247 252 / 68%);
+  background-color: rgb(255 255 255 / 18%);
+  cursor: default;
 }
 
 .vn-settings-panel option {
@@ -2011,7 +2033,7 @@
 .vn-dialogue-copy {
   position: relative;
   min-width: 0;
-  max-height: 104px;
+  max-height: min(32dvh, 17rem);
   padding: 0 10px;
   overflow-x: hidden;
   overflow-y: auto;
@@ -2024,7 +2046,7 @@
   color: rgb(255 252 254 / 92%);
   font-family: "Yu Mincho", "Hiragino Mincho ProN", Georgia, serif;
   font-size: clamp(0.96rem, 1.45vw, 1.18rem);
-  line-height: 1.9;
+  line-height: 1.55;
   letter-spacing: 0.035em;
   white-space: pre-wrap;
   text-shadow: 0 2px 12px rgb(0 0 0 / 32%);
@@ -2340,7 +2362,7 @@
   }
 
   .vn-dialogue-copy {
-    max-height: 84px;
+    max-height: min(30dvh, 13rem);
     padding-inline: 4px;
   }
 

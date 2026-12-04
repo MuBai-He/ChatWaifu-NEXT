@@ -49,6 +49,15 @@ export function useVoiceInput({
     operationBusy.current = false;
   }, []);
 
+  const [selectionSession, setSelectionSession] = useState(sessionId);
+  if (selectionSession !== sessionId) {
+    setSelectionSession(sessionId);
+    setSelected(null);
+    setPendingEngine(null);
+    setSwitchError(null);
+    setSwitching(false);
+  }
+
   useEffect(() => {
     const client = new BrowserVoiceClient({
       onStateChange: (next) => {
@@ -90,7 +99,7 @@ export function useVoiceInput({
   }, []);
 
   const connect = useCallback(
-    async (target?: VoiceEngine, replacePcId?: string) => {
+    async (target: VoiceEngine, replacePcId?: string) => {
       const client = clientRef.current;
       if (!sessionId || !client || operationBusy.current) return;
       const epoch = ++operation.current;
@@ -100,6 +109,8 @@ export function useVoiceInput({
       try {
         const resolved = await client.checkEngine(sessionId, target);
         if (operation.current !== epoch) return;
+        if (resolved !== target)
+          throw new Error("通话方式与请求不符，请重新连接。");
         setTransmitting(false);
         const activation =
           resolved === "openai_live" ? "open_mic" : activationMode;
@@ -112,13 +123,13 @@ export function useVoiceInput({
           replacePcId,
         );
         if (operation.current === epoch) {
-          setSelected(target ?? null);
+          setSelected(target);
           await refreshDevices();
         }
       } catch (error) {
         if (operation.current !== epoch) return;
         setSwitchError(error instanceof Error ? error.message : "通话连接失败");
-        if (target) setSelected(target);
+        setSelected(target);
       } finally {
         if (operation.current === epoch) {
           operationBusy.current = false;
@@ -190,7 +201,7 @@ export function useVoiceInput({
     ) {
       await disconnect();
     } else {
-      await connect(selected ?? undefined);
+      await connect(selected ?? "cascade");
     }
   }, [connect, disconnect, selected, state]);
 

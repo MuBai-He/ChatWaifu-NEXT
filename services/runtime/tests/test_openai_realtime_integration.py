@@ -484,12 +484,16 @@ async def test_fresh_provider_session_restores_confirmed_turn_and_accepts_new_au
             await container.stop()
 
 
+@pytest.mark.parametrize("home_request", [False, True], ids=["runtime-status", "home-light"])
 async def test_live_continuous_input_and_reflected_playback_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home_request: bool
 ) -> None:
     from dataclasses import replace
     from typing import cast
 
+    import httpx
+    from chatwaifu_runtime.home_assistant.config import HomeAssistantConfig
+    from chatwaifu_runtime.home_assistant.service import HomeGrants
     from chatwaifu_runtime.realtime.cloud.live import LIVE_MODEL, LIVE_URL
     from chatwaifu_runtime.realtime.cloud.live_media import LiveMediaBridge
     from chatwaifu_runtime.realtime.configuration import RealtimeConfigurationUpdateRequest
@@ -561,7 +565,11 @@ async def test_live_continuous_input_and_reflected_playback_commit(
                 status_tool = next(
                     str(definition["name"])
                     for tool in tools
-                    if "Read the current local Runtime status."
+                    if (
+                        "主人当轮提及家电"
+                        if home_request
+                        else "Read the current local Runtime status."
+                    )
                     in str((definition := object_value(tool)).get("description"))
                 )
                 await ws.send(
@@ -582,7 +590,9 @@ async def test_live_continuous_input_and_reflected_playback_commit(
                 else:
                     assert item.get("type") == "function_call_output"
                     assert item.get("call_id") == "live-tool-call"
-                    assert "runtime_version" in str(item.get("output"))
+                    assert ("verified" if home_request else "runtime_version") in str(
+                        item.get("output")
+                    )
                     tool_result.set()
             elif kind == "response.create" and not tool_result.is_set():
                 response = {"id": "live-backend-response"}
@@ -616,7 +626,39 @@ async def test_live_continuous_input_and_reflected_playback_commit(
                 await ws.send(json.dumps({"type": "session.closed", "usage": {"seconds": 3}}))
                 return
 
-    container = RuntimeContainer(settings_for(tmp_path))
+    settings = settings_for(tmp_path)
+    writes: list[object] = []
+    if home_request:
+        settings = settings.model_copy(
+            update={
+                "home_assistant": HomeAssistantConfig.model_validate(
+                    {
+                        "origin": "http://192.168.1.2",
+                        "voice_enabled": True,
+                        "control_key": "x" * 32,
+                        "lights": [{"entity_id": "light.desk", "name": "桌灯"}],
+                    }
+                )
+            }
+        )
+        client_type = httpx.AsyncClient
+
+        def ha(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/catalog"):
+                return httpx.Response(404)
+            assert request.url.path == "/api/cw2_home/light"
+            writes.append(json.loads(request.content))
+            return httpx.Response(200, json={"state": "off", "status": "verified"})
+
+        def fixture_client(**_: object) -> httpx.AsyncClient:
+            return client_type(transport=httpx.MockTransport(ha))
+
+        monkeypatch.setattr(
+            "chatwaifu_runtime.home_assistant.service.httpx.AsyncClient", fixture_client
+        )
+    container = RuntimeContainer(settings)
+    if home_request:
+        await container.home_lights.save(HomeGrants(grants={"light.desk": frozenset({"off"})}))
     await container.start()
     bridge: LiveMediaBridge | None = None
     assistant_delta = container.event_hub.subscribe(
@@ -710,10 +752,13 @@ async def test_live_continuous_input_and_reflected_playback_commit(
             ]
 
             message_id = uuid4()
-            identity = await bridge.submit_text("刚才说了什么？", message_id)
-            assert await bridge.submit_text("刚才说了什么？", message_id) == identity
+            followup = "关桌灯" if home_request else "刚才说了什么？"
+            identity = await bridge.submit_text(followup, message_id)
+            assert await bridge.submit_text(followup, message_id) == identity
             await asyncio.wait_for(typed_received.wait(), 2)
             await asyncio.wait_for(tool_continued.wait(), 2)
+            if home_request:
+                assert writes == [{"entity_id": "light.desk", "action": "off", "value": None}]
             await bridge.cleanup()
             assert primary_types.count("response.item.create") == 2
             assert primary_types.count("response.create") == 2

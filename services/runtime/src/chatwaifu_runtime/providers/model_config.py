@@ -553,6 +553,20 @@ class ModelConfigurationService:
             sink=self.usage_observer,
         )
 
+    def voice_ack_provider(self, chat: ModelRoleConfig) -> LlmProvider | None:
+        """Use the selected chat gateway and credential for the short voice opening."""
+        model = self._settings.home_assistant.voice_ack_model
+        if model == "auto":
+            model = "gemini-3.5-flash-lite" if chat.model == "gemini-4-hydrogen-xhigh" else None
+        if (
+            model in {None, "local"}
+            or not chat.enabled
+            or chat.provider != "openai_compatible"
+            or model == chat.model
+        ):
+            return None
+        return self.create_chat_provider(chat.model_copy(update={"model": model}))
+
     def chat_provider(self) -> LlmProvider:
         return self.create_chat_provider(self.get("chat"))
 

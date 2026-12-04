@@ -31,6 +31,7 @@ class Terminal:
         self.call = None
         self.output = config.get("output", "local")
         self.connecting = None
+        self.chime = None
         self.state = None
         self.wake_at_ms = None
         self.muted = False
@@ -54,6 +55,10 @@ class Terminal:
         return str(UUID(session_id)) if session_id else None
 
     async def stop_call(self):
+        if self.chime is not None:
+            self.chime.cancel()
+            await asyncio.gather(self.chime, return_exceptions=True)
+            self.chime = None
         pending, self.connecting = self.connecting, None
         if pending is not None:
             pending.cancel()
@@ -153,6 +158,9 @@ class Terminal:
                             LOG.info("wake word detected")
                             initial = [self.gain.process(frame) for frame in self.past]
                             self.connect(client, audio, session, "cascade", initial)
+                            self.chime = asyncio.create_task(
+                                audio.play_wake_chime(), name="wake-chime"
+                            )
                         continue
                     try:
                         await self.process_signals(client, audio, session, now)

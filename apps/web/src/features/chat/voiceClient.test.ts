@@ -103,6 +103,18 @@ describe("voice capture gating", () => {
     browser.mediaDevices.dispatchEvent(new Event("devicechange"));
     await vi.runAllTimersAsync();
 
+    const offers = vi
+      .mocked(fetch)
+      .mock.calls.filter(
+        ([url]) => typeof url === "string" && url.includes("/webrtc/offer"),
+      );
+    expect(offers).toHaveLength(2);
+    for (const [, init] of offers) {
+      const offer: unknown = JSON.parse(
+        typeof init?.body === "string" ? init.body : "null",
+      );
+      expect(offer).toMatchObject({ engine: "cascade" });
+    }
     expect(browser.requestedDeviceIds()).toEqual(["mic-a", "mic-b"]);
     expect(selections).toContain("mic-b");
     expect(states).toContain("reconnecting");

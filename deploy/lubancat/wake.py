@@ -11,7 +11,7 @@ HANG_UP = "结束聊天"
 DEFAULT_MODEL_SUFFIX = "-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
 
 
-class WakeWords:
+class KeywordDecoder:
     def __init__(self, config):
         directory = Path(config["model"])
         keywords = Path(config["keywords"])
@@ -31,6 +31,26 @@ class WakeWords:
             max_active_paths=6,
             **model,
         )
+
+    def reset(self):
+        self.stream = self.spotter.create_stream()
+
+    def decode(self, waveform):
+        self.stream.accept_waveform(RATE, waveform)
+        while self.spotter.is_ready(self.stream):
+            self.spotter.decode_stream(self.stream)
+            keyword = self.spotter.get_result(self.stream)
+            if keyword:
+                self.reset()
+                return keyword
+        return None
+
+
+class WakeWords:
+    def __init__(self, config):
+        self.primary = KeywordDecoder(config)
+        extra = config.get("standby_wake_model")
+        self.standby_model = KeywordDecoder(extra) if extra is not None else None
         self.use_gain = config.get("wake_gain", True)
         self.denoiser = None
         denoise_model = config.get("wake_denoise_model")
@@ -50,7 +70,9 @@ class WakeWords:
         self.reset()
 
     def reset(self):
-        self.stream = self.spotter.create_stream()
+        self.primary.reset()
+        if self.standby_model is not None:
+            self.standby_model.reset()
         self.gain = AdaptiveGain() if self.use_gain else None
         if self.denoiser is not None:
             self.denoiser.reset()
@@ -63,11 +85,13 @@ class WakeWords:
             waveform = self.denoiser.run(waveform, RATE).samples
             if len(waveform) == 0:
                 return None
-        self.stream.accept_waveform(RATE, waveform)
-        while self.spotter.is_ready(self.stream):
-            self.spotter.decode_stream(self.stream)
-            keyword = self.spotter.get_result(self.stream)
-            if keyword:
-                self.stream = self.spotter.create_stream()
-                return keyword
-        return None
+        keyword = self.primary.decode(waveform)
+        if not standby or self.standby_model is None:
+            return keyword
+        if keyword == WAKE:
+            self.standby_model.reset()
+            return WAKE
+        if self.standby_model.decode(waveform) == WAKE:
+            self.primary.reset()
+            return WAKE
+        return keyword

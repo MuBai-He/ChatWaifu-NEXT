@@ -24,7 +24,7 @@ live_enabled = false
 
 在当前工作树的 `apps/web/public/vendor/live2d` 准备已授权的 Cubism Core、渲染桥接脚本和宁宁模型资源，再运行 `pnpm --filter @chatwaifu/web build:desktop`。在 `apps/web/dist/desktop/vendor/live2d` 核对这些文件和模型引用的贴图。使用 Cargo 直接编译 ARM64 发布二进制时加上 `--features tauri/custom-protocol`，让 Tauri 从 `apps/web/dist/desktop` 内嵌界面。省略该特性时，桌宠会尝试连接本地开发服务器。切换后，检查物理显示器上的宁宁模型和「待命 · 你好宁宁」，并核对桌宠已绑定当前主人会话。语音服务和桌宠分别由 `chatwaifu-voice` 与 `chatwaifu-desktop` 用户服务管理。
 
-全屏 Web 在板端使用 `VITE_CW2_LOCAL_WAKE_FEEDBACK=1 pnpm --filter @chatwaifu/web build:web`。本机代理只在 `127.0.0.1` 给该页面提供 `/_cw2_voice_status`，映射到 `voice-status.json` 并关闭缓存。状态为 `listening` 时屏幕边缘常亮，进入转写或其他状态时熄灭。
+全屏 Web 在板端使用 `VITE_CW2_LOCAL_WAKE_FEEDBACK=1 pnpm --filter @chatwaifu/web build:web`。本机代理只在 `127.0.0.1` 给该页面提供 `/_cw2_voice_status`，映射到 `voice-status.json` 并关闭缓存。从开始连接到收音、转写、播放和等待追问期间，屏幕边缘持续亮起；回到待机、静音、离线或错误状态后熄灭。
 
 ## 桌前与床位唤醒对比
 
@@ -47,6 +47,11 @@ venv/bin/python current/wake_eval.py --config "$config" score "$corpus" \
 评分命令可组合 `--raw`、`--denoise`、`--model` 和 `--keywords`。按场景查看命中数、负例误触发次数、输入电平和回放速度。检测时间以 WAV 开头为基准。调门限时复制关键词文件，用 `--keywords` 传入实验副本。对照组使用同一批 WAV，另用独立样本验收。目标为桌前至少 19/20、床位至少 18/20，安静和风扇场景各测一组。累计 8 小时负例最多误触一次，并现场确认连说命令时保留句首。
 
 候选使用 [GTCRN 模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx) 和 [Sherpa 中文／英文 KWS](https://k2-fsa.github.io/sherpa/onnx/kws/pretrained_models/index.html)。GTCRN 只处理待命时送入唤醒模型的音频，命令采集和通话内的结束词继续读取原路径。在胜出配置对应的 `voice.toml` 设置 `wake_gain = false`、`wake_denoise_model = "/绝对路径/gtcrn_simple.onnx"` 或修改 `model` 与 `wake_model_suffix`。省略可选字段时使用 WenetSpeech 原文件名、开启原增益并关闭降噪。发布前备份配置和 `current` 指向，重启用户服务后核对 `standby`，用真实语音再验一次。回退时恢复这两项并重启服务。
+
+可在 `voice.toml` 末尾添加可选的 `[standby_wake_model]` 表，按主模型的格式设置 `model`、`keywords` 和 `wake_model_suffix`。第二个模型仅在待机时处理同一份音频，词表只列「你好宁宁」。任一模型命中后清空两边的解码状态，通话内的「结束聊天」沿用主模型。移除这个表并重启语音服务即可恢复单模型。
+
+采集人在不同位置的样本时，让说话人在就位后掌握开始信号；即时聊天消息可能晚于板端的录音窗口。先用离线语音活动检测核对 WAV 中的人声段，再和板端唤醒时间对齐。未收清人声的录音单独记录，不计入唤醒召回率。
+
 
 ## 家居与回退
 

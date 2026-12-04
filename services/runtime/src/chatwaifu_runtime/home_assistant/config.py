@@ -43,6 +43,14 @@ type HomeAction = Literal[
     "close",
     "stop",
     "position",
+    "fan_speed",
+    "vertical_swing",
+    "horizontal_swing",
+    "dim",
+    "brighten",
+    "cooler",
+    "warmer",
+    "toggle",
 ]
 
 
@@ -75,6 +83,7 @@ class HomeAssistantConfig(BaseModel):
     assist_key: SecretStr | None = Field(default=None, min_length=32, max_length=128)
     assist_character_id: str = "default"
     voice_enabled: bool = False
+    voice_ack_model: str | None = Field(default="auto", min_length=1, max_length=256)
     xiaoai_speaker_enabled: bool = False
     lights: tuple[HomeLight, ...] = Field(default=(), max_length=32)
 

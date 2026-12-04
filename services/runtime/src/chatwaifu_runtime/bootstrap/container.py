@@ -58,7 +58,11 @@ from chatwaifu_runtime.companion.ambient import AmbientCompanionService
 from chatwaifu_runtime.companion.resources import ResourceLifecycleService
 from chatwaifu_runtime.companion.settings import CompanionSettingsService
 from chatwaifu_runtime.config.settings import OpenAIRealtimeConfig, Settings
-from chatwaifu_runtime.conversation.models import GenerationAccepted
+from chatwaifu_runtime.conversation.models import (
+    ComfortFeeling,
+    DeviceTurnReply,
+    GenerationAccepted,
+)
 from chatwaifu_runtime.conversation.service import ConversationService
 from chatwaifu_runtime.eventing.hub import EventHub
 from chatwaifu_runtime.eventing.publisher import EventPublisher
@@ -98,8 +102,8 @@ from chatwaifu_runtime.external_channels.service import (
 from chatwaifu_runtime.external_channels.settings import ChannelSettingsService
 from chatwaifu_runtime.external_channels.stickers import PresetStickerCatalog
 from chatwaifu_runtime.external_channels.voice import ChannelVoiceSkill
-from chatwaifu_runtime.home_assistant.commands import resolve_command, summarize_result
-from chatwaifu_runtime.home_assistant.service import HomeAssistantLights
+from chatwaifu_runtime.home_assistant.routing import comfort_feeling
+from chatwaifu_runtime.home_assistant.service import HomeAssistantLights, HomeInput
 from chatwaifu_runtime.index_orchestration.service import IndexRebuildService
 from chatwaifu_runtime.information.service import PersonalInformationService
 from chatwaifu_runtime.knowledge.contracts import Citation, QueryRequest
@@ -345,7 +349,7 @@ class RuntimeContainer:
             settings.skills_dir,
         )
         self.home_lights = HomeAssistantLights(
-            settings.home_assistant, settings.data_dir, self._home_owner_turn
+            settings.home_assistant, settings.data_dir, self._home_owner_turn, self._read_home_turn
         )
         self.runtime_skills = RuntimeSkillService(
             settings.skills_dir,
@@ -1657,10 +1661,22 @@ class RuntimeContainer:
         return not await self.channel_proactive_repository.is_channel_session(session_id)
 
     async def _resolve_home_command(
-        self, accepted: GenerationAccepted, text: str, previous: str | None
-    ) -> str | None:
-        request = resolve_command(text, self.home_lights.config.devices, previous)
-        if request is None or not self.home_lights.configured:
+        self,
+        accepted: GenerationAccepted,
+        text: str,
+        start_opening: Callable[[ComfortFeeling], None] | None,
+    ) -> DeviceTurnReply | None:
+        context = GenerationSkillContext(
+            accepted.session_id, accepted.turn_id, accepted.generation_id, "agent"
+        )
+        if not self.home_lights.may_recognize(context.session_id, text):
+            return None
+        turn = await self._read_home_turn(context)
+        if turn is None:
+            return None
+        if start_opening is not None and (feeling := comfort_feeling(turn.text)):
+            start_opening(feeling)
+        if not await self.home_lights.recognizes(context, turn):
             return None
         run = None
         try:
@@ -1668,8 +1684,8 @@ class RuntimeContainer:
                 accepted.session_id,
                 SkillInvocation(
                     skill_id="home.light",
-                    capability="operate",
-                    arguments=request.model_dump(mode="json", exclude_none=True),
+                    capability="resolve",
+                    arguments={},
                 ),
                 principal="character_agent",
                 origin="agent",
@@ -1684,10 +1700,72 @@ class RuntimeContainer:
                 await cancel_skill_run_safely(self.runtime_skills, run.skill_run_id)
             raise
         except (KeyError, ValueError, PermissionError):
-            return f"{request.target}当前无法操作，请检查家居授权。"
-        if done.result is None:
-            return f"{request.target}未确认完成，请检查设备状态。"
-        return summarize_result(request, done.result.data)
+            return DeviceTurnReply("当前入口无法操作家居设备，请检查家居授权。")
+        if done.result is not None and isinstance(done.result.data, dict):
+            reply = done.result.data.get("reply")
+            if isinstance(reply, str):
+                data = done.result.data
+                if data.get("companion") is True:
+                    facts = data.get("devices")
+                    return DeviceTurnReply(
+                        str(data.get("summary") or ""),
+                        True,
+                        str(data.get("question") or ""),
+                        tuple(facts) if isinstance(facts, list) else (),
+                    )
+                return DeviceTurnReply(reply)
+        return DeviceTurnReply("设备未确认结果，请先查询当前状态。")
+
+    async def _live_home_request(self, context: GenerationSkillContext) -> bool:
+        turn = await self._read_home_turn(context)
+        return turn is not None and await self.home_lights.recognizes(context, turn)
+
+    async def _read_home_turn(self, context: GenerationSkillContext) -> HomeInput | None:
+        if not await self._home_owner_turn(context):
+            return None
+        history = await self.conversation.latest_confirmed_history(context.session_id, limit=5)
+        users = [turn for turn in history if turn.role == "user"]
+        if not users or users[-1].turn_id != context.turn_id:
+            return None
+        current = users[-1]
+        if current.text.endswith("...") or not await self._home_owner_turn(context):
+            return None
+        origin = self.conversation.current_user_turn_origin(
+            context.session_id, context.turn_id, context.generation_id
+        )
+        previous = users[-2] if len(users) > 1 else None
+        if (
+            previous is None
+            or previous.created_at is None
+            or (datetime.now(UTC) - previous.created_at).total_seconds() > 120
+        ):
+            return HomeInput(current.text, voice=origin == "voice")
+        presented = ""
+        offer = self.home_lights.last_exchange(context.session_id)
+        if offer and offer.turn_id == previous.turn_id:
+            # For audio, only the question actually acknowledged by playback counts.
+            if offer.voice:
+                presented = next(
+                    (
+                        entry.text
+                        for entry in reversed(history)
+                        if entry.role == "assistant"
+                        and entry.generation_id == offer.generation_id
+                        and not entry.is_redacted
+                    ),
+                    "",
+                )
+            else:
+                record = await self.conversation_repository.generation_result(offer.generation_id)
+                if (
+                    record
+                    and record.state.value == "completed"
+                    and record.session_id == context.session_id
+                ):
+                    presented = record.output_text or ""
+        return HomeInput(
+            current.text, previous.text, previous.turn_id, presented, origin == "voice"
+        )
 
     async def _home_owner_turn(self, context: GenerationSkillContext) -> bool:
         session = await self.sessions.get_session(context.session_id)
@@ -1838,6 +1916,11 @@ class RuntimeContainer:
             memory=self.memory,
             skills_source=self.runtime_skills,
             tools_enabled=snapshot.cloud_tools_enabled,
+            home_request=(
+                self._live_home_request
+                if self.home_lights.configured and self.settings.home_assistant.voice_enabled
+                else None
+            ),
             event_hub=self.event_hub,
             playback=self.playback,
         )

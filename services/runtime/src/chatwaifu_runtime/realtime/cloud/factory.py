@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
@@ -37,6 +37,7 @@ from chatwaifu_runtime.realtime.cloud.live import OpenAILiveBackend, OpenAILiveS
 from chatwaifu_runtime.realtime.cloud.live_media import LiveMediaBridge
 from chatwaifu_runtime.realtime.cloud.media import CloudRealtimeMediaBridge
 from chatwaifu_runtime.realtime.cloud.tools import CloudToolBridge
+from chatwaifu_runtime.runtime_skills.adapters import GenerationSkillContext
 from chatwaifu_runtime.runtime_skills.agent_router import (
     ProjectedSkillTool,
     project_cloud_realtime_tools,
@@ -119,6 +120,7 @@ class RuntimeCloudRealtimeFactory:
         event_hub: EventHub | None = None,
         playback: PlaybackService | None = None,
         tools_enabled: bool = False,
+        home_request: Callable[[GenerationSkillContext], Awaitable[bool]] | None = None,
     ) -> None:
         self._backend = backend
         self._egress_gateway = egress_gateway
@@ -132,6 +134,7 @@ class RuntimeCloudRealtimeFactory:
         self._event_hub = event_hub
         self._playback = playback
         self._tools_enabled = tools_enabled
+        self._home_request = home_request
 
     async def create_bridge(self, session_id: UUID) -> CloudRealtimeMediaBridge:
         bridge = await self._create_media_bridge(session_id)
@@ -207,12 +210,15 @@ class RuntimeCloudRealtimeFactory:
             and capabilities.supports_tool_call
             and isinstance(self._skills_source, RuntimeSkillService)
         ):
-            project = (
-                project_live_tools
-                if isinstance(self._backend, OpenAILiveBackend)
-                else project_cloud_realtime_tools
-            )
-            projected_tools = project(self._skills_source.list())
+            definitions = self._skills_source.list()
+            if isinstance(self._backend, OpenAILiveBackend):
+                projected_tools = project_live_tools(
+                    skill
+                    for skill in definitions
+                    if self._home_request is not None or skill.skill_id != "home.light"
+                )
+            else:
+                projected_tools = project_cloud_realtime_tools(definitions)
 
         tool_defs = tuple(
             RealtimeToolDefinition(
@@ -285,6 +291,7 @@ class RuntimeCloudRealtimeFactory:
                 else None,
                 tools=projected_tools,
                 playback=self._playback,
+                home_request=self._home_request,
             )
             bridge = None
         else:

@@ -142,10 +142,10 @@ export class BrowserVoiceClient {
 
   async checkEngine(
     sessionId: string,
-    engine?: VoiceEngine,
+    engine: VoiceEngine = "cascade",
   ): Promise<VoiceEngine> {
     const runtime = await resolveRuntimeConnection();
-    const query = engine ? `?engine=${engine}` : "";
+    const query = `?engine=${engine}`;
     const response = await runtimeFetchWithConnection(
       runtime,
       `/v1/sessions/${sessionId}/webrtc/engine${query}`,
@@ -164,7 +164,7 @@ export class BrowserVoiceClient {
   async connect(
     sessionId: string,
     deviceId?: string,
-    engine?: VoiceEngine,
+    engine: VoiceEngine = "cascade",
     replacePcId?: string,
   ): Promise<void> {
     if (this.disposed) return;
@@ -175,7 +175,7 @@ export class BrowserVoiceClient {
       throw new Error(unavailableReason);
     }
     this.desiredConnected = true;
-    this.engine = engine ?? null;
+    this.engine = engine;
     this.sessionId = sessionId;
     this.requestedDeviceId = deviceId ?? "";
     this.reconnectAttempt = 0;
@@ -463,6 +463,11 @@ export class BrowserVoiceClient {
       return;
     }
     this.activePcId = answer.pc_id ?? null;
+    if (answer.engine && this.engine && answer.engine !== this.engine) {
+      throw Object.assign(new Error("通话协商返回了其他语音方式，请重试。"), {
+        nonRetryable: true,
+      });
+    }
     this.engine = answer.engine ?? this.engine ?? "cascade";
     this.callbacks.onEngineChange?.(this.engine);
     await peer.setRemoteDescription(answer);

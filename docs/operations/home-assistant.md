@@ -2,6 +2,22 @@
 
 日历与提醒事项使用用户已有的 Google/Apple 服务。Home Assistant 只承担家居控制。
 
+## 宁宁的日常家居对话
+
+Web 和桌面的日常麦克风显式请求 `cascade`，失败时可重试。鲁班猫的普通唤醒也进入级联。识别定稿后，明确指令由家居 Skill 校验并执行，回执经过当前角色的 TTS、表情、打断和播放链路。连续通话在主人选择 GPT‑Live 后开启，通话中可调用同一项家居能力。旧版 OpenAI Realtime 只提供其原有的只读工具。
+
+“我有点热”进入角色对话。已知所在房间时，Runtime 可以读取该房间已授权的温湿度，将本轮事实交给 `chat`。房间未知时，宁宁可以先问所在房间。设备提议保留在当前会话最多两分钟，只有紧接上一轮、已向主人展示或播放的提议能用“好”确认。设备同名或多个选项仍需明确选择。派发前复查授权，撤销及失去当前轮次立即生效。
+
+日常语音和文字共用模型设置中的 `chat` 角色。当前家庭配置选用 `gemini-4-hydrogen-xhigh`。回退时分别恢复主聊角色原有模型和语音连接模式。设备名、实测值和设备回执按数据处理，角色模型只负责表达。
+
+### 级联语音先回应感受
+
+主人在通话中说“我有点热”“有点冷”或“好闷”时，宁宁可以先用当前角色声线接一句。已定稿的主人轮次通过入口检查后，Runtime 并行启动开场回应和原有家居查询。小模型只看到角色名、语气、冷热感受和几句备选口语。读数、设备目录、历史对话和工具都留在原有路径。每项传感器读取仍复核授权。
+
+读取结束后，主聊模型可以在第一句语音合成期间组织回答。设备回执和第一句音频都就绪后，主聊有 1.5 秒给出一段可朗读的文字。超时或首段失败时，宁宁直接读出本次设备回执，沿用当前轮次的确认问题。房间未知时她会先问所在房间。打断会取消本轮仍在等待的查询、模型和播报。
+
+`home_assistant.voice_ack_model` 默认取 `auto`。当前 Hydrogen 主聊使用同一网关的 `gemini-3.5-flash-lite` 选择开场语，小模型最多等 2.2 秒。其他主聊默认使用本地短句。此项可以填写同网关模型名，或设为 `local` 直接使用本地短句。普通闲聊、明确控灯指令和 GPT‑Live 连续通话继续使用各自的会话路径。
+
 ## 当前边界
 
 Runtime 的 MCP Host 已支持 Streamable HTTP。私网目标需要操作员在服务器配置中列出精确来源，连接本身还需开启 `allow_remote`。配置默认为空；这项改动不会自动连接 HA 或改变设备状态。
@@ -88,3 +104,33 @@ temperature = true
 ### CW2 实时语音
 
 通过前两阶段后，将 `home_assistant.voice_enabled` 设为 `true` 并重启 Runtime。先用级联语音，再测 OpenAI Live。同一实体沿用已配置的动作权限。分别在动作发出前和发出后改口，再测试断线重连。以实物变化和 HA 回读为准，任何失去当前轮次的回复均不得进入旧通话播放。此开关默认关闭，可通过恢复为 `false` 回退。
+
+## 按实物浏览与授权
+
+升级 Runtime、Web 和 HA 的 `cw2_home` 组件后，打开 CW2 的「设置 → 智能家居」。目录通过专用密钥读取 HA 注册表。默认显示家电。电脑、打印机、网络及诊断可从「查找电脑与其他设备」搜索。设备详情同时显示 HA 能力、Assist 暴露、CW2 接入、已保存的逐动作授权和入口可用性。名称、房间、分类和常用程度保存在现有家居配置文件中，只影响发现。多路 ESPHome 灯具各自是一个照明回路，同一空调下的风速及风向实体归在同一台设备。
+
+现有 `lights`、`climates`、`covers` 接入和权限继续有效。新增监测、独立空调选择器或挂灯按钮时，在 HA 的既有 `cw2_home` 配置下加入明确的实体与动作绑定。下面使用示例实体 ID。检查 HA 设备页的实体 ID 后再填配置。
+
+```yaml
+cw2_home:
+  scoped_entities:
+    sensor.bedroom_temperature: read
+    sensor.bedroom_humidity: read
+    select.bedroom_ac_fan: fan_speed
+    select.bedroom_ac_vertical: vertical_swing
+    select.bedroom_ac_horizontal: horizontal_swing
+    button.lightbar_dim: dim
+    button.lightbar_brighter: brighten
+    button.lightbar_cooler: cooler
+    button.lightbar_warmer: warmer
+    sensor.printer_remaining_time: read
+    sensor.ubuntu_cpu_load: read
+```
+
+合并同一个 `cw2_home` 节点下的既有 `extra_entities` 和 `xiaoai_speaker` 后，按 HA 的部署流程加载。所选实体还须向 Assist 暴露。最后由主人在 CW2 对每个所需动作保存授权。只有明确绑定的监测实体可读取。虚拟机的 `switch` 实体最多绑定 `read`，对应的开关、重启和关机动作都没有专用派发路径。新增灯具在 HA 的 CW2 集成名单中加入并暴露后，仍需在 CW2 授权，卧室群控只派发实际照明回路。
+
+传统语音、主人文字和已绑定的 Assist 使用同一套设备解析。GPT‑Live 在允许调用工具时可以调用范围受限的家居入口。旧版 OpenAI Realtime 保留只读边界，需要控制家居时可选传统语音或 GPT‑Live。小爱继续使用独立播报接口。
+
+海尔风速及风向返回 HA 原生选项，`保持制冷` 时核对原有及回读的模式。挂灯按钮只报告派发，亮度百分比需要设备提供可读状态。窗帘回读区分移动与到位。
+
+「半小时后提醒我关空调」沿用提醒权限、目标终端和创建回执。「半小时后替我关空调」不会创建提醒或设备执行任务。后续如需设备定时执行，需要单独保存绑定设备、动作、到期时间和主人身份的可撤销授权，到期时复核当前权限及设备状态，以幂等标识派发并记录结果。
