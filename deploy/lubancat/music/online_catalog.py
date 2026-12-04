@@ -123,20 +123,33 @@ def search_song(provider, key, request):
     return choose_song(key, netease_songs(data))
 
 
-def song_lrc(song, request):
+@dataclass(frozen=True)
+class CatalogLyrics:
+    lrc: str
+    translated: str
+    yrc: str = ""
+    yrc_translated: str = ""
+
+
+def song_lyrics(song, request):
     if song.provider == "qqmusic":
         data = request(
             QQ_API + "/lyric/fcgi-bin/fcg_query_lyric_new.fcg",
             {"songmid": song.id, "format": "json", "nobase64": 1},
             QQ_REFERER,
         )
-        return text(data.get("lyric"))
+        return CatalogLyrics(text(data.get("lyric")), text(data.get("trans")))
     data = request(
         NETEASE + "/api/song/lyric",
-        {"id": song.id, "lv": -1},
+        {"id": song.id, "lv": -1, "tv": -1, "yv": -1, "ytv": -1},
         NETEASE + "/",
     )
-    return text(data.get("lrc", {}).get("lyric"))
+
+    def part(key):
+        item = data.get(key)
+        return text(item.get("lyric")) if isinstance(item, dict) else ""
+
+    return CatalogLyrics(part("lrc"), part("tlyric"), part("yrc"), part("ytlrc"))
 
 
 def song_cover(song, request):

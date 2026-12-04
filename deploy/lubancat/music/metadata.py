@@ -13,7 +13,7 @@ import urllib.request
 from collections import OrderedDict
 from urllib.parse import urlencode, urljoin, urlsplit
 
-from online_catalog import search_song, song_cover, song_lrc
+from online_catalog import search_song, song_cover, song_lyrics
 
 LOG = logging.getLogger(__name__)
 MAX_ARTWORK = 1024 * 1024
@@ -21,6 +21,8 @@ MAX_LYRICS = 128 * 1024
 TIME = r"(\d{1,3}):([0-5]\d)(?:[.:](\d{1,3}))?"
 LINE_TIME = re.compile(r"\[" + TIME + r"\]")
 WORD_TIME = re.compile(r"<" + TIME + r">")
+YRC_LINE = re.compile(r"^\[(\d{1,9}),\d{1,9}\]")
+YRC_WORD = re.compile(r"\((\d{1,9}),(\d{1,9}),\d+\)")
 LRC_OFFSET = re.compile(r"^\[offset:([+-]?\d{1,7})\]\s*$", re.M | re.I)
 LRC_HEADER = re.compile(r"^\[(?:ar|al|ti|by|au|length|re|ve|offset):[^\]]*\]\s*$", re.M | re.I)
 
@@ -80,6 +82,55 @@ def parse_lyrics(text):
 
 def normalized(value):
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def parse_yrc(text):
+    if not text or len(text) > MAX_LYRICS:
+        return None
+    lines = {}
+    for raw in text.splitlines():
+        header = YRC_LINE.match(raw)
+        if not header:
+            continue
+        stamps = list(YRC_WORD.finditer(raw, header.end()))
+        if not stamps or len(stamps) > 160 or stamps[0].start() != header.end():
+            return None
+        words = []
+        for index, stamp in enumerate(stamps):
+            end = stamps[index + 1].start() if index + 1 < len(stamps) else len(raw)
+            label = raw[stamp.end() : end]
+            if label:
+                words.append({"startMs": int(stamp[1]), "durationMs": int(stamp[2]), "text": label})
+        label = "".join(word["text"] for word in words)
+        if len(lines) >= 6000 or len(label) > 1000:
+            return None
+        if label.strip():
+            start = int(header[1])
+            lines[start] = {"startMs": start, "text": label, "words": words}
+    return {"kind": "timed", "lines": [lines[start] for start in sorted(lines)]} if lines else None
+
+
+def catalog_lyrics(source):
+    timed_words = parse_yrc(source.yrc)
+    lyrics = timed_words or parse_lyrics(source.lrc)
+    if not lyrics or lyrics["kind"] != "timed":
+        return lyrics
+    rows = {row["startMs"]: row for row in lyrics["lines"]}
+    # Prefer the translation authored against the same timing track.
+    for raw in (source.yrc_translated if timed_words else "", source.translated):
+        translation = parse_lyrics(raw)
+        if not translation or translation["kind"] != "timed":
+            continue
+        for line in translation["lines"]:
+            row = rows.get(line["startMs"])
+            if (
+                row
+                and row["text"]
+                and line["text"]
+                and normalized(line["text"]) != normalized(row["text"])
+            ):
+                row.setdefault("translation", line["text"])
+    return lyrics
 
 
 def signature(track):
@@ -270,7 +321,7 @@ class MediaResources:
                 if not song:
                     continue
                 first_match = first_match or song
-                lyrics = parse_lyrics(song_lrc(song, self.catalog_json))
+                lyrics = catalog_lyrics(song_lyrics(song, self.catalog_json))
                 if lyrics and lyrics["kind"] == "timed":
                     return song, lyrics
                 if lyrics and not plain:

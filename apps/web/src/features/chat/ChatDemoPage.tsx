@@ -94,7 +94,7 @@ export function ChatDemoPage({
                 { transform: `translateX(${offsets[index]}px)`, opacity: 0.58 },
                 { transform: "none", opacity: 1 },
               ],
-              { duration: 540, easing: "cubic-bezier(0.18, 0.8, 0.2, 1)" },
+              { duration: 680, easing: "cubic-bezier(0.42, 0, 0.24, 1)" },
             ),
           ]
         : [],
