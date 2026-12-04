@@ -4,11 +4,13 @@ import {
 } from "@chatwaifu/avatar-sdk";
 import { createRef } from "react";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -213,6 +215,167 @@ describe("ChatWaifu usable demo", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+  });
+
+  it("keeps the conversation and uses playback time for timed lyrics even if AirPlay sends a different current line", async () => {
+    const lyricsRef = "/music/v1/lyrics/test";
+    const fetchOriginal = globalThis.fetch;
+    const fetchLyrics = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation((input, init) =>
+        typeof input === "string" && input.endsWith(lyricsRef)
+          ? Promise.resolve(
+              Response.json({
+                kind: "timed",
+                lines: [
+                  { startMs: 65000, text: "把旧信折起来" },
+                  { startMs: 67000, text: "水面再亮一盏灯" },
+                  { startMs: 69000, text: "下一站沿着河走" },
+                ],
+              }),
+            )
+          : fetchOriginal(input, init),
+      );
+    let eventStream: EventSource | undefined;
+    const close = vi.fn();
+    vi.stubGlobal(
+      "EventSource",
+      class {
+        onmessage: EventSource["onmessage"] = null;
+        onerror: EventSource["onerror"] = null;
+        close = close;
+        constructor(path: string) {
+          expect(path).toBe("/music/v1/events");
+          eventStream = this as unknown as EventSource;
+        }
+      },
+    );
+    try {
+      const update = (
+        source: "airplay" | "dlna",
+        revision: number,
+        state: object,
+      ) => {
+        const event = new MessageEvent("message", {
+          data: JSON.stringify({
+            version: 1,
+            source,
+            revision,
+            epoch: "service",
+            observedAtMs: Date.now(),
+            state,
+          }),
+        });
+        void act(() => {
+          eventStream?.onmessage?.call(eventStream, event);
+        });
+      };
+
+      const view = render(<WebProductApp musicModeAvailable />);
+      const draft = screen.getByRole("textbox", { name: "Message" });
+      const avatar = view.container.querySelector(".vn-avatar canvas");
+      fireEvent.change(draft, { target: { value: "保留这段草稿" } });
+      const menu = screen.getByRole("navigation", { name: "游戏菜单" });
+      fireEvent.click(within(menu).getByRole("button", { name: /设置/ }));
+      const mode = screen.getByRole<HTMLInputElement>("switch", {
+        name: "音乐模式",
+      });
+      expect(mode.checked).toBe(false);
+      expect(eventStream).toBeUndefined();
+      fireEvent.click(mode);
+      update("airplay", 1, { phase: "connected", sessionId: "first" });
+      expect(screen.queryByRole("region", { name: "音乐模式" })).toBeNull();
+
+      const track = {
+        id: "track",
+        title: "晚风经过天台",
+        durationMs: 204000,
+        senderLyric: "路灯等着晚归的人",
+      };
+      update("airplay", 2, { phase: "playing", sessionId: "first", track });
+      expect(screen.getByText(track.title)).toBeTruthy();
+      expect(
+        screen.getByText(track.senderLyric, { selector: ".music-lyric-fit" }),
+      ).toBeTruthy();
+      expect(
+        view.container.querySelector(".vn-shell-music .vn-sky"),
+      ).toBeTruthy();
+      const nextLine = { ...track, senderLyric: "水面再亮一盏灯。" };
+      update("airplay", 3, {
+        phase: "playing",
+        sessionId: "first",
+        track: nextLine,
+      });
+      expect(
+        screen.getByText(track.senderLyric, { selector: ".music-lyric-fit" }),
+      ).toBeTruthy();
+      update("airplay", 4, {
+        phase: "paused",
+        sessionId: "first",
+        track: { ...nextLine, lyricsRef },
+        positionMs: 70000,
+      });
+      expect(screen.getByText("已暂停")).toBeTruthy();
+      expect(
+        await screen.findByText("把旧信折起来", {
+          selector: ".music-lyric-fit",
+        }),
+      ).toBeTruthy();
+      expect(
+        screen.getByText("水面再亮一盏灯", { selector: ".music-lyric-fit" }),
+      ).toBeTruthy();
+      expect(
+        screen
+          .getByText("下一站沿着河走", { selector: ".music-lyric-fit" })
+          .closest("li")
+          ?.getAttribute("aria-current"),
+      ).toBe("true");
+      expect(
+        fetchLyrics.mock.calls.filter(
+          ([input]) => typeof input === "string" && input.endsWith(lyricsRef),
+        ),
+      ).toHaveLength(1);
+      expect(screen.getByRole<HTMLProgressElement>("progressbar").value).toBe(
+        70000,
+      );
+
+      update("airplay", 5, {
+        phase: "paused",
+        sessionId: "first",
+        track: { ...nextLine, lyricsRef, senderLyric: "下一站沿着河走" },
+        positionMs: 66000,
+      });
+      expect(
+        screen
+          .getByText("把旧信折起来", { selector: ".music-lyric-fit" })
+          .closest("li")
+          ?.getAttribute("aria-current"),
+      ).toBe("true");
+
+      update("dlna", 1, { phase: "playing", sessionId: "next", track });
+      update("airplay", 6, { phase: "ended", sessionId: "first" });
+      expect(screen.queryByText("把旧信折起来")).toBeNull();
+      expect(screen.getByText("DLNA")).toBeTruthy();
+      update("dlna", 2, { phase: "unavailable", lastSessionId: "next" });
+      expect(screen.getByText("正在重新连接")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "返回对话" }));
+      update("dlna", 3, { phase: "playing", sessionId: "next", track });
+      expect(screen.queryByRole("region", { name: "音乐模式" })).toBeNull();
+      update("dlna", 4, { phase: "playing", sessionId: "another", track });
+      expect(screen.getByText("DLNA")).toBeTruthy();
+      update("dlna", 5, { phase: "ended", sessionId: "another" });
+      expect(screen.queryByRole("region", { name: "音乐模式" })).toBeNull();
+      expect(
+        screen.getByRole<HTMLTextAreaElement>("textbox", {
+          name: "Message",
+        }).value,
+      ).toBe("保留这段草稿");
+      expect(view.container.querySelector(".vn-avatar canvas")).toBe(avatar);
+      fireEvent.click(mode);
+      expect(close).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("renders the connected character conversation surface", () => {

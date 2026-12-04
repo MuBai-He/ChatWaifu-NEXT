@@ -14,6 +14,10 @@ const localWakeFeedback =
   surface === "application" &&
   import.meta.env.VITE_CW2_LOCAL_WAKE_FEEDBACK === "1" &&
   window.location.hostname === "127.0.0.1";
+const musicModeAvailable =
+  surface === "application" &&
+  import.meta.env.VITE_CW2_RK_MUSIC === "1" &&
+  window.location.hostname === "127.0.0.1";
 const embeddedKnowledge =
   surface === "knowledge" &&
   new URLSearchParams(window.location.search).get("embedded") === "1";
@@ -25,7 +29,10 @@ mountProduct({
       <WebProductApp surface={surface} />
     ) : (
       <RuntimeConnectionGate showSwitch={surface === "application"}>
-        <WebProductApp surface={surface} />
+        <WebProductApp
+          surface={surface}
+          musicModeAvailable={musicModeAvailable}
+        />
         {localWakeFeedback ? <LocalWakeFeedback /> : null}
       </RuntimeConnectionGate>
     ),

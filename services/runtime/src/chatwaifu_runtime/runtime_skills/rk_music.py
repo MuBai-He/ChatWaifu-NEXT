@@ -1,0 +1,148 @@
+"""Owner-turn commands for the authenticated RK music service."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+
+import httpx
+from chatwaifu_protocol.base import JsonObject
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+
+from chatwaifu_runtime.runtime_skills.adapters import GenerationSkillContext
+from chatwaifu_runtime.runtime_skills.errors import SkillExecutionError
+
+
+class DeviceConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    address: str
+    port: int = Field(default=18794, ge=1, le=65535)
+    token: SecretStr = Field(min_length=32)
+
+
+def music_request(text: str) -> JsonObject | None:
+    speech = text.strip().rstrip("。？！.!?").strip()
+    speech = re.sub(r"^(?:你好)?宁宁[，,、\s]*", "", speech)
+    speech = re.sub(r"^(?:请|帮我|麻烦你)[\s，,]*", "", speech)
+    speech = re.sub(r"(?:吧|一下)$", "", speech).strip()
+    if re.fullmatch(r"(?:现在|当前)(?:是)?几点(?:钟)?(?:了)?", speech):
+        return {"action": "clock"}
+    if re.fullmatch(r"(?:现在)?(?:正在|在)?(?:放|播)(?:的)?(?:是)?(?:什么|哪一|哪)首?歌", speech):
+        return {"action": "status"}
+    if re.fullmatch(
+        r"(?:(?:本地|你的|CW2)曲库|(?:本地|你的)歌单)(?:里)?(?:有什么歌|有什么|列表)", speech
+    ):
+        return {"action": "list"}
+    commands = {
+        "暂停音乐": "pause",
+        "暂停播放": "pause",
+        "暂停一下音乐": "pause",
+        "继续音乐": "resume",
+        "继续听歌": "resume",
+        "继续播放": "resume",
+        "下一首": "next",
+        "上一首": "previous",
+    }
+    if speech in commands:
+        return {"action": commands[speech]}
+    if re.fullmatch(
+        r"(?:换成|切到|切换到|用)(?:你的歌单|本地曲库|CW2曲库)(?:放首歌|放歌|播放)?", speech
+    ):
+        return {"action": "play_local", "switch": True}
+    if re.fullmatch(r"(?:你来放歌|你自己放歌|从本地曲库放歌|你来放一首歌)", speech):
+        return {"action": "play_local", "switch": False}
+    if speech in {"播放音乐", "放首歌", "放一首歌", "放音乐"}:
+        return {"action": "play_local", "switch": False}
+    match = re.fullmatch(r"(?:播放(?:一首|首)?|放(?:一首|首))(.{1,120})", speech)
+    if match:
+        return {"action": "play_local", "query": match[1].strip('《》“” "'), "switch": False}
+    return None
+
+
+class RkMusic:
+    def __init__(
+        self,
+        path: Path,
+        read_turn: Callable[[GenerationSkillContext], Awaitable[str | None]],
+    ) -> None:
+        self._read_turn = read_turn
+        self._config = (
+            DeviceConfig.model_validate_json(path.read_text()) if path.is_file() else None
+        )
+        self._endpoint = ""
+        if self._config:
+            ip = ipaddress.ip_address(self._config.address)
+            if ip.version != 4 or ip.is_unspecified or not ip.is_private:
+                raise ValueError("RK music controls need a private IPv4 device address")
+            self._endpoint = f"http://{ip}:{self._config.port}/control/v1/action"
+
+    @property
+    def configured(self) -> bool:
+        return self._config is not None
+
+    async def authorize(self, context: GenerationSkillContext) -> bool:
+        return (
+            self.configured
+            and context.origin == "agent"
+            and context.task_id is None
+            and context.turn_id is not None
+            and context.generation_id is not None
+            and music_request(await self._read_turn(context) or "") is not None
+        )
+
+    async def __call__(self, context: GenerationSkillContext, _arguments: JsonObject) -> JsonObject:
+        request = music_request(await self._read_turn(context) or "")
+        if not self._config or request is None:
+            raise SkillExecutionError("music_not_authorized", "请在当前对话明确说明要做的音乐操作")
+        headers = {"Authorization": f"Bearer {self._config.token.get_secret_value()}"}
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(4.5, connect=1.8), trust_env=False, follow_redirects=False
+            ) as client:
+                if request["action"] not in {"status", "list", "clock"}:
+                    first = await client.post(
+                        self._endpoint, headers=headers, json={"action": "status"}
+                    )
+                    first.raise_for_status()
+                    current = first.json().get("current")
+                    if isinstance(current, dict):
+                        state = current.get("state", {})
+                        request["sessionId"] = state.get("sessionId")
+                    if music_request(await self._read_turn(context) or "") is None:
+                        raise SkillExecutionError("stale_music_turn", "这轮音乐指令已经结束")
+                result = await client.post(self._endpoint, headers=headers, json=request)
+                if result.status_code not in {200, 409, 502}:
+                    result.raise_for_status()
+                body = result.json()
+        except (httpx.HTTPError, json.JSONDecodeError) as error:
+            raise SkillExecutionError(
+                "music_device_unavailable", "鲁班猫播放控制暂时不可达", retryable=True
+            ) from error
+        if body.get("status") != "ok":
+            return {"reply": str(body.get("message") or "播放器还没有确认操作")[:200]}
+        if request["action"] == "clock":
+            hour, minute = body.get("hour"), body.get("minute")
+            if (
+                isinstance(hour, int)
+                and isinstance(minute, int)
+                and 0 <= hour < 24
+                and 0 <= minute < 60
+            ):
+                return {"reply": f"现在是{hour}点{minute}分。"}
+            return {"reply": "鲁班猫没有返回有效的时间。"}
+        if request["action"] == "list":
+            tracks = [x for x in body.get("tracks", [])[:6] if isinstance(x, str)]
+            return {
+                "reply": "本地曲库有 " + "、".join(tracks) if tracks else "本地曲库还没有歌曲。"
+            }
+        current = body.get("current")
+        state = current.get("state", {}) if isinstance(current, dict) else {}
+        track = state.get("track", {})
+        title = str(track.get("title") or "这首歌")[:128]
+        if not state:
+            return {"reply": "现在没有在放歌。"}
+        verb = "已暂停" if state.get("phase") == "paused" else "正在播放"
+        return {"reply": f"{verb}《{title}》。"}

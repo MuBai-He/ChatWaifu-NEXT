@@ -1,9 +1,11 @@
 import { HarnessActivityNotice } from "./HarnessActivityNotice";
 import { VoiceCallMenu } from "./VoiceCallMenu";
 import { isRemoteRuntime } from "./runtimeEndpoint";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { BrandMark } from "../../components/BrandMark";
 import { ProductIcon } from "../../components/ProductIcon";
+import { MusicScene } from "../music/MusicScene";
+import { useMusicMode } from "../music/useMusicMode";
 import { MemoryControlCenter } from "./MemoryControlCenter";
 import { SkillConfirmationPrompt } from "./SkillConfirmationPrompt";
 import { SkillsControlCenter } from "./SkillsControlCenter";
@@ -28,9 +30,51 @@ function readMinimalInterface(): boolean {
 
 type ChatDemoPageProps = {
   mediaOwner?: boolean;
+  musicModeAvailable?: boolean;
 };
 
-export function ChatDemoPage({ mediaOwner = true }: ChatDemoPageProps) {
+export function ChatDemoPage({
+  mediaOwner = true,
+  musicModeAvailable = false,
+}: ChatDemoPageProps) {
+  const music = useMusicMode(musicModeAvailable);
+  const settingsButton = useRef<HTMLButtonElement>(null);
+  const stageRef = useRef<HTMLElement>(null);
+  const dialogueMotion = useRef<Animation[]>([]);
+  useLayoutEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const panels = Array.from(
+      stage.querySelectorAll<HTMLElement>(
+        ":scope > :is(.vn-dialogue, .vn-notices)",
+      ),
+    );
+    const previousLeft = panels.map(
+      (panel) => panel.getBoundingClientRect().left,
+    );
+    dialogueMotion.current.forEach((animation) => animation.cancel());
+    stage.dataset.musicDialogue = String(music.open);
+
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches)
+      return;
+    const offsets = panels.map(
+      (panel, index) =>
+        previousLeft[index] - panel.getBoundingClientRect().left,
+    );
+    dialogueMotion.current = panels.flatMap((panel, index) =>
+      Math.abs(offsets[index]) > 1 && typeof panel.animate === "function"
+        ? [
+            panel.animate(
+              [
+                { transform: `translateX(${offsets[index]}px)`, opacity: 0.58 },
+                { transform: "none", opacity: 1 },
+              ],
+              { duration: 540, easing: "cubic-bezier(0.18, 0.8, 0.2, 1)" },
+            ),
+          ]
+        : [],
+    );
+  }, [music.open]);
   const {
     canvasRef,
     avatarManifest,
@@ -146,11 +190,15 @@ export function ChatDemoPage({ mediaOwner = true }: ChatDemoPageProps) {
 
   return (
     <main
-      className={"vn-shell" + (minimalInterface ? " vn-shell-minimal" : "")}
+      className={
+        "vn-shell" +
+        (minimalInterface ? " vn-shell-minimal" : "") +
+        (music.open ? " vn-shell-music" : "")
+      }
     >
       <SkillConfirmationPrompt sessionId={sessionId} />
       <HarnessActivityNotice sessionId={sessionId} />
-      <section className="vn-stage" aria-label="Conversation">
+      <section ref={stageRef} className="vn-stage" aria-label="Conversation">
         <div className="vn-sky" aria-hidden="true">
           <i className="vn-moon" />
           <i className="vn-horizon" />
@@ -240,6 +288,7 @@ export function ChatDemoPage({ mediaOwner = true }: ChatDemoPageProps) {
           <button
             type="button"
             aria-pressed={settingsOpen}
+            ref={settingsButton}
             onClick={() => {
               setSettingsOpen((open) => !open);
               setHistoryOpen(false);
@@ -331,6 +380,26 @@ export function ChatDemoPage({ mediaOwner = true }: ChatDemoPageProps) {
                 }
               />
             </label>
+            {musicModeAvailable ? (
+              <label className="vn-interface-toggle">
+                <span>
+                  <strong>音乐模式</strong>
+                  <small id="vn-music-mode-description">
+                    从手机投歌时自动切换到歌词画面。
+                  </small>
+                </span>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  aria-label="音乐模式"
+                  aria-describedby="vn-music-mode-description"
+                  checked={music.enabled}
+                  onChange={(event) =>
+                    music.changeEnabled(event.target.checked)
+                  }
+                />
+              </label>
+            ) : null}
             <label>
               <span>角色构图</span>
               <select
@@ -592,6 +661,16 @@ export function ChatDemoPage({ mediaOwner = true }: ChatDemoPageProps) {
               </span>
             ) : null}
           </div>
+        ) : null}
+        {music.scene ? (
+          <MusicScene
+            playback={music.scene}
+            open={music.open}
+            onDismiss={() => {
+              music.dismiss();
+              requestAnimationFrame(() => settingsButton.current?.focus());
+            }}
+          />
         ) : null}
       </section>
     </main>

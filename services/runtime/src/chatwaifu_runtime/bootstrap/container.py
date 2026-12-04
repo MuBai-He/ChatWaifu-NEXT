@@ -186,6 +186,7 @@ from chatwaifu_runtime.runtime_skills.execution_context import (
     authorized_generation,
     authorized_task,
 )
+from chatwaifu_runtime.runtime_skills.rk_music import RkMusic, music_request
 from chatwaifu_runtime.runtime_skills.sandbox import RuntimeSandboxLauncher, SandboxPlanner
 from chatwaifu_runtime.runtime_skills.service import RuntimeSkillService
 from chatwaifu_runtime.security.password import RuntimePasswordAuth
@@ -351,6 +352,7 @@ class RuntimeContainer:
         self.home_lights = HomeAssistantLights(
             settings.home_assistant, settings.data_dir, self._home_owner_turn, self._read_home_turn
         )
+        self.rk_music = RkMusic(settings.data_dir / "rk-music.json", self._read_music_turn)
         self.runtime_skills = RuntimeSkillService(
             settings.skills_dir,
             settings.data_dir,
@@ -365,9 +367,11 @@ class RuntimeContainer:
             authorized_generation_handlers={
                 "channel_voice": self.channel_voice,
                 **({"home_light": self.home_lights} if self.home_lights.configured else {}),
+                **({"rk_music": self.rk_music} if self.rk_music.configured else {}),
             },
             unavailable_builtins=(
-                frozenset() if self.home_lights.configured else frozenset({"home.light"})
+                (frozenset() if self.home_lights.configured else frozenset({"home.light"}))
+                | (frozenset() if self.rk_music.configured else frozenset({"rk.music"}))
             ),
             shared_generation_handler_targets=frozenset({"channel_voice"}),
             generation_permission_policy=ChannelPublicWebPolicy(
@@ -1669,6 +1673,12 @@ class RuntimeContainer:
         context = GenerationSkillContext(
             accepted.session_id, accepted.turn_id, accepted.generation_id, "agent"
         )
+        if (
+            self.rk_music.configured
+            and music_request(text)
+            and await self.rk_music.authorize(context)
+        ):
+            return await self._resolve_music_command(accepted)
         if not self.home_lights.may_recognize(context.session_id, text):
             return None
         turn = await self._read_home_turn(context)
@@ -1715,6 +1725,47 @@ class RuntimeContainer:
                     )
                 return DeviceTurnReply(reply)
         return DeviceTurnReply("设备未确认结果，请先查询当前状态。")
+
+    async def _read_music_turn(self, context: GenerationSkillContext) -> str | None:
+        session = await self.sessions.get_session(context.session_id)
+        if session is None or session.user_scope != "local" or session.scene_id is not None:
+            return None
+        if await self.channel_proactive_repository.is_channel_session(context.session_id):
+            return None
+        history = await self.conversation.latest_confirmed_history(context.session_id, limit=5)
+        users = [turn for turn in history if turn.role == "user"]
+        if not users or users[-1].turn_id != context.turn_id:
+            return None
+        origin = self.conversation.current_user_turn_origin(
+            context.session_id, context.turn_id, context.generation_id
+        )
+        return users[-1].text if origin in {"local_text", "voice"} else None
+
+    async def _resolve_music_command(self, accepted: GenerationAccepted) -> DeviceTurnReply:
+        run = None
+        try:
+            run = await self.runtime_skills.invoke(
+                accepted.session_id,
+                SkillInvocation(skill_id="rk.music", capability="resolve", arguments={}),
+                principal="character_agent",
+                origin="agent",
+                turn_id=accepted.turn_id,
+                generation_id=accepted.generation_id,
+                provider_tool_call_id=f"rk-music-{accepted.generation_id}",
+                allow_confirmation=False,
+            )
+            result = await self.runtime_skills.wait_for_terminal(run.skill_run_id)
+        except asyncio.CancelledError:
+            if run is not None:
+                await cancel_skill_run_safely(self.runtime_skills, run.skill_run_id)
+            raise
+        except (KeyError, ValueError, PermissionError):
+            return DeviceTurnReply("当前会话无法控制鲁班猫音乐。")
+        if result.result is not None and isinstance(result.result.data, dict):
+            reply = result.result.data.get("reply")
+            if isinstance(reply, str):
+                return DeviceTurnReply(reply)
+        return DeviceTurnReply("鲁班猫还没有确认播放操作。")
 
     async def _live_home_request(self, context: GenerationSkillContext) -> bool:
         turn = await self._read_home_turn(context)

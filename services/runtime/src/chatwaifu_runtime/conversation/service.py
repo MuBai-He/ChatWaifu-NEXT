@@ -296,6 +296,7 @@ class ConversationService:
         *,
         turn_id: UUID,
         generation_id: UUID,
+        allow_skill_confirmation: bool = True,
     ) -> GenerationAccepted:
         """Commit a VAD/STT turn using the identity allocated at speech start."""
 
@@ -304,7 +305,9 @@ class ConversationService:
             text,
             turn_id=turn_id,
             generation_id=generation_id,
-            options=ConversationTurnOptions(origin="voice"),
+            options=ConversationTurnOptions(
+                origin="voice", allow_skill_confirmation=allow_skill_confirmation
+            ),
         )
 
     async def begin_realtime_generation(

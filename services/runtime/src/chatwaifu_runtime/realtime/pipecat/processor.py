@@ -461,12 +461,14 @@ class VoiceDomainBridgeProcessor(FrameProcessor):
             )
             if stream is not None:
                 self._committed_terminal_turn = identity.generation_id
+                await self._notify_terminal("thinking")
             if self._speak_xiaoai is None:
                 await self._conversation.submit_voice_transcript(
                     identity.session_id,
                     text,
                     turn_id=identity.turn_id,
                     generation_id=identity.generation_id,
+                    allow_skill_confirmation=stream is None,
                 )
                 return
             accepted = await self._conversation.submit_text(

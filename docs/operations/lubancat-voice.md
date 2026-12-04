@@ -20,6 +20,26 @@ live_enabled = false
 
 本地模式设 output 为 local，用 sink 指定 Pulse 输出节点。省略时跟随服务启动时的默认输出。实测扬声器和 PipeWire 回声消除后可启用 live_enabled。说「陪我聊聊」切换到 GPT‑Live，需要 Runtime 已启用 Live 和出网授权。说「结束聊天」或 30 秒空闲结束通话。
 
+## 外放音乐的回声参考
+
+在本地输出模式下，可在板端 voice.toml 选择音箱混音作为回声参考。
+
+```toml
+output = "local"
+echo_cancel = true
+echo_reference = "speaker_monitor"
+wake_playback_fallback = true
+```
+
+将 AirPlay、DLNA 和 CW2 语音的音频送至同一个实际立体声输出。可用 `sink` 固定 CW2 的物理输出，也可省略该项以使用系统默认设备。启用后通过 `pw-link -l` 确认 `cw2_voice_monitor_reference` 的两路输入来自所选音箱的 monitor 端口，并确认清理后的单声道 `cw2_voice_monitor_capture` 进入语音进程。这样直接播放到同一个音箱的投歌、提示音和回复都会出现在回声参考里。
+
+播放中漏过唤醒词时，启用 `wake_playback_fallback` 可用原始 C310 辅助唤醒。只有处理后的麦克风同时出现近端人声迹象、且音箱参考没有同一唤醒词时，才接受备用结果。等待音箱参考确认约 350 毫秒。清理后的音频继续送给对话和转写。
+
+使用系统默认输出时，切换音箱会让 systemd 重启语音终端，并把麦克风与新音箱重新配对。切换时可能中断当前通话。选择固定 `sink` 时，其他播放服务也应路由到该设备。参考线路断开时终端会关闭采集并由 systemd 重启。需要回到原有 CW2 语音参考路径时，可设置 `echo_reference = "voice_output"`。
+
+
+语音终端分别等待转写和生成回复。转写完成后进入生成回复阶段，给模型和语音合成留出独立的等待时间。需要额外确认的工具在无确认入口的语音终端会返回权限结果。鲁班猫已配置音乐能力时，「现在几点了」读取板上本地时钟后直接生成语音回复。
+
 ## 3588 桌宠状态栏
 
 在当前工作树的 `apps/web/public/vendor/live2d` 准备已授权的 Cubism Core、渲染桥接脚本和宁宁模型资源，再运行 `pnpm --filter @chatwaifu/web build:desktop`。在 `apps/web/dist/desktop/vendor/live2d` 核对这些文件和模型引用的贴图。使用 Cargo 直接编译 ARM64 发布二进制时加上 `--features tauri/custom-protocol`，让 Tauri 从 `apps/web/dist/desktop` 内嵌界面。省略该特性时，桌宠会尝试连接本地开发服务器。切换后，检查物理显示器上的宁宁模型和「待命 · 你好宁宁」，并核对桌宠已绑定当前主人会话。语音服务和桌宠分别由 `chatwaifu-voice` 与 `chatwaifu-desktop` 用户服务管理。
