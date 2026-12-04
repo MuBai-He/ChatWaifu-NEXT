@@ -1,4 +1,8 @@
 import {
+  openSettingsDirectory,
+  selectSettingsSection,
+} from "./settings-directory";
+import {
   parseSkillRunSnapshot,
   type SkillDefinition,
 } from "@chatwaifu/protocol";
@@ -23,6 +27,7 @@ test("native desktop settings proportions preserve content and independent scrol
   await page.goto("/desktop-settings");
   const nav = page.getByRole("navigation", { name: "设置分类", exact: true });
   await expect(nav).toBeVisible();
+  await nav.getByRole("button", { name: /^桌宠 / }).click();
   const body = page.locator(".settings-scroll");
 
   for (const size of [
@@ -120,8 +125,7 @@ async function enter(page: Page, info: TestInfo, section = "extensions") {
   const desktop = info.project.name.startsWith("settings-desktop");
   await page.goto(desktop ? "/desktop-settings" : `/settings/${section}`);
   const nav = page.getByRole("navigation", { name: "设置分类", exact: true });
-  await expect(nav).toBeVisible();
-  if (desktop) await nav.getByRole("button", { name: /扩展与 MCP/ }).click();
+  if (desktop) await selectSettingsSection(page, /扩展与 MCP/);
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
   return nav;
 }
@@ -201,12 +205,17 @@ test("all settings categories and expanded forms have readable dark surfaces", a
   page,
 }, info) => {
   test.setTimeout(120_000);
-  const nav = await enter(page, info);
+  await enter(page, info);
   const findings: unknown[] = [];
   for (const size of [dimensions[0], dimensions[4]]) {
     await page.setViewportSize(size);
-    for (let i = 0; i < (await nav.getByRole("button").count()); i++) {
-      await nav.getByRole("button").nth(i).click();
+    const total = await (
+      await openSettingsDirectory(page)
+    )
+      .getByRole("button")
+      .count();
+    for (let i = 0; i < total; i++) {
+      await selectSettingsSection(page, i);
       const title = await page.getByRole("heading", { level: 1 }).innerText();
       const body = page.locator(".settings-scroll");
       for (const summary of await body
@@ -245,9 +254,9 @@ test("all settings categories and expanded forms have readable dark surfaces", a
 test("voice provider fields and actions share settings styling", async ({
   page,
 }, info) => {
-  const nav = await enter(page, info, "voice");
+  await enter(page, info, "voice");
   if (info.project.name.startsWith("settings-desktop"))
-    await nav.getByRole("button", { name: /^声音 / }).click();
+    await selectSettingsSection(page, /^声音 /);
   const panel = page.getByRole("region", { name: "TTS Provider 设置" });
   await expect(panel).toHaveCount(0);
   await page.setViewportSize({ width: 960, height: 700 });
@@ -369,9 +378,9 @@ test("voice provider fields and actions share settings styling", async ({
 test("settings retain the plum palette and space below the floating header", async ({
   page,
 }, info) => {
-  const nav = await enter(page, info, "channels");
+  await enter(page, info, "channels");
   if (info.project.name.startsWith("settings-desktop"))
-    await nav.getByRole("button", { name: /^聊天与渠道 / }).click();
+    await selectSettingsSection(page, /^聊天与渠道 /);
   for (const size of dimensions) {
     await page.setViewportSize({ width: size.width, height: size.height });
     await page.locator(".settings-scroll").evaluate((element) => {
@@ -430,10 +439,14 @@ for (const size of dimensions) {
       if (/\/audio\/stream|\/realtime\/sessions|\/turns$/.test(request.url()))
         media.push(request.url());
     });
-    const nav = await enter(page, info);
-    const count = await nav.getByRole("button").count();
+    await enter(page, info);
+    const count = await (
+      await openSettingsDirectory(page)
+    )
+      .getByRole("button")
+      .count();
     for (let index = 0; index < count; index++) {
-      await nav.getByRole("button").nth(index).click();
+      await selectSettingsSection(page, index);
       const heading = page.getByRole("heading", { level: 1 });
       await expect(heading).toBeVisible();
       const frames = await page
@@ -558,9 +571,9 @@ test("the bound QQ account surface aligns in wide and narrow layouts", async ({
       },
     });
   });
-  const nav = await enter(page, info, "channels");
+  await enter(page, info, "channels");
   if (info.project.name.startsWith("settings-desktop"))
-    await nav.getByRole("button", { name: /聊天与渠道/ }).click();
+    await selectSettingsSection(page, /聊天与渠道/);
   await page.getByRole("button", { name: "QQ", exact: true }).click();
   await expect(
     page.getByRole("switch", { name: "启用 QQ 连接" }),
@@ -585,7 +598,7 @@ test("embedded extensions keep drafts, clear MCP secrets and stop hidden polling
     requests.push(new URL(request.url()).pathname),
   );
   await page.clock.install();
-  const nav = await enter(page, info);
+  await enter(page, info);
   const list = page.getByRole("complementary", { name: "Skills 列表" });
   const last = list.getByRole("button").last();
   await last.scrollIntoViewIfNeeded();
@@ -601,7 +614,7 @@ test("embedded extensions keep drafts, clear MCP secrets and stop hidden polling
   await page.getByRole("tab", { name: "插件", exact: true }).click();
   const path = page.getByRole("textbox", { name: "本地插件目录" });
   await path.fill("/long/path/".repeat(18));
-  await nav.getByRole("button", { name: /^模型 / }).click();
+  await selectSettingsSection(page, /^模型 /);
   const before = requests.filter((url) =>
     /\/skills|\/plugins|\/skill-runs|\/skill-confirmations/.test(url),
   ).length;
@@ -611,7 +624,7 @@ test("embedded extensions keep drafts, clear MCP secrets and stop hidden polling
       /\/skills|\/plugins|\/skill-runs|\/skill-confirmations/.test(url),
     ),
   ).toHaveLength(before);
-  await nav.getByRole("button", { name: /扩展与 MCP/ }).click();
+  await selectSettingsSection(page, /扩展与 MCP/);
   await expect(path).toHaveValue("/long/path/".repeat(18));
   await page.getByRole("tab", { name: "Skills", exact: true }).click();
   await expect(args).toHaveValue('{"draft":true}');
@@ -629,35 +642,42 @@ test("embedded extensions keep drafts, clear MCP secrets and stop hidden polling
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
-for (const presentation of ["embedded", "dialog"] as const) {
+for (const presentation of ["embedded", "from-chat"] as const) {
   test(`write confirmation has one focus owner and denial reaches Runtime: ${presentation}`, async ({
     page,
     request,
   }, info) => {
     test.skip(
-      presentation === "dialog" &&
+      presentation === "from-chat" &&
         info.project.name.startsWith("settings-desktop"),
       "The shared Web chat shortcut owns this dialog",
     );
     await page.clock.install();
-    const nav = await enter(page, info);
+    await enter(page, info);
     // Keep the capability panel mounted to detect duplicate confirmation owners.
-    await nav.getByRole("button", { name: /^能力与任务 / }).click();
-    await nav.getByRole("button", { name: /扩展与 MCP/ }).click();
+    await selectSettingsSection(page, /^工具与授权 /);
+    await selectSettingsSection(page, /扩展与 MCP/);
     await page.getByRole("tab", { name: "插件", exact: true }).click();
     let runId: string | null = null;
     try {
+      await page.locator("summary").filter({ hasText: "开发测试" }).click();
+      const installing = page.waitForResponse(
+        (r) =>
+          r.request().method() === "POST" &&
+          new URL(r.url()).pathname === "/v1/plugins/install-example",
+      );
       await page
         .getByRole("button", { name: "安装 Local Echo 测试插件" })
         .click();
+      expect((await installing).ok()).toBe(true);
       await expect(
         page.getByText("Local Echo MCP", { exact: true }),
       ).toBeVisible();
-      if (presentation === "dialog") {
+      if (presentation === "from-chat") {
         await page.goto("/");
-        await page
-          .getByRole("button", { name: "Skills & 插件", exact: true })
-          .click();
+        await page.getByRole("button", { name: /CONFIG.*设置/ }).click();
+        await page.getByRole("link", { name: "所有设置" }).click();
+        await selectSettingsSection(page, /扩展与 MCP/);
       } else {
         await page.getByRole("tab", { name: "Skills", exact: true }).click();
       }
@@ -691,8 +711,8 @@ for (const presentation of ["embedded", "dialog"] as const) {
       expect(await settingsThemeFindings(page)).toEqual([]);
       await page.keyboard.press("Escape");
       await expect(prompt).toBeVisible();
-      if (presentation === "dialog")
-        await expect(page.locator(".settings-dialog-overlay")).toHaveCount(1);
+      if (presentation === "from-chat")
+        await expect(page.locator(".settings-dialog-overlay")).toHaveCount(0);
       const decision = page.waitForResponse(
         (response) =>
           response.request().method() === "POST" &&
@@ -705,13 +725,10 @@ for (const presentation of ["embedded", "dialog"] as const) {
       expect(denied.state).toBe("failed");
       expect(denied.error?.code).toBe("permission_denied");
       await expect(prompt).toHaveCount(0);
-      if (presentation === "dialog") {
-        await page.keyboard.press("Escape");
-        await expect(page.getByRole("dialog")).toHaveCount(0);
+      if (presentation === "from-chat")
         await expect(
-          page.getByRole("button", { name: "Skills & 插件", exact: true }),
-        ).toBeFocused();
-      }
+          page.getByRole("link", { name: "返回对话" }),
+        ).toBeVisible();
     } finally {
       if (runId)
         await request.post(
@@ -810,101 +827,33 @@ test("reduced motion and increased contrast use opaque readable controls", async
   ).toBeFocused();
   await page.keyboard.press("End");
   await expect(
-    page.getByRole("tab", { name: "MCP", exact: true }),
+    page.getByRole("tab", { name: "候选功能审批", exact: true }),
   ).toBeFocused();
 });
 
-test("chat shortcuts share centered dialogs, trap focus and restore the opener", async ({
+test("chat opens daily documents and home in the same conversation", async ({
   page,
 }, info) => {
-  test.skip(
-    info.project.name.startsWith("settings-desktop"),
-    "Web chat owns these shared shortcuts; desktop embedded panels are covered separately",
-  );
-  await page.setViewportSize({ width: 1548, height: 864 });
+  test.skip(info.project.name.startsWith("settings-desktop"));
   await page.goto("/");
-  const opener = page.getByRole("button", {
-    name: "Skills & 插件",
-    exact: true,
-  });
-  await expect(opener).toBeEnabled();
-  await opener.click();
-  const dialog = page.getByRole("dialog", { name: "Skills 与插件控制中心" });
-  await expect(dialog).toBeVisible();
-  const close = dialog.getByRole("button", { name: "关闭 Skills 控制中心" });
-  await expect(close).toBeFocused();
-  const rect = await dialog.boundingBox();
-  expect(Math.abs(rect!.x + rect!.width / 2 - 774)).toBeLessThanOrEqual(1);
-  expect(Math.abs(rect!.y + rect!.height / 2 - 432)).toBeLessThanOrEqual(1);
-  const contrast = await dialog.evaluate((element) => {
-    const channels = (color: string) => color.match(/[\d.]+/g)!.map(Number);
-    const background = channels(getComputedStyle(element).backgroundColor);
-    const foreground = channels(
-      getComputedStyle(element.querySelector(".settings-dialog-heading p")!)
-        .color,
-    );
-    const luminance = (rgb: number[]) =>
-      rgb
-        .slice(0, 3)
-        .map((value) => {
-          const channel = value / 255;
-          return channel <= 0.04045
-            ? channel / 12.92
-            : ((channel + 0.055) / 1.055) ** 2.4;
-        })
-        .reduce(
-          (sum, value, index) => sum + value * [0.2126, 0.7152, 0.0722][index],
-          0,
-        );
-    // The lightest possible scene behind the material must keep caption text readable.
-    const backing = luminance(
-      background
-        .slice(0, 3)
-        .map(
-          (value) =>
-            value * (background[3] ?? 1) + 255 * (1 - (background[3] ?? 1)),
-        ),
-    );
-    const text = luminance(foreground);
-    return (Math.max(backing, text) + 0.05) / (Math.min(backing, text) + 0.05);
-  });
-  expect(contrast).toBeGreaterThanOrEqual(4.5);
-  expect(await settingsThemeFindings(page)).toEqual([]);
-  await page.keyboard.press("Shift+Tab");
-  expect(
-    await dialog.evaluate((element) =>
-      element.contains(document.activeElement),
-    ),
-  ).toBe(true);
-  await page.keyboard.press("Tab");
-  await expect(close).toBeFocused();
-  await page.screenshot({ path: info.outputPath("skills-dialog.png") });
-  await page.keyboard.press("Escape");
-  await expect(dialog).toHaveCount(0);
-  await expect(opener).toBeFocused();
-  await page.setViewportSize({ width: 390, height: 480 });
-  await opener.click();
-  await dialog.getByRole("tab", { name: "插件", exact: true }).click();
-  await dialog
-    .getByRole("button", { name: "安装 Local Echo 测试插件" })
-    .scrollIntoViewIfNeeded();
-  await expect(
-    dialog.getByRole("button", { name: "安装 Local Echo 测试插件" }),
-  ).toBeInViewport();
-  await page.keyboard.press("Escape");
-  await page.getByRole("button", { name: "记忆中心", exact: true }).click();
-  await expect(
-    page.getByRole("dialog", { name: "结构化记忆中心" }),
-  ).toBeVisible();
-  expect(
-    await page.evaluate(
-      () => document.documentElement.scrollWidth <= window.innerWidth,
-    ),
-  ).toBe(true);
-  await page.keyboard.press("Escape");
-  await expect(
-    page.getByRole("button", { name: "记忆中心", exact: true }),
-  ).toBeFocused();
+  const composer = page.getByRole("textbox", { name: "Message" });
+  await composer.fill("待发送");
+  for (const label of ["资料与事项", "家居"]) {
+    await page.getByRole("button", { name: label, exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: label, level: 1 }),
+    ).toBeVisible();
+    if (label === "资料与事项") {
+      await page
+        .getByRole("button", { name: "宁宁的记忆", exact: true })
+        .click();
+      await expect(
+        page.getByRole("region", { name: "宁宁的记忆" }),
+      ).toBeVisible();
+    }
+    await page.getByRole("link", { name: "返回对话" }).click();
+    await expect(composer).toHaveValue("待发送");
+  }
 });
 
 test("offline state recovers and the opaque blur fallback stays usable", async ({
@@ -917,11 +866,15 @@ test("offline state recovers and the opaque blur fallback stays usable", async (
     }),
   );
   await enter(page, info);
-  await expect(page.locator(".settings-connection")).toHaveText("连接已断开");
+  await expect(page.locator(".settings-connection")).toHaveText(
+    "宁宁服务已断开",
+  );
   await expect(page.getByRole("button", { name: "立即重连" })).toBeVisible();
   await page.unroute("**/v1/runtime/health");
   await page.getByRole("button", { name: "立即重连" }).click();
-  await expect(page.locator(".settings-connection")).toHaveText("已连接");
+  await expect(page.locator(".settings-connection")).toHaveText(
+    "宁宁服务已连接",
+  );
   await expect(
     page.getByRole("button", { name: "选择 Runtime Status" }),
   ).toBeVisible();
@@ -970,17 +923,17 @@ test("hidden model index polling stops and resumes without overwriting drafts", 
       },
     });
   });
-  const nav = await enter(page, info);
-  await nav.getByRole("button", { name: /^模型 / }).click();
+  await enter(page, info);
+  await selectSettingsSection(page, /^模型 /);
   const input = page.getByLabel("聊天模型 模型 ID");
   await input.fill("retained-model-draft");
   await page.clock.fastForward(600);
   await expect.poll(() => calls).toBeGreaterThan(1);
-  await nav.getByRole("button", { name: /扩展与 MCP/ }).click();
+  await selectSettingsSection(page, /扩展与 MCP/);
   const before = calls;
   await page.clock.fastForward(5100);
   expect(calls).toBe(before);
-  await nav.getByRole("button", { name: /^模型 / }).click();
+  await selectSettingsSection(page, /^模型 /);
   await page.clock.fastForward(600);
   await expect.poll(() => calls).toBeGreaterThan(before);
   await expect(input).toHaveValue("retained-model-draft");
@@ -1001,7 +954,7 @@ test("touch controls reach 44px and hidden schedule polling stops", async ({
       calls.push(new URL(request.url()).pathname),
     );
     await page.clock.install();
-    const nav = await enter(page, info);
+    await enter(page, info);
     await page.getByRole("button", { name: "选择 Runtime Status" }).waitFor();
     const controls = await page
       .locator(
@@ -1011,12 +964,15 @@ test("touch controls reach 44px and hidden schedule polling stops", async ({
         elements.map((element) => element.getBoundingClientRect().height),
       );
     expect(controls.every((height) => height >= 44)).toBe(true);
-    await nav.getByRole("button", { name: /日程与提醒/ }).click();
+    await selectSettingsSection(page, /日历账户与提醒设备/);
+    await page
+      .getByRole("button", { name: "查看日程与提醒", exact: true })
+      .click();
     if (info.project.name.startsWith("settings-desktop"))
-      await page.getByText("Apple 设备与桌宠闹钟", { exact: true }).click();
+      await page.getByText("计划提醒与 Apple 事项", { exact: true }).click();
     await page.getByRole("button", { name: "保存任务", exact: true }).waitFor();
     await page.clock.fastForward(6000);
-    await nav.getByRole("button", { name: /^模型 / }).click();
+    await selectSettingsSection(page, /^模型 /);
     const before = calls.filter((url) =>
       /\/personal-assistant\/(organizer|destinations)/.test(url),
     ).length;
@@ -1055,10 +1011,10 @@ test("populated MCP, model roles and organizer subpages remain readable", async 
       },
     }),
   );
-  const nav = await enter(page, info);
+  await enter(page, info);
   for (const size of [dimensions[0], dimensions[4]]) {
     await page.setViewportSize(size);
-    await nav.getByRole("button", { name: /扩展与 MCP/ }).click();
+    await selectSettingsSection(page, /扩展与 MCP/);
     await page.getByRole("tab", { name: "MCP", exact: true }).click();
     const item = page.locator(".mcp-connection-list article > button");
     await expect(item).toHaveCount(1);
@@ -1076,14 +1032,14 @@ test("populated MCP, model roles and organizer subpages remain readable", async 
     await page.screenshot({
       path: info.outputPath(`${size.name}-populated-mcp.png`),
     });
-    await nav.getByRole("button", { name: /^模型 / }).click();
+    await selectSettingsSection(page, /^模型 /);
     for (const tab of await page
       .locator(".model-role-navigation button")
       .all()) {
       await tab.click();
       await containedControls(page);
     }
-    await nav.getByRole("button", { name: /日程与提醒/ }).click();
+    await selectSettingsSection(page, /日历账户与提醒设备/);
     if (info.project.name.startsWith("settings-desktop"))
       await page.getByText("Apple 设备与桌宠闹钟", { exact: true }).click();
     for (const tab of await page
@@ -1099,7 +1055,7 @@ test("populated MCP, model roles and organizer subpages remain readable", async 
 test("auxiliary dialogs inherit dark controls and fit short windows", async ({
   page,
 }, info) => {
-  const nav = await enter(page, info);
+  await enter(page, info);
   const desktop = info.project.name.startsWith("settings-desktop");
   for (const size of [
     { width: 1280, height: 480 },
@@ -1127,7 +1083,7 @@ test("auxiliary dialogs inherit dark controls and fit short windows", async ({
       await expect(
         page.getByRole("button", { name: /新手引导/ }),
       ).toBeFocused();
-      await nav.getByRole("button", { name: /本地数据与模型包/ }).click();
+      await selectSettingsSection(page, /本地数据与模型包/);
       await page
         .getByRole("button", { name: "清除当前数据", exact: true })
         .click();
@@ -1173,8 +1129,9 @@ test("auxiliary dialogs inherit dark controls and fit short windows", async ({
 test("expanded task fields use full-width vertical alignment", async ({
   page,
 }, info) => {
-  const nav = await enter(page, info);
-  await nav.getByRole("button", { name: /^能力与任务 / }).click();
+  await enter(page, info);
+  await selectSettingsSection(page, /^工具与授权 /);
+  await page.getByRole("button", { name: "查看宁宁的委托与运行记录" }).click();
   const task = page
     .locator(".agent-settings > details")
     .filter({ has: page.locator("summary", { hasText: "创建授权任务" }) });
@@ -1210,7 +1167,7 @@ test("expanded task fields use full-width vertical alignment", async ({
       path: info.outputPath(`${size.name}-task-form.png`),
     });
   }
-  await nav.getByRole("button", { name: /连接与诊断/ }).click();
+  await selectSettingsSection(page, /连接与诊断/);
   const scope = page.getByRole("button", { name: "管理参与者", exact: true });
   if (await scope.count()) {
     await page.setViewportSize({ width: 390, height: 844 });

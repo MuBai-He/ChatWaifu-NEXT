@@ -1,5 +1,11 @@
 import { effectiveChannelPresentation } from "./channelPresentationDefaults";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { parseChannelPresentationPolicy } from "@chatwaifu/protocol";
 import {
   assertRuntimeRequestContext,
@@ -14,6 +20,8 @@ import {
 } from "../chat/runtimeClient";
 import { SettingsToggle } from "../settings/SettingsPrimitives";
 import { ChannelSettingsDisclosure } from "./ChannelSettingsPrimitives";
+
+import { ChannelCadenceDrafts } from "./ChannelCadenceDrafts";
 
 const fields = [
   { key: "max_parts", label: "最多消息段数", min: 1, max: 10 },
@@ -68,14 +76,30 @@ function PresentationEditor({
   onRefresh,
 }: Props) {
   const initial = effectiveChannelPresentation(connection);
-  const [draft, setDraft] = useState(initial);
+  const cache = useContext(ChannelCadenceDrafts);
+  const id = connection.configuration.connection_id;
+  const stored = cache?.get(id);
+  const prior = stored?.revision === connection.revision ? stored : undefined;
+  const [draft, setDraft] = useState(prior?.draft ?? initial);
   const [numbers, setNumbers] = useState(
-    Object.fromEntries(fields.map((f) => [f.key, String(initial[f.key])])),
+    prior?.numbers ??
+      Object.fromEntries(fields.map((f) => [f.key, String(initial[f.key])])),
   );
-  const [name, setName] = useState(connection.configuration.name);
+  const [name, setName] = useState(
+    prior?.name ?? connection.configuration.name,
+  );
   const [timeout, setTimeout] = useState(
-    String(connection.configuration.timeout_seconds ?? 120),
+    prior?.timeout ?? String(connection.configuration.timeout_seconds ?? 120),
   );
+  useEffect(() => {
+    cache?.set(id, {
+      revision: connection.revision,
+      draft,
+      numbers,
+      name,
+      timeout,
+    });
+  }, [cache, id, connection.revision, draft, numbers, name, timeout]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
@@ -170,6 +194,7 @@ function PresentationEditor({
           connection.configuration.account_key
       )
         throw new Error("connection mismatch");
+      cache?.delete(id);
       onSaved(result);
     } catch {
       if (!controller.signal.aborted) {
@@ -184,6 +209,11 @@ function PresentationEditor({
   const instant = draft.profile === "instant_message";
   return (
     <ChannelSettingsDisclosure
+      target={
+        connection.configuration.provider_id === "weixin_ilink"
+          ? "weixin-cadence"
+          : "qq-cadence"
+      }
       title="回复样式与发送节奏"
       description="分句发送、随机停顿与模拟打字速度"
     >

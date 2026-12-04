@@ -2,6 +2,10 @@ import type { ComponentType } from "react";
 
 import type { SettingsIconName } from "./SettingsIcon";
 
+import type { SettingTarget } from "./settingsTargets";
+
+export type SettingsSearchRequest = { query: string; target?: SettingTarget };
+
 export type SettingsSurface = "browser" | "desktop";
 
 export interface SettingsSectionAvailability {
@@ -19,7 +23,14 @@ export interface SettingsSectionDefinition<
   icon: SettingsIconName;
   group?: string;
   keywords?: readonly string[];
-  component: ComponentType<{ context: Context; active?: boolean }>;
+  searchRequest?: (query: string) => SettingsSearchRequest | undefined;
+  component: ComponentType<{
+    context: Context;
+    active?: boolean;
+    daily?: boolean;
+    onAskHome?: (text: string) => Promise<void>;
+    searchRequest?: SettingsSearchRequest;
+  }>;
   surfaces?: readonly SettingsSurface[];
   visible?: (context: Context) => boolean;
   availability?: (context: Context) => SettingsSectionAvailability;

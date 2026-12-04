@@ -12,6 +12,8 @@ WEB_CLIENT_PAGES = frozenset(
     {
         "/",
         "/knowledge",
+        "/work",
+        "/home",
         "/avatar-lab",
         "/settings",
         "/settings/channels",
@@ -24,6 +26,7 @@ WEB_CLIENT_PAGES = frozenset(
         "/settings/knowledge",
         "/settings/personal-assistant",
         "/settings/connection",
+        "/settings/data",
     }
 )
 

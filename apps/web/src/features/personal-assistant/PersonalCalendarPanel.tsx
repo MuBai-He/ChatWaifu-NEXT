@@ -96,9 +96,11 @@ const formText = (form: FormData, name: string) => {
 export function PersonalCalendarPanel({
   sessionId,
   onUpgrade,
+  mode = "all",
 }: {
   sessionId: string;
   onUpgrade: (accountId: string) => void;
+  mode?: "all" | "daily" | "settings";
 }) {
   const [accounts, setAccounts] = useState<z.infer<typeof accountSchema>>([]);
   const [accountId, setAccountId] = useState("");
@@ -560,7 +562,7 @@ export function PersonalCalendarPanel({
       {accountId &&
         (!accounts.find((a) => a.account_id === accountId)?.calendar_write ||
           !accounts.find((a) => a.account_id === accountId)?.tasks_write) && (
-          <div className="personal-calendar-upgrade">
+          <div hidden={mode === "daily"} className="personal-calendar-upgrade">
             <p>
               这个账号沿用旧只读授权。升级后仍保留原账号和已选日历，请在浏览器中选同一个
               Google 账号。
@@ -576,6 +578,7 @@ export function PersonalCalendarPanel({
           <label>
             <input
               type="checkbox"
+              hidden={mode === "daily"}
               checked={item.selected}
               disabled={busy}
               onChange={(e) => void select(item, e.target.checked)}
@@ -587,6 +590,7 @@ export function PersonalCalendarPanel({
           </label>
           <button
             disabled={busy || !item.selected}
+            hidden={mode === "settings"}
             onClick={() => void query(item)}
           >
             查看未来 7 天
@@ -597,6 +601,8 @@ export function PersonalCalendarPanel({
               ?.calendar_write && (
               <button
                 disabled={busy}
+                data-default-destination=""
+                hidden={mode === "daily"}
                 onClick={() => void setDefault("calendar", item.calendar.id)}
               >
                 {destinations.some(
@@ -622,6 +628,7 @@ export function PersonalCalendarPanel({
         ) && (
           <form
             className="personal-calendar-form"
+            hidden={mode === "settings"}
             key={editingEvent?.id ?? "new-event"}
             onSubmit={(event) => void saveEvent(event)}
           >
@@ -667,33 +674,35 @@ export function PersonalCalendarPanel({
         )}
       {busy && <p role="status">正在读取或保存…</p>}
       {notice && <p role="status">{notice}</p>}
-      <ul>
-        {events.map((e) => (
-          <li key={e.id}>
-            <strong>{e.title || "无标题日程"}</strong> ·{" "}
-            {e.start?.day
-              ? `${e.start.day}（全天）`
-              : e.start?.timestamp
-                ? new Date(e.start.timestamp).toLocaleString()
-                : "时间未提供"}
-            {e.end?.timestamp &&
-              ` — ${new Date(e.end.timestamp).toLocaleString()}`}
-            {e.etag &&
-              e.event_type === "default" &&
-              accounts.find((a) => a.account_id === accountId)
-                ?.calendar_write &&
-              !e.start?.day && (
-                <span className="personal-calendar-actions">
-                  <button disabled={busy} onClick={() => setEditingEvent(e)}>
-                    编辑
-                  </button>
-                  <button disabled={busy} onClick={() => void removeEvent(e)}>
-                    删除
-                  </button>
-                </span>
-              )}
-          </li>
-        ))}
+      <ul hidden={mode === "settings"}>
+        {events
+          .filter(() => mode !== "settings")
+          .map((e) => (
+            <li key={e.id}>
+              <strong>{e.title || "无标题日程"}</strong> ·{" "}
+              {e.start?.day
+                ? `${e.start.day}（全天）`
+                : e.start?.timestamp
+                  ? new Date(e.start.timestamp).toLocaleString()
+                  : "时间未提供"}
+              {e.end?.timestamp &&
+                ` — ${new Date(e.end.timestamp).toLocaleString()}`}
+              {e.etag &&
+                e.event_type === "default" &&
+                accounts.find((a) => a.account_id === accountId)
+                  ?.calendar_write &&
+                !e.start?.day && (
+                  <span className="personal-calendar-actions">
+                    <button disabled={busy} onClick={() => setEditingEvent(e)}>
+                      编辑
+                    </button>
+                    <button disabled={busy} onClick={() => void removeEvent(e)}>
+                      删除
+                    </button>
+                  </span>
+                )}
+            </li>
+          ))}
       </ul>
       {!!tasklists.length && <h4>待办列表</h4>}
       {tasklists.map((list) => (
@@ -701,6 +710,7 @@ export function PersonalCalendarPanel({
           <label>
             <input
               type="checkbox"
+              hidden={mode === "daily"}
               checked={list.selected}
               disabled={busy}
               onChange={(event) =>
@@ -712,6 +722,7 @@ export function PersonalCalendarPanel({
           <button
             disabled={busy || !list.selected}
             aria-pressed={listId === list.tasklist.id}
+            hidden={mode === "settings"}
             onClick={() => void queryTasks(list.tasklist.id)}
           >
             查看待办
@@ -719,6 +730,8 @@ export function PersonalCalendarPanel({
           {list.selected && (
             <button
               disabled={busy}
+              data-default-destination=""
+              hidden={mode === "daily"}
               onClick={() => void setDefault("reminder", list.tasklist.id)}
             >
               {destinations.some(
@@ -735,7 +748,7 @@ export function PersonalCalendarPanel({
         </div>
       ))}
       {listId && (
-        <>
+        <div hidden={mode === "settings"}>
           <p>
             Google Tasks 只保留到期日期，无法通过公开 API
             设置几点提醒。精确时间请另设桌宠提醒。
@@ -814,7 +827,7 @@ export function PersonalCalendarPanel({
               </li>
             ))}
           </ul>
-        </>
+        </div>
       )}
     </section>
   );

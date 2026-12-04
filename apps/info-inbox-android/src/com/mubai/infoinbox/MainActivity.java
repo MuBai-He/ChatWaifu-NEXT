@@ -72,6 +72,8 @@ public final class MainActivity extends Activity {
   private java.util.Map<String, AiInboxData> aiSectionPages = new java.util.LinkedHashMap<>();
 
   private JSONObject aiSourceFilter;
+  private boolean openProcessingStatus;
+  private int reviewReturnScroll = -1;
   private String aiPageFingerprint = "";
   private final AiReviewSelection aiSelection = new AiReviewSelection();
   private final java.util.Map<String, CheckBox> aiSelectionBoxes = new java.util.LinkedHashMap<>();
@@ -136,7 +138,7 @@ public final class MainActivity extends Activity {
     nav.setBackgroundColor(Color.WHITE);
     outer.addView(nav);
     setContentView(outer);
-    select(getIntent().getIntExtra("tab", AnalysisRouting.ready(this) ? 1 : 0));
+    select(getIntent().getIntExtra("tab", 1));
     AnalysisJob.schedule(this, new ApiSettings(this).automatic());
     AnalysisJob.enqueueIntake(this, 1000L);
   }
@@ -247,26 +249,25 @@ public final class MainActivity extends Activity {
   public void onNewIntent(Intent intent) {
     super.onNewIntent(intent);
     setIntent(intent);
-    select(intent.getIntExtra("tab", AnalysisRouting.ready(this) ? 1 : 0));
+    select(intent.getIntExtra("tab", 1));
   }
 
   private void select(int index) {
     if (tab == 3) memoryScrollY = ((ScrollView) body.getParent()).getScrollY();
     if (index == 1) {
-      aiInbox();
+      if(reviewReturnScroll >= 0) renderAiInbox(aiSourceFilter,true); else aiInbox();
       return;
     }
+    reviewReturnScroll = -1;
     if (index == 2) {
       startActivity(new Intent(this, OrganizerActivity.class));
       return;
     }
     tab = index;
-    if (index == 1) excludedInboxMode = false;
     generation++;
     busy = false;
     renderNav();
     if (index == 0) home();
-    else if (index == 1) inbox();
     else if (index == 3) memoryPage();
     else settings();
   }
@@ -289,7 +290,7 @@ public final class MainActivity extends Activity {
   }
 
   private void page(String title, String hint) {
-    page(title, hint, false);
+    page(title, hint, tab == 1 && reviewReturnScroll >= 0);
   }
 
   private void page(String title, String hint, boolean retainAi) {
@@ -347,8 +348,9 @@ public final class MainActivity extends Activity {
     LinearLayout c = card();
     c.addView(text("暂时无法完成", 18, INK, true));
     gap(c, 8);
-    c.addView(text(reason == null ? "请重试" : reason, 14, MUTED, false));
-    addButton(c, "重新连接", () -> select(tab), true);
+    boolean rootUnavailable = reason != null && (reason.contains("\"su\"") || reason.contains("Permission denied") && reason.contains("su"));
+    c.addView(text(rootUnavailable ? "采集服务没有 Root 权限。已保存在本机的建议、资料和提醒仍可查看。" : reason == null ? "请重试" : reason, 14, MUTED, false));
+    addButton(c, "重新连接", () -> { if(tab==1 && !aiPageVisible) inbox(); else select(tab); }, true);
     addButton(
         c,
         "打开 KernelSU",
@@ -531,6 +533,23 @@ public final class MainActivity extends Activity {
         });
   }
 
+  private void inboxNavigation(LinearLayout container, boolean review) {
+    Button suggestions = button("待核对建议", () -> {
+      if (!review) renderAiInbox(aiSourceFilter, true);
+    }, review);
+    Button sources = button("原文会话", () -> {
+      if (review) {
+        reviewReturnScroll = ((ScrollView) body.getParent()).getScrollY();
+        conversationMode = true;
+        excludedInboxMode = false;
+        inbox();
+      }
+    }, !review);
+    suggestions.setSelected(review);
+    sources.setSelected(!review);
+    NativeUi.actions(this,container,suggestions,sources);
+  }
+
   private void inbox() {
     page(
         excludedInboxMode ? "已排除的会话" : "信息收件箱",
@@ -538,6 +557,7 @@ public final class MainActivity extends Activity {
             ? "已停止 AI 整理，原文仍保存在本机"
             : conversationMode ? "已排除会话默认收起" : "最近 7 天的本地线索，需要你核对");
     LinearLayout chooser = card();
+    inboxNavigation(chooser,false);
     LinearLayout row = new LinearLayout(this);
     row.setGravity(Gravity.CENTER_VERTICAL);
 
@@ -935,9 +955,10 @@ public final class MainActivity extends Activity {
   }
 
   private void memoryPage() {
-    page("记忆与资料", "由你确认，随时回看消息出处");
+    page("已确认资料", "由你确认，随时回看消息出处");
     final int token = generation;
     LinearLayout filters = card();
+    addButton(filters,"查看关系地图",()->startActivity(new Intent(this,KnowledgeActivity.class)),false);
     EditText search = new EditText(this);
     NativeUi.field(search);
     search.setSingleLine(true);
@@ -1478,11 +1499,6 @@ public final class MainActivity extends Activity {
 
   private void settings() {
     page("设置与连接", "手机负责采集与通知，宁宁后端负责 AI 整理");
-    LinearLayout exclusions = card();
-    exclusions.addView(text("AI 整理范围", 18, INK, true));
-    gap(exclusions, 8);
-    exclusions.addView(text("排除群或好友后，原文继续保存在本机，停止提交 AI 整理。", 14, MUTED, false));
-    addButton(exclusions, "管理排除的群和好友", this::exclusionSettings, false);
     ApiSettings api = new ApiSettings(this);
     BackendSettings backend = new BackendSettings(this);
     LinearLayout connection = card();
@@ -1575,6 +1591,11 @@ public final class MainActivity extends Activity {
             MUTED,
             false));
 
+    LinearLayout exclusions = card();
+    exclusions.addView(text("AI 整理范围", 18, INK, true));
+    gap(exclusions, 8);
+    exclusions.addView(text("排除群或好友后，原文继续保存在本机，停止提交 AI 整理。", 14, MUTED, false));
+    addButton(exclusions, "管理排除的群和好友", this::exclusionSettings, false);
     LinearLayout process = card();
     process.addView(text("整理方式", 18, INK, true));
     gap(process, 8);
@@ -1597,8 +1618,7 @@ public final class MainActivity extends Activity {
     process.addView(auto);
     gap(process, 8);
     process.addView(text("新采集批次触发整理，周期任务补偿。资料先保存在手机，结果需确认。后端离线时保留队列和进度。", 13, MUTED, false));
-    addButton(process, "立即整理一批", this::analyze, false);
-    historyControls(process);
+    addButton(process, "查看同步与整理状态", () -> { openProcessingStatus=true; select(1); }, false);
     EditText timezone = new EditText(this);
     NativeUi.field(timezone);
     timezone.setSingleLine(true);
@@ -1619,7 +1639,7 @@ public final class MainActivity extends Activity {
         false);
 
     LinearLayout advanced = card();
-    advanced.addView(text("宁宁持续协助",18,INK,true));
+    advanced.addView(text("通知与及时连接",18,INK,true));
     advanced.addView(text("由宁宁后端统一整理资料、使用工具和跟进。手机保留原文、离线编辑和提醒。",14,MUTED,false));
     Switch timely=new Switch(this);NativeUi.toggle(timely);
     timely.setText("保持消息连接，及时接收重要变化");
@@ -1629,7 +1649,7 @@ public final class MainActivity extends Activity {
       if(enabled)RuntimeMessageService.ensureStarted(this);else stopService(new Intent(this,RuntimeMessageService.class));
     });
     advanced.addView(timely);
-    addButton(advanced,"查看委托、核对与行动记录",()->startActivity(new Intent(this,HarnessActivity.class)),true);
+    addButton(advanced,"通知与提醒权限",()->startActivity(new Intent(this,OrganizerActivity.class).putExtra("reminder_permissions",true)),false);
     LinearLayout local = card();
     local.addView(text("本机数据与来源", 18, INK, true));
     gap(local, 8);
@@ -1819,14 +1839,15 @@ public final class MainActivity extends Activity {
     if (!aiPageVisible) {
       tab = 1;
       renderNav();
-      page("AI建议", "按原文时间核对；历史事项不代表现在仍需处理");
+      page("收件箱", "按原文时间核对；历史事项不代表现在仍需处理");
       aiPageVisible = true;
       progress("正在读取建议…");
     }
     aiSourceFilter = sourceFilter;
     final long request = ++aiReadSequence;
     final int token = generation, page = aiPageIndex;
-    final int scrollY = retainSelection ? ((ScrollView) body.getParent()).getScrollY() : 0;
+    final int scrollY = reviewReturnScroll >= 0 ? reviewReturnScroll : retainSelection ? ((ScrollView) body.getParent()).getScrollY() : 0;
+    reviewReturnScroll = -1;
     final String section = aiSection;
     aiLoading = true;
     if (aiRefreshAction != null) {
@@ -1888,13 +1909,14 @@ public final class MainActivity extends Activity {
     boolean selecting = retainSelection && aiMultiSelectMode;
     tab = 1;
     renderNav();
-    page("AI建议", "按内容类型查看建议；历史事项需重新核对是否仍需处理", true);
+    page("收件箱", "按内容类型查看建议；历史事项需重新核对是否仍需处理", true);
     if (!retainSelection) aiSelection.all(false);
     if (data.sectionPages != null) aiSectionPages = data.sectionPages;
     aiMultiSelectMode = selecting;
     aiPageVisible = true;
     aiSourceFilter = sourceFilter;
     LinearLayout sections = card();
+    inboxNavigation(sections,true);
     LinearLayout controls = column();
     sections.addView(controls);
     aiUpdateNotice = false;
@@ -1904,10 +1926,10 @@ public final class MainActivity extends Activity {
     aiMultiSelectAction = button(selecting ? "取消多选" : "多选建议", this::toggleAiMultiSelect, false);
     addBulkAction(toolbar, aiMultiSelectAction);
     controls.addView(toolbar);
-    LinearLayout processing = NativeUi.disclosure(this, controls, "处理状态与更多操作");
+    LinearLayout processing = NativeUi.disclosure(this, controls, "同步与整理状态", openProcessingStatus);
+    openProcessingStatus = false;
     addButton(processing, "整理下一批", this::analyze, false);
     if (sourceFilter != null) addButton(controls, "查看全部整理建议", this::aiInbox, false);
-    addButton(processing, "原文与会话", () -> inbox(), false);
     historyControls(processing);
     gap(controls, 12);
     try {
@@ -2278,7 +2300,7 @@ public final class MainActivity extends Activity {
             false));
     LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
     layout.bottomMargin = dp(8);
-    parent.addView(view, 0, layout);
+    parent.addView(view, Math.min(1,parent.getChildCount()), layout);
   }
 
   private void changeAiSection(String section) {

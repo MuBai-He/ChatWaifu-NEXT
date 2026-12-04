@@ -8,9 +8,12 @@ describe("Web product surfaces", () => {
     expect(resolveWebSurface("/avatar-lab")).toBe("avatar-lab");
     expect(resolveWebSurface("/settings/channels")).toBe("channels-settings");
     expect(resolveWebSurface("/settings/agent")).toBe("agent-settings");
+    expect(resolveWebSurface("/work")).toBe("work");
+    expect(resolveWebSurface("/home")).toBe("home");
     expect(resolveWebSurface("/knowledge")).toBe("knowledge");
     for (const path of [
       "/settings",
+      "/settings/data",
       "/settings/models",
       "/settings/voice",
       "/settings/memory",

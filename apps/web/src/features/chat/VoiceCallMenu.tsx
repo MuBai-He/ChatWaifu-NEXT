@@ -14,12 +14,10 @@ export function VoiceCallMenu({
   call,
   disabled,
   onSettings,
-  onInterrupt,
 }: {
   call: ReturnType<typeof useVoiceInput>;
   disabled: boolean;
   onSettings: () => void;
-  onInterrupt: () => void;
 }) {
   const details = useRef<HTMLDetailsElement>(null);
   const summary = useRef<HTMLElement>(null);
@@ -64,18 +62,6 @@ export function VoiceCallMenu({
           >
             GPT‑Live 连续通话 <small>连续收音并发送至 OpenAI</small>
           </button>
-          {call.connected && (
-            <button
-              type="button"
-              disabled={call.switching}
-              onClick={() => {
-                if (details.current) details.current.open = false;
-                onInterrupt();
-              }}
-            >
-              打断当前回复
-            </button>
-          )}
           <button type="button" onClick={onSettings}>
             通话设置
           </button>
@@ -112,10 +98,8 @@ export function VoiceCallMenu({
           </button>
         </div>
       )}
-      {call.switching && (
-        <span role="status">
-          {call.connected ? "正在检查目标通话方式…" : "正在连接语音…"}
-        </span>
+      {call.switching && call.connected && (
+        <span role="status">正在检查目标通话方式…</span>
       )}
       {call.switchError && (
         <div className="voice-call-menu-status">

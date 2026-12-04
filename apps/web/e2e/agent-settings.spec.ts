@@ -10,10 +10,8 @@ test("real Agent API discovery, task grants, cancellation, immutable download an
 }, info) => {
   const desktop = info.project.name === "agent-desktop";
   await page.goto(desktop ? "/desktop-settings" : "/settings/agent");
-  if (desktop) await page.getByRole("button", { name: /能力与任务/ }).click();
-  await expect(
-    page.getByRole("heading", { name: "宁宁的能力与任务" }),
-  ).toBeVisible();
+  if (desktop) await page.getByRole("button", { name: /工具与授权/ }).click();
+  await expect(page.getByRole("heading", { name: "工具与授权" })).toBeVisible();
   await expect(
     page.getByText("documents.create / word", { exact: true }),
   ).toBeVisible({ timeout: 15_000 });
@@ -28,6 +26,7 @@ test("real Agent API discovery, task grants, cancellation, immutable download an
   await expect(page.getByRole("button", { name: /显示更多能力/ })).toHaveCount(
     0,
   );
+  await page.getByRole("button", { name: "查看宁宁的委托与运行记录" }).click();
   await page.getByText("创建授权任务", { exact: true }).click();
   const target = `浏览器验收 ${info.project.name} ${Date.now()}`;
   await page.getByRole("textbox", { name: "目标", exact: true }).fill(target);
@@ -77,7 +76,10 @@ test("real Agent API discovery, task grants, cancellation, immutable download an
     page.getByRole("button", { name: "预览", exact: true }).first(),
   ).toBeFocused();
   await page.reload();
-  if (desktop) await page.getByRole("button", { name: /能力与任务/ }).click();
+  if (desktop) {
+    await page.getByRole("button", { name: "资料与事项", exact: true }).click();
+    await page.getByRole("button", { name: "宁宁的委托", exact: true }).click();
+  }
   await expect(
     page.getByRole("listitem").filter({ hasText: target }),
   ).toContainText("已取消");

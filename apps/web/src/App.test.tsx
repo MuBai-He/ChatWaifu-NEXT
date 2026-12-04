@@ -150,6 +150,9 @@ const session = {
   changeTtsProvider: vi.fn(),
   send: vi.fn(() => Promise.resolve(true)),
   interruptActive: vi.fn(),
+  canInterrupt: false,
+  interrupting: false,
+  interruptNotice: "",
   resetAll: vi.fn().mockResolvedValue(true),
   refreshMemories: vi.fn().mockResolvedValue(undefined),
 };
@@ -385,13 +388,12 @@ describe("ChatWaifu usable demo", () => {
       screen.getByRole("link", { name: "ChatWaifu NEXT home" }),
     ).toBeTruthy();
     expect(screen.getByRole("heading", { name: "绫地宁宁" })).toBeTruthy();
-    expect(screen.getByText("LOCAL LINK")).toBeTruthy();
-    expect(screen.getByText("fake")).toBeTruthy();
+    expect(screen.getByText("本地已连接")).toBeTruthy();
     expect(
       screen.getByRole("region", { name: "当前对话" }).textContent,
     ).toContain("欢迎回来");
-    expect(screen.getByRole("button", { name: "Skills & 插件" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "记忆中心" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "资料与事项" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "家居" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /LOG.*历史/ }));
     expect(
       screen.getByRole("complementary", { name: "对话历史" }),
@@ -427,7 +429,7 @@ describe("ChatWaifu usable demo", () => {
     expect(screen.getByText(/欢迎回来/)).toBeTruthy();
     expect(screen.getByRole("textbox", { name: "桌宠文字消息" })).toBeTruthy();
     expect(
-      screen.getByRole("button", { name: "连接麦克风" }).querySelector("svg"),
+      screen.getByRole("button", { name: "开始语音" }).querySelector("svg"),
     ).toBeTruthy();
     const avatar = screen.getByRole("button", { name: "摸摸绫地宁宁" });
     fireEvent.pointerDown(avatar, {
@@ -707,7 +709,7 @@ describe("ChatWaifu usable demo", () => {
     render(<CurrentProduct />);
 
     expect(
-      screen.getByRole("heading", { level: 1, name: "桌宠" }),
+      screen.getByRole("heading", { level: 1, name: "所有设置" }),
     ).toBeTruthy();
     const settingsNavigation = screen.getByRole("navigation", {
       name: "设置分类",
@@ -721,6 +723,9 @@ describe("ChatWaifu usable demo", () => {
     expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
     expect(screen.queryByRole("switch", { name: "显示在线状态" })).toBeNull();
 
+    fireEvent.click(
+      within(settingsNavigation).getByRole("button", { name: /^桌宠 / }),
+    );
     const subtitle = await screen.findByRole("switch", { name: "显示字幕" });
     expect(subtitle).toBeInstanceOf(HTMLInputElement);
     if (!(subtitle instanceof HTMLInputElement))
@@ -741,7 +746,7 @@ describe("ChatWaifu usable demo", () => {
     render(<CurrentProduct />);
 
     expect(
-      screen.getByRole("heading", { level: 1, name: "桌宠" }),
+      screen.getByRole("heading", { level: 1, name: "所有设置" }),
     ).toBeTruthy();
     expect(screen.getByRole("navigation", { name: "设置分类" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "摸摸绫地宁宁" })).toBeNull();
@@ -763,7 +768,7 @@ describe("ChatWaifu usable demo", () => {
     render(<CurrentProduct />);
 
     expect(
-      screen.getByRole("heading", { level: 1, name: "桌宠" }),
+      screen.getByRole("heading", { level: 1, name: "所有设置" }),
     ).toBeTruthy();
     expect(screen.getByRole("navigation", { name: "设置分类" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "摸摸绫地宁宁" })).toBeNull();
@@ -788,14 +793,17 @@ describe("ChatWaifu usable demo", () => {
     expect(dialogue.querySelector(".typing-caret")).toBeTruthy();
   });
 
-  it("confirms before resetting conversation and memory", async () => {
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+  it("links chat data to its dedicated settings without clearing the draft", () => {
     render(<CurrentProduct />);
-
-    fireEvent.click(screen.getByRole("button", { name: "重置对话和记忆" }));
-
-    await waitFor(() => expect(session.resetAll).toHaveBeenCalledOnce());
-    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("无法撤销"));
+    const draft = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: "Message",
+    });
+    fireEvent.change(draft, { target: { value: "未发送的草稿" } });
+    fireEvent.click(screen.getByRole("button", { name: /CONFIG.*设置/ }));
+    const link = screen.getByRole("link", { name: "对话数据" });
+    expect(link.getAttribute("href")).toBe("/settings/data");
+    expect(session.resetAll).not.toHaveBeenCalled();
+    expect(draft.value).toBe("未发送的草稿");
   });
 
   it("defaults to intentional push-to-talk capture", () => {

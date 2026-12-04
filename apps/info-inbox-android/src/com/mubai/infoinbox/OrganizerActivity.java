@@ -99,6 +99,7 @@ public final class OrganizerActivity extends Activity {
       } catch (Exception e) {
         toast("建议无法读取，请刷新收件箱");
       }
+    if (getIntent().getBooleanExtra("reminder_permissions",false)) {getIntent().removeExtra("reminder_permissions"); permissions();}
     if (getIntent().hasExtra("work_id"))
       try {
         JSONObject item = store.work(getIntent().getStringExtra("work_id"));
@@ -113,6 +114,11 @@ public final class OrganizerActivity extends Activity {
     super.onNewIntent(intent);
     setIntent(intent);
     render();
+    if (intent.getBooleanExtra("reminder_permissions", false)) {
+      intent.removeExtra("reminder_permissions");
+      permissions();
+      return;
+    }
     try {
       JSONObject item = store.work(intent.getStringExtra("work_id"));
       if (item != null) detail(item);
@@ -260,7 +266,8 @@ public final class OrganizerActivity extends Activity {
             },
             false);
     NativeUi.actions(this, controls, refresh, ended);
-    LinearLayout more = NativeUi.disclosure(this, controls, "提醒与更多操作");
+    button(controls,"宁宁的委托",()->startActivity(new Intent(this,HarnessActivity.class)));
+    LinearLayout more = NativeUi.disclosure(this, controls, "通知与提醒设置");
     more.addView(text("截止时间、日程和提醒分别保存；关闭提示不会完成任务。", 13, MUTED, false));
     button(more, "通知与提醒权限", this::permissions);
     LinearLayout pending = card();

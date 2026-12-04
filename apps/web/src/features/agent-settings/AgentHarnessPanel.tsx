@@ -33,7 +33,13 @@ function harnessError(error: Error) {
   return messages[error.message] ?? error.message;
 }
 
-export function AgentHarnessPanel({ sessionId }: { sessionId: string }) {
+export function AgentHarnessPanel({
+  sessionId,
+  active: visible = true,
+}: {
+  sessionId: string;
+  active?: boolean;
+}) {
   const [intents, setIntents] = useState<StandingIntent[]>([]);
   const [work, setWork] = useState<WorkItem[]>([]);
   const [activity, setActivity] = useState<ActivityEntry[]>([]);
@@ -121,6 +127,7 @@ export function AgentHarnessPanel({ sessionId }: { sessionId: string }) {
   }, [sessionId]);
   useEffect(() => {
     active.current = true;
+    if (!visible) return;
     const update = () =>
       void refresh().catch((e) => {
         if (active.current)
@@ -134,7 +141,7 @@ export function AgentHarnessPanel({ sessionId }: { sessionId: string }) {
       active.current = false;
       window.clearInterval(timer);
     };
-  }, [refresh]);
+  }, [refresh, visible]);
   const run = async (action: () => Promise<unknown>) => {
     if (inFlight.current) return;
     inFlight.current = true;
@@ -562,7 +569,9 @@ export function AgentHarnessPanel({ sessionId }: { sessionId: string }) {
         ))}
       </ul>
       <details open>
-        <summary>需要核对 · {pending.length + review.length}</summary>
+        <summary data-settings-target="work-review">
+          需要核对 · {pending.length + review.length}
+        </summary>
         {review.map((item) => (
           <article key={item.kind + item.reference}>
             <strong>{item.title}</strong>

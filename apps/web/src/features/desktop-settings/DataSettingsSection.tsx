@@ -7,7 +7,7 @@ import {
 } from "../chat/runtimeClient";
 import { useSettingsOperation } from "../settings/useSettingsOperation";
 import type { DesktopSettingsContext } from "./DesktopSettingsContext";
-import { DataClearConfirmationDialog } from "./DataClearConfirmationDialog";
+import { ConversationDataSection } from "../settings/ConversationDataSection";
 import {
   installWorkerPackArchive,
   selectWorkerPackArchive,
@@ -15,12 +15,12 @@ import {
 import { SettingsGroup, SettingsStatus } from "./SettingsPrimitives";
 
 export function DataSettingsSection({
+  active = true,
   context,
 }: {
   context: DesktopSettingsContext;
+  active?: boolean;
 }) {
-  const { data } = context;
-  const [confirmingClear, setConfirmingClear] = useState(false);
   const [integrity, setIntegrity] =
     useState<WorkerPackIntegrityResponse | null>(null);
   const { busy, notice, run, setNotice } = useSettingsOperation<
@@ -77,10 +77,6 @@ export function DataSettingsSection({
       },
     );
   };
-  const resetAndClearCachedViews = async () => {
-    const completed = await context.resetConversationAndMemory();
-    return completed;
-  };
   return (
     <>
       <SettingsGroup
@@ -91,7 +87,11 @@ export function DataSettingsSection({
             : "本地语音与识别包是可选项，可在首次配置时跳过，之后随时安装"
         }
       >
-        <div className="worker-pack-action-row">
+        <div
+          data-settings-target="model-packs"
+          tabIndex={-1}
+          className="worker-pack-action-row"
+        >
           <div>
             <strong>从本机安装 .cwpack</strong>
             <small>
@@ -158,35 +158,7 @@ export function DataSettingsSection({
         <SettingsStatus notice={notice} className="desktop-settings-info" />
       </SettingsGroup>
 
-      <SettingsGroup
-        title="当前对话数据"
-        description="数据保存在当前连接的 Runtime，清理前请核对范围"
-      >
-        <div className="desktop-settings-danger-row">
-          <div>
-            <strong>重置对话与记忆</strong>
-            <small>清空当前对话、明确记忆和已生成语音，操作无法撤销。</small>
-          </div>
-          <button
-            type="button"
-            disabled={!data.sessionId || data.resetting}
-            onClick={(event) => {
-              event.currentTarget.focus();
-              setConfirmingClear(true);
-            }}
-          >
-            <ProductIcon name="trash" />
-            {data.resetting ? "正在清除…" : "清除当前数据"}
-          </button>
-        </div>
-      </SettingsGroup>
-
-      <DataClearConfirmationDialog
-        open={confirmingClear}
-        busy={data.resetting}
-        onCancel={() => setConfirmingClear(false)}
-        onConfirm={resetAndClearCachedViews}
-      />
+      <ConversationDataSection context={context} active={active} />
     </>
   );
 }

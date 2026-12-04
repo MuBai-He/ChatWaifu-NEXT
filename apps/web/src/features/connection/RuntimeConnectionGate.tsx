@@ -311,7 +311,7 @@ export function RuntimeConnectionGate({
       )}
       {active && !editing && showSwitch && (
         <button className="runtime-connection-switch" onClick={openConnection}>
-          连接设置
+          服务器连接
         </button>
       )}
       {(!active || editing) && (

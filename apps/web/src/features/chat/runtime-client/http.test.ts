@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { requestRuntime } from "./http";
+import { requestRuntime, RuntimeRequestError } from "./http";
 import {
   resolveRuntimeConnection,
   type RuntimeConnection,
@@ -47,6 +47,19 @@ describe("runtime HTTP client", () => {
     await expect(
       requestRuntime("/v1/channel-auth-sessions", { parse: (value) => value }),
     ).rejects.toThrow("运行后端的设备尚未配置或解锁安全凭据库");
+  });
+
+  it("keeps the status of a plain-text error from an older Runtime", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response("Not Found", { status: 404 })),
+    );
+
+    await expect(
+      requestRuntime("/v1/home-assistant/catalog", { parse: vi.fn() }),
+    ).rejects.toEqual(
+      new RuntimeRequestError("Runtime request failed (404)", 404),
+    );
   });
 
   it("aborts a hung request after its bounded timeout", async () => {

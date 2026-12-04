@@ -19,6 +19,8 @@ import {
 } from "../chat/runtimeEndpoint";
 import { HomeDeviceCatalog } from "./HomeDeviceCatalog";
 import { SettingsGroup } from "./SettingsPrimitives";
+import type { SettingsSearchRequest } from "./settingsRegistry";
+import { homeCategoryNames, homeSearchMatches } from "./homeDeviceSearch";
 
 const actions = z.enum([
   "read",
@@ -65,20 +67,37 @@ const path = "/v1/home-assistant/lights";
 
 export function HomeAssistantSettingsSection({
   active = true,
+  searchRequest,
+  daily = false,
+  onAskHome,
 }: {
   active?: boolean;
+  daily?: boolean;
+  onAskHome?: (text: string) => Promise<void>;
+  searchRequest?: SettingsSearchRequest;
 }) {
   const runtimeRevision = useSyncExternalStore(
     subscribeRuntimeContext,
     getRuntimeContextRevision,
     getRuntimeContextRevision,
   );
-  return active ? (
-    <HomeDeviceCatalog key={runtimeRevision} legacy={<LightGrantsForm />} />
-  ) : null;
+  return (
+    <HomeDeviceCatalog
+      daily={daily}
+      onAskHome={onAskHome}
+      key={runtimeRevision}
+      active={active}
+      searchRequest={searchRequest}
+      legacy={<LightGrantsForm searchRequest={searchRequest} />}
+    />
+  );
 }
 
-function LightGrantsForm() {
+function LightGrantsForm({
+  searchRequest,
+}: {
+  searchRequest?: SettingsSearchRequest;
+}) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [grants, setGrants] = useState<Grants>({});
   const [notice, setNotice] = useState("");
@@ -169,6 +188,21 @@ function LightGrantsForm() {
     }
   }
 
+  const [cleared, setCleared] = useState<SettingsSearchRequest>();
+  const query = searchRequest === cleared ? "" : (searchRequest?.query ?? "");
+  const matches = snapshot?.devices.filter((device) => {
+    const domain = device.entity_id.split(".")[0];
+    const category =
+      domain === "light"
+        ? "lighting"
+        : domain === "climate"
+          ? "climate"
+          : "cover";
+    return homeSearchMatches(query, [
+      device.name,
+      ...homeCategoryNames(category),
+    ]);
+  });
   const dirty = snapshot?.devices.some(
     (device) =>
       JSON.stringify([...grants[device.entity_id]].sort()) !==
@@ -180,6 +214,18 @@ function LightGrantsForm() {
       title="家庭设备授权"
       description="勾选允许直接执行的动作，取消勾选并保存即可撤销。"
     >
+      {query && snapshot?.configured && (
+        <>
+          <p role="status">
+            {matches?.length
+              ? `“${query}”匹配 ${matches.length} 台设备。当前 Runtime 使用旧版授权表。`
+              : `当前 Runtime 的授权表没有“${query}”。风速、温湿度传感器和服务器监控需要设备目录支持。`}
+          </p>
+          <button type="button" onClick={() => setCleared(searchRequest)}>
+            查看全部已接入设备
+          </button>
+        </>
+      )}
       {snapshot?.configured ? (
         <form
           onSubmit={(event) => {
@@ -189,6 +235,7 @@ function LightGrantsForm() {
         >
           <button
             type="button"
+            hidden={Boolean(query)}
             disabled={
               loading ||
               snapshot.devices.every((device) =>
@@ -211,7 +258,11 @@ function LightGrantsForm() {
             勾选全部已接入设备的动作
           </button>
           {snapshot.devices.map((device) => (
-            <fieldset key={device.entity_id} disabled={loading}>
+            <fieldset
+              key={device.entity_id}
+              disabled={loading}
+              hidden={Boolean(query && !matches?.includes(device))}
+            >
               <legend>{device.name}</legend>
               {device.actions.map((action) => (
                 <label className="desktop-settings-toggle-row" key={action}>

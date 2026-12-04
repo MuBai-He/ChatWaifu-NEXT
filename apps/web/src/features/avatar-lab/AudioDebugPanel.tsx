@@ -12,7 +12,7 @@ interface AudioDebugPanelProps {
 
 export function AudioDebugPanel({ onStart, onStop }: AudioDebugPanelProps) {
   const inputRef = useRef<HTMLInputElement>(null);
-  const [sourceName, setSourceName] = useState("silent");
+  const [sourceName, setSourceName] = useState("静音");
   const [error, setError] = useState<string | null>(null);
 
   const startSynthetic = (mode: "sine" | "random") => {
@@ -44,7 +44,7 @@ export function AudioDebugPanel({ onStart, onStop }: AudioDebugPanelProps) {
         },
       });
       source.onended = () => {
-        setSourceName("silent");
+        setSourceName("静音");
         onStop();
       };
       source.start();
@@ -68,7 +68,7 @@ export function AudioDebugPanel({ onStart, onStop }: AudioDebugPanelProps) {
       const analyser = context.createAnalyser();
       analyser.fftSize = 512;
       source.connect(analyser);
-      setSourceName("microphone analyser");
+      setSourceName("麦克风输入");
       onStart(
         new AnalyserLipSyncSource(analyser, {
           nodesToDisconnect: [source, analyser],
@@ -91,33 +91,32 @@ export function AudioDebugPanel({ onStart, onStop }: AudioDebugPanelProps) {
     <section className="lab-panel audio-panel">
       <div className="panel-heading">
         <div>
-          <p className="panel-kicker">Audio clock</p>
-          <h2>Lip-sync source</h2>
+          <h2>音频与口型</h2>
         </div>
         <span className="source-chip">{sourceName}</span>
       </div>
       <div className="audio-actions">
         <button type="button" onClick={() => startSynthetic("sine")}>
-          Sine envelope
+          正弦包络
         </button>
         <button type="button" onClick={() => startSynthetic("random")}>
-          Random envelope
+          随机包络
         </button>
         <button type="button" onClick={() => inputRef.current?.click()}>
-          Local WAV
+          本地 WAV
         </button>
         <button type="button" onClick={() => void startMicrophone()}>
-          Microphone analyser
+          麦克风输入
         </button>
         <button
           type="button"
           className="stop-button"
           onClick={() => {
-            setSourceName("silent");
+            setSourceName("静音");
             onStop();
           }}
         >
-          Stop / neutral
+          停止并复位口型
         </button>
       </div>
       <input

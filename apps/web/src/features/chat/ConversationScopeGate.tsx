@@ -205,7 +205,7 @@ export function ConversationScopeGate({
           onClick={(event) => show(event.currentTarget)}
           aria-label="切换参与者与场景"
         >
-          对话设置
+          参与者与场景
         </button>
       )}
       {open && (

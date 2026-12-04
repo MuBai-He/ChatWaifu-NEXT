@@ -9,6 +9,7 @@ import {
   isDesktopHost,
   isRemoteRuntime,
   readDesktopRuntimeStatus,
+  readRuntimeRequestContext,
   restartDesktopRuntime,
   type DesktopRuntimeStatus,
 } from "../chat/runtimeEndpoint";
@@ -37,7 +38,9 @@ const fallbackSettings: CompanionSettings = {
   updated_at: new Date(0).toISOString(),
 };
 
-export function CompanionSettingsPanel() {
+export function CompanionSettingsPanel({
+  maintenance = false,
+}: { maintenance?: boolean } = {}) {
   const [settings, setSettings] = useState(fallbackSettings);
   const [resources, setResources] = useState<ResourceStatus | null>(null);
   const [proactiveToday, setProactiveToday] = useState(0);
@@ -95,24 +98,58 @@ export function CompanionSettingsPanel() {
   const save = async () => {
     const updated = await run(
       "save",
-      () =>
-        updateCompanionSettings({
-          wake_phrase_enabled: settings.wake_phrase_enabled,
-          wake_phrases: settings.wake_phrases,
-          quiet_hours_enabled: settings.quiet_hours_enabled,
-          quiet_start: settings.quiet_start,
-          quiet_end: settings.quiet_end,
-          proactive_enabled: settings.proactive_enabled,
-          proactive_decision_mode: settings.proactive_decision_mode,
-          proactive_idle_minutes: settings.proactive_idle_minutes,
-          proactive_cooldown_minutes: settings.proactive_cooldown_minutes,
-          proactive_daily_budget: settings.proactive_daily_budget,
-          resource_sleep_enabled: settings.resource_sleep_enabled,
-          resource_idle_minutes: settings.resource_idle_minutes,
-        }),
-      { success: "陪伴设置已保存。", error: "无法保存陪伴设置" },
+      async () => {
+        // The Runtime accepts the complete policy. Save only the fields displayed here.
+        const origin = await readRuntimeRequestContext();
+        const { settings: current } = await getCompanionStatus(origin);
+        const policy = maintenance
+          ? {
+              ...current,
+              resource_sleep_enabled: settings.resource_sleep_enabled,
+              resource_idle_minutes: settings.resource_idle_minutes,
+            }
+          : {
+              ...settings,
+              resource_sleep_enabled: current.resource_sleep_enabled,
+              resource_idle_minutes: current.resource_idle_minutes,
+            };
+        return updateCompanionSettings(
+          {
+            wake_phrase_enabled: policy.wake_phrase_enabled,
+            wake_phrases: policy.wake_phrases,
+            quiet_hours_enabled: policy.quiet_hours_enabled,
+            quiet_start: policy.quiet_start,
+            quiet_end: policy.quiet_end,
+            proactive_enabled: policy.proactive_enabled,
+            proactive_decision_mode: policy.proactive_decision_mode,
+            proactive_idle_minutes: policy.proactive_idle_minutes,
+            proactive_cooldown_minutes: policy.proactive_cooldown_minutes,
+            proactive_daily_budget: policy.proactive_daily_budget,
+            resource_sleep_enabled: policy.resource_sleep_enabled,
+            resource_idle_minutes: policy.resource_idle_minutes,
+          },
+          origin,
+        );
+      },
+      {
+        success: maintenance ? "模型资源设置已保存。" : "陪伴设置已保存。",
+        error: "无法保存陪伴设置",
+      },
     );
-    if (updated) setSettings(updated);
+    if (updated)
+      setSettings((draft) =>
+        maintenance
+          ? {
+              ...draft,
+              resource_idle_minutes: updated.resource_idle_minutes,
+              resource_sleep_enabled: updated.resource_sleep_enabled,
+            }
+          : {
+              ...updated,
+              resource_idle_minutes: draft.resource_idle_minutes,
+              resource_sleep_enabled: draft.resource_sleep_enabled,
+            },
+      );
   };
 
   const resourceAction = async (action: "sleep" | "wake") => {
@@ -140,233 +177,272 @@ export function CompanionSettingsPanel() {
 
   return (
     <>
-      <section className="desktop-settings-voice-card companion-settings-hero">
-        <SettingsSectionIntro
-          icon="companion"
-          title="陪伴模式"
-          description="决定宁宁什么时候听你说话、什么时候主动出现，以及空闲时保留多少资源。"
-        />
-      </section>
+      {!maintenance && (
+        <>
+          <section className="desktop-settings-voice-card companion-settings-hero">
+            <SettingsSectionIntro
+              icon="companion"
+              title="陪伴模式"
+              description="决定宁宁什么时候听你说话、什么时候主动出现，以及空闲时保留多少资源。"
+            />
+          </section>
 
-      <SettingsGroup
-        title="注意力"
-        description="按键说话始终直接响应；开放麦克风时可要求先叫名字"
-      >
-        <SettingsToggle
-          label="开放麦克风需要唤醒词"
-          description="避免把你和旁人的普通交谈当成对宁宁说话"
-          checked={settings.wake_phrase_enabled}
-          disabled={loading || Boolean(busy)}
-          onChange={(wake_phrase_enabled) =>
-            setSettings((current) => ({ ...current, wake_phrase_enabled }))
-          }
-        />
-        <label className="companion-settings-input-row">
-          <span>
-            <strong>称呼</strong>
-            <small>用顿号或逗号分隔，例如：宁宁、绫地宁宁</small>
-          </span>
-          <input
-            aria-label="桌宠唤醒称呼"
-            value={phrases}
-            disabled={loading || Boolean(busy)}
-            onChange={(event) =>
-              setSettings((current) => ({
-                ...current,
-                wake_phrases: splitPhrases(event.currentTarget.value),
-              }))
-            }
-          />
-        </label>
-      </SettingsGroup>
-
-      <SettingsGroup
-        title="安静时段"
-        description="安静时段内不会主动说话，但你仍可正常呼叫和聊天"
-      >
-        <SettingsToggle
-          label="启用安静时段"
-          description={`${settings.quiet_start} 至 ${settings.quiet_end}`}
-          checked={settings.quiet_hours_enabled}
-          disabled={loading || Boolean(busy)}
-          onChange={(quiet_hours_enabled) =>
-            setSettings((current) => ({ ...current, quiet_hours_enabled }))
-          }
-        />
-        <div className="companion-settings-time-row">
-          <label>
-            开始
-            <input
-              aria-label="安静时段开始"
-              type="time"
-              value={settings.quiet_start}
-              onChange={(event) =>
-                setSettings((current) => ({
-                  ...current,
-                  quiet_start: event.currentTarget.value,
-                }))
+          <SettingsGroup
+            title="注意力"
+            description="按键说话始终直接响应；开放麦克风时可要求先叫名字"
+          >
+            <SettingsToggle
+              label="开放麦克风需要唤醒词"
+              description="避免把你和旁人的普通交谈当成对宁宁说话"
+              checked={settings.wake_phrase_enabled}
+              disabled={loading || Boolean(busy)}
+              onChange={(wake_phrase_enabled) =>
+                setSettings((current) => ({ ...current, wake_phrase_enabled }))
               }
             />
-          </label>
-          <label>
-            结束
-            <input
-              aria-label="安静时段结束"
-              type="time"
-              value={settings.quiet_end}
-              onChange={(event) =>
-                setSettings((current) => ({
-                  ...current,
-                  quiet_end: event.currentTarget.value,
-                }))
+            <label className="companion-settings-input-row">
+              <span>
+                <strong>称呼</strong>
+                <small>用顿号或逗号分隔，例如：宁宁、绫地宁宁</small>
+              </span>
+              <input
+                aria-label="桌宠唤醒称呼"
+                value={phrases}
+                disabled={loading || Boolean(busy)}
+                onChange={(event) =>
+                  setSettings((current) => ({
+                    ...current,
+                    wake_phrases: splitPhrases(event.currentTarget.value),
+                  }))
+                }
+              />
+            </label>
+          </SettingsGroup>
+
+          <SettingsGroup
+            title="安静时段"
+            description="安静时段内不会主动说话，但你仍可正常呼叫和聊天"
+          >
+            <SettingsToggle
+              label="启用安静时段"
+              description={`${settings.quiet_start} 至 ${settings.quiet_end}`}
+              checked={settings.quiet_hours_enabled}
+              disabled={loading || Boolean(busy)}
+              onChange={(quiet_hours_enabled) =>
+                setSettings((current) => ({ ...current, quiet_hours_enabled }))
               }
             />
-          </label>
-        </div>
-      </SettingsGroup>
-
-      <SettingsGroup
-        title="主动陪伴"
-        description="默认关闭；启用后仍受安静时段、冷却和每日次数限制"
-      >
-        <SettingsToggle
-          label="允许宁宁主动开口"
-          description={`空闲 ${settings.proactive_idle_minutes} 分钟后考虑一次，每日最多 ${settings.proactive_daily_budget} 次`}
-          checked={settings.proactive_enabled}
-          disabled={loading || Boolean(busy)}
-          onChange={(proactive_enabled) =>
-            setSettings((current) => ({ ...current, proactive_enabled }))
-          }
-        />
-        <label>
-          参与决策
-          <select
-            aria-label="桌宠参与决策"
-            value={settings.proactive_decision_mode}
-            onChange={(event) =>
-              setSettings({
-                ...settings,
-                proactive_decision_mode: event.target
-                  .value as CompanionSettings["proactive_decision_mode"],
-              })
-            }
-          >
-            <option value="legacy">现有行为</option>
-            <option value="shadow">模型影子判断</option>
-            <option value="model">模型自主判断</option>
-          </select>
-        </label>
-
-        <NumberRow
-          label="等待时间"
-          suffix="分钟"
-          value={settings.proactive_idle_minutes}
-          min={1}
-          max={1440}
-          onChange={(proactive_idle_minutes) =>
-            setSettings((current) => ({ ...current, proactive_idle_minutes }))
-          }
-        />
-        <NumberRow
-          label="两次主动问候间隔"
-          suffix="分钟"
-          value={settings.proactive_cooldown_minutes}
-          min={1}
-          max={10080}
-          onChange={(proactive_cooldown_minutes) =>
-            setSettings((current) => ({
-              ...current,
-              proactive_cooldown_minutes,
-            }))
-          }
-        />
-        <NumberRow
-          label="每日上限"
-          suffix="次"
-          value={settings.proactive_daily_budget}
-          min={0}
-          max={24}
-          onChange={(proactive_daily_budget) =>
-            setSettings((current) => ({ ...current, proactive_daily_budget }))
-          }
-        />
-        <div className="companion-settings-status-note">
-          今天已主动问候 {proactiveToday} 次
-          {lastProactiveAt
-            ? ` · 最近一次 ${new Date(lastProactiveAt).toLocaleTimeString([], {
-                hour: "2-digit",
-                minute: "2-digit",
-              })}`
-            : " · 今天尚未主动问候"}
-        </div>
-      </SettingsGroup>
-
-      <SettingsGroup
-        title="资源休眠"
-        description="只卸载模型权重；服务和对话仍保持，下一次使用会自动加载"
-      >
-        <SettingsToggle
-          label="空闲时释放模型"
-          description={`连续空闲 ${settings.resource_idle_minutes} 分钟后释放 ASR/TTS 权重`}
-          checked={settings.resource_sleep_enabled}
-          disabled={loading || Boolean(busy)}
-          onChange={(resource_sleep_enabled) =>
-            setSettings((current) => ({ ...current, resource_sleep_enabled }))
-          }
-        />
-        <NumberRow
-          label="空闲阈值"
-          suffix="分钟"
-          value={settings.resource_idle_minutes}
-          min={1}
-          max={1440}
-          onChange={(resource_idle_minutes) =>
-            setSettings((current) => ({ ...current, resource_idle_minutes }))
-          }
-        />
-        <div className="companion-settings-action-row">
-          <div>
-            <strong>
-              {resources?.state === "sleeping" ? "模型已休眠" : "模型按需待命"}
-            </strong>
-            <small>已自动或手动休眠 {resources?.sleep_count ?? 0} 次</small>
-          </div>
-          <button
-            type="button"
-            onClick={() =>
-              void resourceAction(
-                resources?.state === "sleeping" ? "wake" : "sleep",
-              )
-            }
-          >
-            {resources?.state === "sleeping" ? "唤醒" : "立即休眠"}
-          </button>
-        </div>
-      </SettingsGroup>
-
-      {host ? (
-        <SettingsGroup
-          title="本地服务"
-          description="桌面宿主会自动检测崩溃并恢复 Runtime 与语音进程"
-        >
-          <div className="companion-settings-action-row">
-            <div>
-              <strong>{hostLabel(host.state)}</strong>
-              <small>
-                {host.detail ?? `已托管 ${host.workers.length} 个本地 Worker`}
-              </small>
+            <div className="companion-settings-time-row">
+              <label>
+                开始
+                <input
+                  aria-label="安静时段开始"
+                  type="time"
+                  value={settings.quiet_start}
+                  onChange={(event) =>
+                    setSettings((current) => ({
+                      ...current,
+                      quiet_start: event.currentTarget.value,
+                    }))
+                  }
+                />
+              </label>
+              <label>
+                结束
+                <input
+                  aria-label="安静时段结束"
+                  type="time"
+                  value={settings.quiet_end}
+                  onChange={(event) =>
+                    setSettings((current) => ({
+                      ...current,
+                      quiet_end: event.currentTarget.value,
+                    }))
+                  }
+                />
+              </label>
             </div>
-            <button
-              type="button"
-              disabled={host.state === "starting" || host.state === "backoff"}
-              onClick={() => void restartRuntime()}
-            >
-              重启本地服务
-            </button>
-          </div>
-        </SettingsGroup>
-      ) : null}
+          </SettingsGroup>
 
+          <SettingsGroup
+            title="主动陪伴"
+            description="默认关闭；启用后仍受安静时段、冷却和每日次数限制"
+          >
+            <SettingsToggle
+              label="允许宁宁主动开口"
+              description={`空闲 ${settings.proactive_idle_minutes} 分钟后考虑一次，每日最多 ${settings.proactive_daily_budget} 次`}
+              checked={settings.proactive_enabled}
+              disabled={loading || Boolean(busy)}
+              onChange={(proactive_enabled) =>
+                setSettings((current) => ({ ...current, proactive_enabled }))
+              }
+            />
+            <label>
+              参与决策
+              <select
+                aria-label="桌宠参与决策"
+                value={settings.proactive_decision_mode}
+                onChange={(event) =>
+                  setSettings({
+                    ...settings,
+                    proactive_decision_mode: event.target
+                      .value as CompanionSettings["proactive_decision_mode"],
+                  })
+                }
+              >
+                <option value="legacy">现有行为</option>
+                <option value="shadow">模型影子判断</option>
+                <option value="model">模型自主判断</option>
+              </select>
+            </label>
+
+            <NumberRow
+              label="等待时间"
+              suffix="分钟"
+              value={settings.proactive_idle_minutes}
+              min={1}
+              max={1440}
+              onChange={(proactive_idle_minutes) =>
+                setSettings((current) => ({
+                  ...current,
+                  proactive_idle_minutes,
+                }))
+              }
+            />
+            <NumberRow
+              label="两次主动问候间隔"
+              suffix="分钟"
+              value={settings.proactive_cooldown_minutes}
+              min={1}
+              max={10080}
+              onChange={(proactive_cooldown_minutes) =>
+                setSettings((current) => ({
+                  ...current,
+                  proactive_cooldown_minutes,
+                }))
+              }
+            />
+            <NumberRow
+              label="每日上限"
+              suffix="次"
+              value={settings.proactive_daily_budget}
+              min={0}
+              max={24}
+              onChange={(proactive_daily_budget) =>
+                setSettings((current) => ({
+                  ...current,
+                  proactive_daily_budget,
+                }))
+              }
+            />
+            <div className="companion-settings-status-note">
+              今天已主动问候 {proactiveToday} 次
+              {lastProactiveAt
+                ? ` · 最近一次 ${new Date(lastProactiveAt).toLocaleTimeString(
+                    [],
+                    {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    },
+                  )}`
+                : " · 今天尚未主动问候"}
+            </div>
+          </SettingsGroup>
+        </>
+      )}
+      {maintenance && (
+        <section
+          tabIndex={-1}
+          data-settings-target="runtime-service"
+          aria-label="本地服务与模型资源"
+        >
+          <SettingsGroup
+            title="模型资源"
+            description="只卸载模型权重；服务和对话仍保持，下一次使用会自动加载"
+          >
+            <SettingsToggle
+              label="空闲时释放模型"
+              description={`连续空闲 ${settings.resource_idle_minutes} 分钟后释放 ASR/TTS 权重`}
+              checked={settings.resource_sleep_enabled}
+              disabled={loading || Boolean(busy)}
+              onChange={(resource_sleep_enabled) =>
+                setSettings((current) => ({
+                  ...current,
+                  resource_sleep_enabled,
+                }))
+              }
+            />
+            <NumberRow
+              label="空闲阈值"
+              suffix="分钟"
+              value={settings.resource_idle_minutes}
+              min={1}
+              max={1440}
+              onChange={(resource_idle_minutes) =>
+                setSettings((current) => ({
+                  ...current,
+                  resource_idle_minutes,
+                }))
+              }
+            />
+            <div className="companion-settings-action-row">
+              <div>
+                <strong>
+                  {resources?.state === "sleeping"
+                    ? "模型已休眠"
+                    : "模型按需待命"}
+                </strong>
+                <small>已自动或手动休眠 {resources?.sleep_count ?? 0} 次</small>
+              </div>
+              <button
+                type="button"
+                disabled={loading || !resources || Boolean(busy)}
+                onClick={() =>
+                  void resourceAction(
+                    resources?.state === "sleeping" ? "wake" : "sleep",
+                  )
+                }
+              >
+                {resources?.state === "sleeping" ? "唤醒" : "立即休眠"}
+              </button>
+            </div>
+          </SettingsGroup>
+
+          {host ? (
+            <SettingsGroup
+              title="本地服务"
+              description="桌面宿主会自动检测崩溃并恢复 Runtime 与语音进程"
+            >
+              <div className="companion-settings-action-row">
+                <div>
+                  <strong>{hostLabel(host.state)}</strong>
+                  <small>
+                    {host.detail ??
+                      `已托管 ${host.workers.length} 个本地 Worker`}
+                  </small>
+                </div>
+                <button
+                  type="button"
+                  disabled={
+                    host.state === "starting" || host.state === "backoff"
+                  }
+                  onClick={() => void restartRuntime()}
+                >
+                  重启本地服务
+                </button>
+              </div>
+            </SettingsGroup>
+          ) : null}
+
+          {!host && (
+            <p>
+              {isRemoteRuntime()
+                ? "当前连接远程服务器。本机重启仅在桌面使用本机服务时可用。"
+                : "本机宿主状态暂不可用。"}
+            </p>
+          )}
+        </section>
+      )}
       <div className="companion-settings-save-row">
         <span role={notice ? "status" : undefined} data-tone={notice?.tone}>
           {notice?.text ?? "设置保存在本机 Runtime 中。"}
@@ -376,7 +452,11 @@ export function CompanionSettingsPanel() {
           disabled={loading || Boolean(busy)}
           onClick={() => void save()}
         >
-          {busy === "save" ? "正在保存…" : "保存陪伴设置"}
+          {busy === "save"
+            ? "正在保存…"
+            : maintenance
+              ? "保存模型资源设置"
+              : "保存陪伴设置"}
         </button>
       </div>
     </>

@@ -69,7 +69,7 @@ test("connection form fits normal windows and only scrolls when cramped", async 
 
 test("desktop settings is an app-like control surface without chat ownership", async ({
   page,
-}, testInfo) => {
+}) => {
   await page.route(
     `${process.env.VITE_RUNTIME_URL || "http://127.0.0.1:8765"}/v1/model-configurations*`,
     async (route) => {
@@ -100,7 +100,7 @@ test("desktop settings is an app-like control surface without chat ownership", a
   await page.goto("/desktop-settings");
 
   await expect(
-    page.getByRole("heading", { level: 1, name: "桌宠" }),
+    page.getByRole("heading", { level: 1, name: "所有设置" }),
   ).toBeVisible();
   await expect(
     page.getByRole("navigation", { name: "设置分类" }),
@@ -144,6 +144,10 @@ test("desktop settings is an app-like control surface without chat ownership", a
   expect(onboardingAlignment.textOffset).toBeLessThan(1);
   await page.getByRole("button", { name: "稍后继续新手引导" }).click();
 
+  await page
+    .getByRole("navigation", { name: "设置分类" })
+    .getByRole("button", { name: /^桌宠 / })
+    .click();
   const subtitles = page.getByRole("switch", { name: "显示字幕" });
   await expect(subtitles).toBeEnabled();
   await subtitles.click();
@@ -213,41 +217,15 @@ test("desktop settings is an app-like control surface without chat ownership", a
   expect(metrics.pageHeight).toBeLessThanOrEqual(metrics.viewportHeight + 1);
   expect(metrics.overflowY).toBe("auto");
 
+  await page.getByRole("searchbox", { name: "查找设置" }).fill("记忆与资料");
   await page
     .getByRole("navigation", { name: "设置分类" })
     .getByRole("button", { name: /^记忆与资料/ })
     .click();
-  const memoryOpener = page.getByRole("button", {
-    name: "记忆中心",
-    exact: true,
-  });
-  await expect(memoryOpener).toBeEnabled();
-  await memoryOpener.click();
-  const memoryDialog = page.getByRole("dialog", {
-    name: "结构化记忆中心",
-    exact: true,
-  });
-  await expect(memoryDialog).toBeVisible();
-  const memoryOverlay = memoryDialog.locator("..");
-  await expect(memoryOverlay).toHaveCSS("position", "fixed");
-  await expect(memoryOverlay).toHaveCSS("top", "0px");
-  await expect(memoryOverlay).toHaveCSS("display", "grid");
-  const dialogBounds = await memoryDialog.boundingBox();
-  expect(dialogBounds).not.toBeNull();
-  expect(dialogBounds!.x).toBeGreaterThanOrEqual(0);
-  expect(dialogBounds!.y).toBeGreaterThanOrEqual(0);
-  expect(dialogBounds!.x + dialogBounds!.width).toBeLessThanOrEqual(960);
-  expect(dialogBounds!.y + dialogBounds!.height).toBeLessThanOrEqual(700);
-  await expect(memoryDialog).not.toHaveCSS("max-height", "none");
-  await page.keyboard.press("Escape");
-  await expect(memoryDialog).toHaveCount(0);
-  await expect(memoryOpener).toBeFocused();
-
-  const screenshot = await page.screenshot({
-    animations: "disabled",
-    path: testInfo.outputPath("desktop-settings.png"),
-  });
-  expect(screenshot.byteLength).toBeGreaterThan(10_000);
+  const memory = page.getByRole("region", { name: "宁宁的记忆" });
+  await expect(memory).toBeVisible();
+  await expect(memory.getByText("待审核建议", { exact: true })).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
 function modelConfiguration(

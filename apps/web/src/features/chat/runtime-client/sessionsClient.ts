@@ -107,10 +107,10 @@ export async function submitText(
 export async function interrupt(
   sessionId: string,
   voicePcId?: string,
-): Promise<void> {
-  await requestRuntime(
+): Promise<boolean> {
+  const receipt = await requestRuntime(
     `/v1/sessions/${sessionId}/interrupt`,
-    mutationReceiptSchema,
+    z.object({ interrupted: z.boolean() }),
     {
       method: "POST",
       body: JSON.stringify({
@@ -119,6 +119,7 @@ export async function interrupt(
       }),
     },
   );
+  return receipt.interrupted;
 }
 
 export interface PlaybackAckReceipt {

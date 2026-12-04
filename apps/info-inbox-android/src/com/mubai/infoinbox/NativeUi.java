@@ -16,7 +16,7 @@ import org.json.*;
 public final class NativeUi {
   private NativeUi() {}
 
-  public static final String[] NAV_LABELS = {"概览", "AI建议", "事项", "记忆", "设置"};
+  public static final String[] NAV_LABELS = {"采集", "收件箱", "事项", "资料", "设置"};
 
   public static int dp(Context context, int value) {
     return Math.round(value * context.getResources().getDisplayMetrics().density);
@@ -87,7 +87,13 @@ public final class NativeUi {
   }
 
   public static LinearLayout disclosure(Context context, LinearLayout parent, String label) {
-    return disclosure(context, parent, label, details -> {});
+    return disclosure(context, parent, label, false);
+  }
+
+  public static LinearLayout disclosure(Context context, LinearLayout parent, String label, boolean initiallyOpen) {
+    LinearLayout content = disclosure(context,parent,label,details -> {});
+    if(initiallyOpen) content.setVisibility(View.VISIBLE);
+    return content;
   }
 
   private static LinearLayout disclosure(Context context, LinearLayout parent, String label,

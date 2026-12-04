@@ -1,11 +1,9 @@
-import { RuntimeConnectionGate } from "./features/connection/RuntimeConnectionGate";
 import "./index.css";
 import "./features/chat/chat-demo.css";
 import "./features/chat/skill-confirmation-prompt.css";
 
 import { mountProduct } from "./product/mountProduct";
-import { LocalWakeFeedback } from "./product/web/LocalWakeFeedback";
-import { WebProductApp } from "./product/web/WebProductApp";
+import { ConnectedProduct, WebProductApp } from "./product/web/WebProductApp";
 import { resolveWebSurface } from "./product/web/webSurface";
 import "./features/settings/settings-controls.css";
 
@@ -15,7 +13,6 @@ const localWakeFeedback =
   import.meta.env.VITE_CW2_LOCAL_WAKE_FEEDBACK === "1" &&
   window.location.hostname === "127.0.0.1";
 const musicModeAvailable =
-  surface === "application" &&
   import.meta.env.VITE_CW2_RK_MUSIC === "1" &&
   window.location.hostname === "127.0.0.1";
 const embeddedKnowledge =
@@ -28,12 +25,10 @@ mountProduct({
     surface === "avatar-lab" || embeddedKnowledge ? (
       <WebProductApp surface={surface} />
     ) : (
-      <RuntimeConnectionGate showSwitch={surface === "application"}>
-        <WebProductApp
-          surface={surface}
-          musicModeAvailable={musicModeAvailable}
-        />
-        {localWakeFeedback ? <LocalWakeFeedback /> : null}
-      </RuntimeConnectionGate>
+      <ConnectedProduct
+        surface={surface}
+        localWakeFeedback={localWakeFeedback}
+        musicModeAvailable={musicModeAvailable}
+      />
     ),
 });

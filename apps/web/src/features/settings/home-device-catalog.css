@@ -4,7 +4,7 @@
   align-items: end;
   flex-wrap: wrap;
   gap: 0.75rem;
-  margin-block: 0.75rem;
+  margin-block: 0.25rem 0.75rem;
 }
 
 .home-catalog-search,
@@ -14,29 +14,74 @@
   max-inline-size: 100%;
 }
 
+.home-catalog-search {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+.home-catalog-search input {
+  width: 100%;
+}
+.home-catalog-groups {
+  display: grid;
+  gap: 20px;
+}
 .home-catalog-groups h3 {
-  font-size: 0.95rem;
-  margin: 1rem 0 0.45rem;
+  margin: 0 0 8px;
+  font-size: 14px;
+  color: var(--settings-muted);
 }
-
 .home-catalog-device {
-  border-block-start: 1px solid var(--settings-border, currentColor);
+  border-block-start: 1px solid var(--settings-line);
 }
-
-.home-catalog-device > summary,
+.home-catalog-device > summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 54px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+  list-style: none;
+}
+.home-catalog-device > summary::-webkit-details-marker {
+  display: none;
+}
+.home-catalog-device > summary > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+.home-catalog-device > summary > svg {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  color: var(--settings-accent);
+}
+.home-catalog-device > summary > .home-device-chevron {
+  margin-inline-start: auto;
+  width: 16px;
+  color: var(--settings-muted);
+}
+.home-catalog-device[open] > summary .home-device-chevron {
+  transform: rotate(90deg);
+}
+.home-catalog-device[open] > summary,
+.home-catalog-device > summary:hover {
+  background: var(--settings-raised);
+}
+.home-device-details {
+  margin: 10px 0 14px;
+  padding: 12px 16px;
+  border-inline-start: 2px solid var(--settings-line);
+  overflow-wrap: anywhere;
+}
+.home-device-details > p {
+  color: var(--settings-muted);
+}
 .home-device-preferences > summary {
   cursor: pointer;
   min-block-size: 44px;
   align-content: center;
-}
-
-.home-catalog-device summary small {
-  margin-inline-start: 0.6rem;
-}
-
-.home-device-details {
-  padding: 0.5rem 0.75rem 0.75rem;
-  overflow-wrap: anywhere;
 }
 
 .home-device-name,
@@ -64,4 +109,10 @@
 .home-device-details small,
 .home-catalog-device summary small {
   opacity: 0.8;
+}
+
+.home-device-actions li:focus {
+  outline: 2px solid var(--settings-accent, #e4a6d0);
+  outline-offset: 3px;
+  border-radius: 0.25rem;
 }

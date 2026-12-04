@@ -47,13 +47,13 @@ test("Avatar Lab runs independently with semantic cues, hit testing, and screens
     "touched_head",
   );
 
-  await page.getByRole("button", { name: "Sine envelope" }).click();
+  await page.getByRole("button", { name: "正弦包络" }).click();
   await page.getByRole("button", { name: "speaking" }).click();
   await expect(page.getByTestId("semantic-state")).toContainText("speaking");
 
-  await page.getByRole("button", { name: "interrupt" }).click();
+  await page.getByRole("button", { name: "中断实验动作" }).click();
   await expect(page.locator(".timeline-layers")).toContainText("interrupt");
-  await page.getByRole("button", { name: "reset" }).click();
+  await page.getByRole("button", { name: "重置动作调度器" }).click();
   await expect(page.getByTestId("semantic-state")).toContainText("idle");
   await expect(page.getByTestId("semantic-state")).toContainText("neutral");
   await expect(page.locator(".timeline-layers")).toContainText(
@@ -75,7 +75,7 @@ test("missing proprietary Cubism Core produces an actionable error", async ({
     route.abort(),
   );
   await page.goto("/avatar-lab");
-  await page.getByLabel("Renderer").selectOption("live2d");
+  await page.getByLabel("渲染器").selectOption("live2d");
 
   await expect(page.getByTestId("renderer-error")).toContainText(
     "avatar.live2d_core_missing",
@@ -92,6 +92,13 @@ test("desktop chat keeps the visual-novel stage fixed while backlog scrolls", as
   await page.goto("/");
   await expect(page.locator(".vn-stage")).toBeVisible();
   await expect(page.getByRole("region", { name: "当前对话" })).toBeVisible();
+  const mode = page.getByLabel("选择本次通话方式");
+  await mode.click();
+  await expect(page.locator(".voice-call-menu-options")).toBeInViewport({
+    ratio: 1,
+  });
+  await mode.press("Escape");
+  await expect(mode).toBeFocused();
   await page.getByRole("button", { name: /LOG.*历史/ }).click();
   await expect(
     page.getByRole("complementary", { name: "对话历史" }),
@@ -165,7 +172,7 @@ test("desktop chat keeps the visual-novel stage fixed while backlog scrolls", as
   await page.getByRole("button", { name: "关闭对话历史" }).click();
   await page.getByRole("button", { name: /CONFIG.*设置/ }).click();
   await expect(
-    page.getByRole("complementary", { name: "角色和模型设置" }),
+    page.getByRole("complementary", { name: "聊天快捷设置" }),
   ).toBeVisible();
   await expect(page.getByRole("combobox", { name: "角色构图" })).toHaveValue(
     "bust",
@@ -188,7 +195,7 @@ test("visual-novel controls remain reachable on a narrow viewport", async ({
   await expect(page.getByRole("textbox", { name: "Message" })).toBeVisible();
   await page.getByRole("button", { name: /CONFIG.*设置/ }).click();
   await expect(
-    page.getByRole("complementary", { name: "角色和模型设置" }),
+    page.getByRole("complementary", { name: "聊天快捷设置" }),
   ).toBeVisible();
 
   await expect
@@ -221,7 +228,7 @@ test("official bridge renders the locally supplied Live2D model", async ({
 
   await page.setViewportSize({ width: 1280, height: 1200 });
   await page.goto("/avatar-lab");
-  await page.getByLabel("Renderer").selectOption("live2d");
+  await page.getByLabel("渲染器").selectOption("live2d");
   await expect(page.getByTestId("renderer-status")).toContainText("ready", {
     timeout: 25_000,
   });

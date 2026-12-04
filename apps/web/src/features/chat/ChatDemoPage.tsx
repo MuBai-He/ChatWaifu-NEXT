@@ -1,14 +1,17 @@
 import { HarnessActivityNotice } from "./HarnessActivityNotice";
 import { VoiceCallMenu } from "./VoiceCallMenu";
+import {
+  useConnectionControls,
+  useScopeControls,
+} from "../connection/clientControls";
 import { isRemoteRuntime } from "./runtimeEndpoint";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { BrandMark } from "../../components/BrandMark";
 import { ProductIcon } from "../../components/ProductIcon";
 import { MusicScene } from "../music/MusicScene";
 import { useMusicMode } from "../music/useMusicMode";
-import { MemoryControlCenter } from "./MemoryControlCenter";
 import { SkillConfirmationPrompt } from "./SkillConfirmationPrompt";
-import { SkillsControlCenter } from "./SkillsControlCenter";
+import { navigateWeb } from "../../product/web/webNavigation";
 import {
   buildTtsProviderChoices,
   providerSelectorValue,
@@ -28,15 +31,37 @@ function readMinimalInterface(): boolean {
   }
 }
 
+import { HomeRequestPreview, type HomeRequest } from "../settings/HomeRequest";
+
+export type LiveChatReset = {
+  sessionId: string;
+  reset: () => Promise<boolean>;
+};
 type ChatDemoPageProps = {
+  resetRef?: React.RefObject<LiveChatReset | null>;
+  homeRequest?: HomeRequest | null;
+  clearHomeRequest?: (req: HomeRequest) => void;
   mediaOwner?: boolean;
   musicModeAvailable?: boolean;
+  active?: boolean;
+  quickSetting?: string | null;
+  onCallChange?: (connected: boolean) => void;
+  onOpenVoiceSettings?: () => void;
 };
 
 export function ChatDemoPage({
   mediaOwner = true,
   musicModeAvailable = false,
+  resetRef,
+  active = true,
+  quickSetting,
+  onCallChange,
+  onOpenVoiceSettings,
+  homeRequest,
+  clearHomeRequest,
 }: ChatDemoPageProps) {
+  const connectionControls = useConnectionControls();
+  const scopeControls = useScopeControls();
   const music = useMusicMode(musicModeAvailable);
   const settingsButton = useRef<HTMLButtonElement>(null);
   const stageRef = useRef<HTMLElement>(null);
@@ -82,7 +107,6 @@ export function ChatDemoPage({
     rendererKind,
     avatarWarning,
     touch,
-    health,
     character,
     sessionId,
     messages,
@@ -107,12 +131,15 @@ export function ChatDemoPage({
     beginPushToTalk,
     endPushToTalk,
     refreshVoiceDevices,
+    refreshTtsProviders,
     toggleVoice,
     changeTtsProvider,
     send: sendMessage,
     interruptActive,
+    canInterrupt,
+    interrupting,
+    interruptNotice,
     resetAll,
-    refreshMemories,
   } = useChatSession({ playbackEnabled: mediaOwner });
   const [minimalInterface, setMinimalInterface] =
     useState(readMinimalInterface);
@@ -145,7 +172,55 @@ export function ChatDemoPage({
     saveTtsProviderPreference(ttsProviders, providerId);
     void changeTtsProvider(providerId);
   };
+  const quickPanel = useRef<HTMLElement>(null);
+  const lastActive = useRef(active);
+  const [voiceRefreshFailed, setVoiceRefreshFailed] = useState(false);
+  useEffect(() => {
+    onCallChange?.(voiceConnected);
+  }, [onCallChange, voiceConnected]);
+  useEffect(() => {
+    let current = true;
+    if (active && !lastActive.current) {
+      void refreshTtsProviders().then(
+        () => {
+          if (current) setVoiceRefreshFailed(false);
+        },
+        () => {
+          if (current) setVoiceRefreshFailed(true);
+        },
+      );
+    }
+    lastActive.current = active;
+    return () => {
+      current = false;
+    };
+  }, [active, refreshTtsProviders]);
+  const requestedControl =
+    quickSetting === "microphone" || quickSetting === "talk-mode"
+      ? quickSetting
+      : null;
+  const [lastQuick, setLastQuick] = useState<string | null>(null);
+  if (lastQuick !== requestedControl) {
+    setLastQuick(requestedControl);
+    if (requestedControl) setSettingsOpen(true);
+  }
+  useEffect(() => {
+    if (!active || !requestedControl || !settingsOpen) return;
+    const control = quickPanel.current?.querySelector<HTMLSelectElement>(
+      requestedControl === "microphone"
+        ? '[aria-label="选择麦克风"]'
+        : '[aria-label="语音响应方式"]',
+    );
+    (control?.disabled ? quickPanel.current : control)?.focus();
+    control?.scrollIntoView({ block: "nearest" });
+  }, [active, requestedControl, settingsOpen]);
   const historyRef = useRef<HTMLDivElement>(null);
+  const voiceButton = useRef<HTMLButtonElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const voiceConnecting =
+    !voiceConnected &&
+    (voiceCall.switching ||
+      ["requesting", "connecting", "reconnecting"].includes(voiceState));
   const canSend = Boolean(
     sessionId && connection === "connected" && !resetting,
   );
@@ -164,6 +239,12 @@ export function ChatDemoPage({
     if (historyOpen && history) history.scrollTop = history.scrollHeight;
   }, [historyOpen, messages]);
 
+  const previouslyShown = useRef(active);
+  useEffect(() => {
+    if (active && !previouslyShown.current && !requestedControl)
+      composer.current?.focus({ preventScroll: true });
+    previouslyShown.current = active;
+  }, [active, requestedControl]);
   const [sending, setSending] = useState(false);
   const send = async () => {
     const text = draft.trim();
@@ -177,17 +258,28 @@ export function ChatDemoPage({
     }
   };
 
-  const reset = async () => {
-    const confirmed = window.confirm(
-      "确定要重置吗？这会永久清空当前对话、全部明确记忆和本地生成语音，且无法撤销。",
-    );
-    if (!confirmed) return;
-    if (await resetAll()) {
-      setDraft("");
-      setHistoryOpen(false);
-    }
-  };
-
+  useEffect(() => {
+    if (!resetRef || !sessionId) return;
+    resetRef.current = {
+      sessionId,
+      reset: async () => {
+        const ok = await resetAll();
+        if (ok) setHistoryOpen(false);
+        return ok;
+      },
+    };
+    return () => {
+      resetRef.current = null;
+    };
+  }, [resetRef, sessionId, resetAll]);
+  const connectionLabel =
+    connection === "connected"
+      ? isRemoteRuntime()
+        ? "远程已连接"
+        : "本地已连接"
+      : connection === "offline"
+        ? "服务已断开"
+        : "正在连接";
   return (
     <main
       className={
@@ -196,8 +288,8 @@ export function ChatDemoPage({
         (music.open ? " vn-shell-music" : "")
       }
     >
-      <SkillConfirmationPrompt sessionId={sessionId} />
-      <HarnessActivityNotice sessionId={sessionId} />
+      {active && <SkillConfirmationPrompt sessionId={sessionId} />}
+      {active && <HarnessActivityNotice sessionId={sessionId} />}
       <section ref={stageRef} className="vn-stage" aria-label="Conversation">
         <div className="vn-sky" aria-hidden="true">
           <i className="vn-moon" />
@@ -224,16 +316,36 @@ export function ChatDemoPage({
               </span>
             </a>
           ) : null}
-          <div className={"vn-runtime " + connection}>
-            <i />
-            <span>
-              {connection === "connected"
-                ? isRemoteRuntime()
-                  ? "REMOTE LINK"
-                  : "LOCAL LINK"
-                : connection}
-            </span>
-            <small>{health?.providers.tts ?? "voice offline"}</small>
+          <div className="vn-session-tools">
+            {scopeControls && (
+              <button
+                type="button"
+                aria-label="切换参与者与场景"
+                title={scopeControls.label}
+                onClick={(event) => scopeControls.open(event.currentTarget)}
+              >
+                <ProductIcon name="participants" />
+                参与者与场景
+              </button>
+            )}
+            {connectionControls ? (
+              <button
+                type="button"
+                className={"vn-runtime " + connection}
+                aria-label="服务器连接"
+                aria-description={connectionLabel}
+                title="服务器连接"
+                onClick={connectionControls.open}
+              >
+                <i aria-hidden="true" />
+                {connectionLabel}
+              </button>
+            ) : (
+              <span className={"vn-runtime " + connection}>
+                <i aria-hidden="true" />
+                {connectionLabel}
+              </span>
+            )}
           </div>
         </header>
 
@@ -267,12 +379,14 @@ export function ChatDemoPage({
         ) : null}
 
         <nav className="vn-system-menu" aria-label="游戏菜单">
-          <SkillsControlCenter sessionId={sessionId} />
-          <MemoryControlCenter
-            key={sessionId ?? "no-session"}
-            sessionId={sessionId}
-            onChanged={refreshMemories}
-          />
+          <button type="button" onClick={() => navigateWeb("/work")}>
+            <ProductIcon name="story" />
+            资料与事项
+          </button>
+          <button type="button" onClick={() => navigateWeb("/home")}>
+            <ProductIcon name="home" />
+            家居
+          </button>
           <button
             type="button"
             aria-pressed={historyOpen}
@@ -296,7 +410,7 @@ export function ChatDemoPage({
           >
             <ProductIcon name="controlCenter" />
             <small>CONFIG</small>
-            设置
+            快捷设置
           </button>
         </nav>
 
@@ -338,27 +452,47 @@ export function ChatDemoPage({
         ) : null}
 
         {settingsOpen ? (
-          <aside className="vn-settings-panel" aria-label="角色和模型设置">
+          <aside
+            ref={quickPanel}
+            tabIndex={-1}
+            className="vn-settings-panel"
+            aria-label="聊天快捷设置"
+          >
             <header>
               <div>
                 <small>CHARACTER &amp; SYSTEM</small>
-                <strong>角色和模型设置</strong>
+                <strong>聊天快捷设置</strong>
               </div>
               <button
                 type="button"
-                aria-label="关闭角色和模型设置"
+                aria-label="关闭聊天快捷设置"
                 onClick={() => setSettingsOpen(false)}
               >
                 <ProductIcon name="close" />
               </button>
             </header>
-            <a className="vn-settings-link" href="/settings">
+            <a
+              className="vn-settings-link"
+              href="/settings"
+              onClick={(event) => {
+                if (
+                  !event.metaKey &&
+                  !event.ctrlKey &&
+                  !event.shiftKey &&
+                  !event.altKey
+                )
+                  setSettingsOpen(false);
+              }}
+            >
               <ProductIcon name="controlCenter" />
-              <span>打开设置中心</span>
+              <span>所有设置</span>
               <span className="vn-settings-link-arrow" aria-hidden="true">
                 →
               </span>
             </a>
+            {voiceRefreshFailed && (
+              <p role="status">当前音色未能刷新，请打开声音设置核对。</p>
+            )}
             <p className="vn-settings-hint">
               聊天行为、决策模型、记忆和任务统一在设置中心管理。
             </p>
@@ -456,7 +590,7 @@ export function ChatDemoPage({
               </select>
             </label>
             <label>
-              <span>输入设备</span>
+              <span>输入设备{voiceConnected && " · 挂断后可更换"}</span>
               <select
                 value={voiceDeviceId}
                 onFocus={() => void refreshVoiceDevices()}
@@ -492,6 +626,9 @@ export function ChatDemoPage({
                   : "桌宠窗口负责麦克风和语音播放，避免双窗口重叠播放"}
               </small>
             </div>
+            <a className="vn-settings-link" href="/settings/data">
+              对话数据
+            </a>
           </aside>
         ) : null}
 
@@ -529,6 +666,7 @@ export function ChatDemoPage({
           </div>
           <div className="vn-dialogue-actions">
             <button
+              ref={voiceButton}
               className={"vn-voice-button" + (voiceConnected ? " active" : "")}
               type="button"
               onClick={() => void toggleVoice()}
@@ -536,26 +674,51 @@ export function ChatDemoPage({
                 !mediaOwner ||
                 !sessionId ||
                 connection !== "connected" ||
-                resetting
+                resetting ||
+                voiceConnecting
               }
-              aria-label={voiceConnected ? "断开麦克风" : "连接麦克风"}
               aria-pressed={voiceConnected}
             >
               <ProductIcon name="microphone" />
-              <small>VOICE</small>
-              {voiceConnected ? "挂断" : "语音"}
+              {voiceConnected
+                ? "挂断"
+                : voiceConnecting
+                  ? "正在连接语音…"
+                  : "开始语音"}
             </button>
+            {mediaOwner && (canInterrupt || interrupting) && (
+              <button
+                type="button"
+                disabled={interrupting}
+                onClick={(event) => {
+                  if (
+                    event.detail === 0 &&
+                    document.activeElement === event.currentTarget
+                  )
+                    (voiceConnected
+                      ? voiceButton.current
+                      : composer.current
+                    )?.focus();
+                  void interruptActive();
+                }}
+              >
+                <ProductIcon name="stop" />
+                {interrupting ? "正在打断…" : "打断回复"}
+              </button>
+            )}
             {mediaOwner && (
               <VoiceCallMenu
                 call={voiceCall}
                 disabled={!sessionId || connection !== "connected" || resetting}
-                onInterrupt={() => void interruptActive()}
                 onSettings={() => {
-                  window.open("/settings", "_blank", "noopener");
+                  if (onOpenVoiceSettings) onOpenVoiceSettings();
+                  else window.location.assign("/settings/voice");
                 }}
               />
             )}
-            {voiceConnected && voiceActivationMode === "push_to_talk" ? (
+            {voiceConnected &&
+            !voiceCall.muted &&
+            voiceActivationMode === "push_to_talk" ? (
               <button
                 className={
                   "vn-push-to-talk" + (voiceTransmitting ? " transmitting" : "")
@@ -590,27 +753,29 @@ export function ChatDemoPage({
                 {voiceTransmitting ? "松开发送" : "按住说话"}
               </button>
             ) : null}
-            <button
-              type="button"
-              onClick={() => void interruptActive()}
-              disabled={!sessionId || resetting}
-              aria-label="打断当前回复"
-            >
-              <ProductIcon name="stop" />
-              <small>STOP</small>
-              打断
-            </button>
-            <button
-              type="button"
-              onClick={() => void reset()}
-              disabled={!sessionId || resetting}
-              aria-label="重置对话和记忆"
-            >
-              <ProductIcon name="reset" />
-              <small>RESET</small>
-              {resetting ? "重置中" : "重置"}
-            </button>
+            {interruptNotice && (
+              <span className="vn-interrupt-status" role="status">
+                {interruptNotice}
+              </span>
+            )}
           </div>
+          {homeRequest?.sessionId === sessionId && homeRequest && (
+            <HomeRequestPreview
+              text={homeRequest.text}
+              disabled={!canSend || sending || !voiceCall.canSendDuringVoice}
+              onCancel={() => clearHomeRequest?.(homeRequest)}
+              onSend={async () => {
+                if (sending) return;
+                setSending(true);
+                try {
+                  if (await sendMessage(homeRequest.text))
+                    clearHomeRequest?.(homeRequest);
+                } finally {
+                  setSending(false);
+                }
+              }}
+            />
+          )}
           <form
             className="vn-composer"
             onSubmit={(event) => {
@@ -619,6 +784,7 @@ export function ChatDemoPage({
             }}
           >
             <textarea
+              ref={composer}
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
               onKeyDown={(event) => {

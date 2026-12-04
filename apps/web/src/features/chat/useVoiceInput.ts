@@ -192,8 +192,8 @@ export function useVoiceInput({
   }, [effectiveActivation]);
 
   const toggle = useCallback(async () => {
+    if (operationBusy.current && state !== "connected") return;
     if (
-      operationBusy.current ||
       state === "connected" ||
       state === "connecting" ||
       state === "reconnecting" ||

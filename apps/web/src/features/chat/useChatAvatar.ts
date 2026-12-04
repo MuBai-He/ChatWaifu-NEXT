@@ -16,7 +16,7 @@ import {
   mapClientPointToAvatarCanvas,
 } from "./avatarCanvasGeometry";
 
-export function useChatAvatar() {
+export function useChatAvatar(enabled = true) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const controllerRef = useRef<AvatarController | null>(null);
   const [snapshot, setSnapshot] = useState<AvatarControllerSnapshot | null>(
@@ -29,7 +29,7 @@ export function useChatAvatar() {
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!enabled || !canvas) return;
     let disposed = false;
     setSnapshot(null);
     const renderer =
@@ -82,7 +82,7 @@ export function useChatAvatar() {
       controller.dispose();
       if (controllerRef.current === controller) controllerRef.current = null;
     };
-  }, [avatarManifest, rendererKind]);
+  }, [avatarManifest, rendererKind, enabled]);
 
   const applyCue = useCallback((cue: AvatarCue) => {
     controllerRef.current?.applyCue(cue);

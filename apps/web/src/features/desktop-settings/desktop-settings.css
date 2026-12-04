@@ -957,203 +957,6 @@
   box-shadow: 0 7px 24px rgb(67 37 43 / 10%);
 }
 
-.data-clear-overlay {
-  position: fixed;
-  z-index: 1400;
-  display: grid;
-  padding: 24px;
-  overflow: auto;
-  background: var(--settings-raised, rgb(35 24 39 / 42%));
-  inset: 0;
-  place-items: center;
-  backdrop-filter: blur(16px);
-  overscroll-behavior: contain;
-}
-
-.data-clear-dialog {
-  width: min(620px, 100%);
-  max-height: calc(100dvh - 48px);
-  overflow: auto;
-  overscroll-behavior: contain;
-  border: 1px solid var(--settings-line, rgb(255 255 255 / 82%));
-  border-radius: 22px;
-  color: var(--settings-text, #29242d);
-  background: var(--settings-card, rgb(252 249 251 / 98%));
-  box-shadow: 0 32px 110px rgb(36 20 38 / 34%);
-  animation: data-clear-in 170ms ease-out;
-}
-
-.data-clear-dialog > header {
-  display: grid;
-  align-items: center;
-  padding: 22px 24px 18px;
-  border-bottom: 1px solid var(--settings-line, rgb(86 67 91 / 11%));
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  gap: 13px;
-}
-
-.data-clear-dialog-icon {
-  display: grid;
-  width: 40px;
-  height: 40px;
-  place-items: center;
-  border-radius: 12px;
-  color: var(--settings-danger, #a44352);
-  background: var(--settings-danger-soft, rgb(218 102 118 / 11%));
-}
-
-.data-clear-dialog-icon svg {
-  width: 20px;
-  height: 20px;
-}
-
-.data-clear-dialog header small {
-  color: var(--settings-danger, #a05f72);
-  font: 0.56rem var(--mono);
-  letter-spacing: 0.13em;
-}
-
-.data-clear-dialog header h2 {
-  margin: 3px 0 0;
-  font-family: "Yu Mincho", "Hiragino Mincho ProN", Georgia, serif;
-  font-size: 1.16rem;
-  font-weight: 550;
-}
-
-.data-clear-dialog-close {
-  display: grid;
-  width: 34px;
-  height: 34px;
-  padding: 0;
-  place-items: center;
-  border: 1px solid var(--settings-line, rgb(86 67 91 / 13%));
-  border-radius: 10px;
-  color: var(--settings-muted, #776d79);
-  background: var(--settings-card, rgb(255 255 255 / 76%));
-  cursor: pointer;
-}
-
-.data-clear-dialog-close svg {
-  width: 16px;
-  height: 16px;
-}
-
-.data-clear-dialog-body {
-  padding: 22px 24px 24px;
-}
-
-.data-clear-dialog-body > p {
-  margin: 0 0 18px;
-  color: var(--settings-muted, #756b76);
-  font-size: 0.7rem;
-  line-height: 1.65;
-}
-
-.data-clear-scope-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.data-clear-scope-grid section {
-  padding: 15px 16px;
-  border: 1px solid var(--settings-line, rgb(87 67 91 / 10%));
-  border-radius: 13px;
-  background: var(--settings-card, rgb(255 255 255 / 70%));
-}
-
-.data-clear-scope-grid section:first-child {
-  border-color: var(--settings-line, rgb(183 72 89 / 14%));
-  background: var(--settings-card, rgb(252 239 242 / 72%));
-}
-
-.data-clear-scope-grid strong {
-  color: var(--settings-text, #5e515d);
-  font-size: 0.68rem;
-}
-
-.data-clear-scope-grid section:first-child strong {
-  color: var(--settings-danger, #9b3e4e);
-}
-
-.data-clear-scope-grid ul {
-  margin: 9px 0 0;
-  padding-left: 17px;
-  color: var(--settings-muted, #7d727d);
-  font-size: 0.62rem;
-  line-height: 1.75;
-}
-
-.data-clear-confirmation-field {
-  display: grid;
-  gap: 8px;
-  color: var(--settings-muted, #685e69);
-  font-size: 0.67rem;
-  font-weight: 600;
-}
-
-.data-clear-confirmation-field input {
-  width: 100%;
-  padding: 11px 12px;
-  border: 1px solid var(--settings-control-border, rgb(178 74 91 / 24%));
-  border-radius: 10px;
-  outline: none;
-  color: var(--settings-text, #332b34);
-  background: var(--settings-control-background, white);
-  font-size: 0.72rem;
-}
-
-.data-clear-confirmation-field input:focus {
-  border-color: var(--settings-control-focus, rgb(178 74 91 / 52%));
-  box-shadow: 0 0 0 3px rgb(178 74 91 / 9%);
-}
-
-.data-clear-dialog > footer {
-  display: flex;
-  min-height: 68px;
-  align-items: center;
-  justify-content: flex-end;
-  padding: 14px 24px;
-  border-top: 1px solid var(--settings-line, rgb(86 67 91 / 10%));
-  background: var(--settings-card, rgb(246 240 245 / 62%));
-  gap: 8px;
-}
-
-.data-clear-dialog > footer button {
-  display: inline-flex;
-  min-height: 34px;
-  align-items: center;
-  justify-content: center;
-  padding: 8px 12px;
-  border: 1px solid var(--settings-control-border, rgb(86 67 91 / 15%));
-  border-radius: 9px;
-  color: var(--settings-muted, #655a66);
-  background: var(--settings-control-background, rgb(255 255 255 / 82%));
-  cursor: pointer;
-  font-size: 0.65rem;
-  gap: 7px;
-}
-
-.data-clear-dialog > footer button.danger {
-  border-color: var(--settings-control-border, rgb(178 74 91 / 24%));
-  color: var(--settings-text, white);
-  background: var(
-    --settings-danger-fill,
-    linear-gradient(145deg, #b95d72, #8b4058)
-  );
-}
-
-.data-clear-dialog > footer button:disabled,
-.data-clear-dialog-close:disabled {
-  cursor: default;
-  opacity: 0.45;
-}
-
-.data-clear-dialog > footer svg {
-  width: 14px;
-  height: 14px;
-}
-
 .desktop-onboarding-backdrop {
   position: fixed;
   z-index: 500;
@@ -1388,8 +1191,8 @@
     grid-template-columns: 1fr;
   }
 }
-/* The native control center starts at 960x700, with a 720x540 minimum. */
-@media (min-width: 701px) {
+/* Compact spacing for the native control center and its 720x540 minimum. */
+@media (min-width: 701px) and (max-width: 999px) {
   .settings-shell.settings-controls.desktop-settings-page {
     grid-template-columns: 212px minmax(0, 1fr);
     padding: 14px;
@@ -1500,8 +1303,10 @@
   .settings-shell.desktop-settings-page .desktop-settings-group > header {
     margin-bottom: 12px;
   }
+}
 
-  /* Toggle groups are one divided list, rather than a second spaced card. */
+@media (min-width: 701px) {
+  /* Keep the native preference rows contiguous at every desktop width. */
   .settings-shell.desktop-settings-page
     .desktop-settings-group
     > div:has(> .desktop-settings-toggle-row) {
@@ -1624,7 +1429,7 @@
   }
 }
 
-@media (min-width: 701px) and (max-height: 620px) {
+@media (min-width: 701px) and (max-width: 999px) and (max-height: 620px) {
   .desktop-settings-page .settings-heading {
     padding-bottom: 10px;
   }

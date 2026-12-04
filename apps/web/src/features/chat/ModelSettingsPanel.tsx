@@ -58,7 +58,9 @@ const ROLE_LABELS: Record<ModelRole, { title: string; description: string }> = {
   },
 };
 
+import type { SettingsSearchRequest } from "../settings/settingsRegistry";
 interface Props {
+  indexRequest?: SettingsSearchRequest;
   sessionId: string | null;
   compact?: boolean;
   active?: boolean;
@@ -68,16 +70,28 @@ export function ModelSettingsPanel({
   sessionId,
   compact = false,
   active = true,
+  indexRequest,
 }: Props) {
-  const [selectedRole, setSelectedRole] = useState<ModelRole>("chat");
+  const [selectedRole, setSelectedRole] = useState<ModelRole>(
+    indexRequest ? "embedding" : "chat",
+  );
+  const [lastIndexRequest, setLastIndexRequest] = useState(indexRequest);
+  if (indexRequest !== lastIndexRequest) {
+    setLastIndexRequest(indexRequest);
+    if (indexRequest) setSelectedRole("embedding");
+  }
   const [configurations, setConfigurations] = useState<
     ModelRoleConfiguration[]
   >([]);
   const [savedConfigurations, setSavedConfigurations] = useState<
     ModelRoleConfiguration[]
   >([]);
-  const [characterState, setCharacterState] =
-    useState<CharacterKernelSnapshot | null>(null);
+  const [characterRead, setCharacterRead] = useState<{
+    sessionId: string;
+    snapshot: CharacterKernelSnapshot | null;
+  }>();
+  const characterState =
+    characterRead?.sessionId === sessionId ? characterRead.snapshot : undefined;
   const [apiKeys, setApiKeys] = useState<Partial<Record<ModelRole, string>>>(
     {},
   );
@@ -103,14 +117,12 @@ export function ModelSettingsPanel({
     let active = true;
     void Promise.all([
       getModelConfigurations(),
-      sessionId ? getCharacterState(sessionId) : Promise.resolve(null),
       getIndexRebuildStatus().catch(() => null),
     ])
-      .then(([models, state, currentRebuildStatus]) => {
+      .then(([models, currentRebuildStatus]) => {
         if (!active) return;
         setConfigurations(models);
         setSavedConfigurations(models);
-        setCharacterState(state);
         const emb = models.find((m) => m.role === "embedding");
         if (emb) {
           setPersistedEmbedding({
@@ -134,7 +146,22 @@ export function ModelSettingsPanel({
     return () => {
       active = false;
     };
-  }, [sessionId, setNotice]);
+  }, [setNotice]);
+
+  useEffect(() => {
+    if (!sessionId) return;
+    let current = true;
+    void getCharacterState(sessionId)
+      .then((snapshot) => {
+        if (current) setCharacterRead({ sessionId, snapshot });
+      })
+      .catch(() => {
+        if (current) setCharacterRead({ sessionId, snapshot: null });
+      });
+    return () => {
+      current = false;
+    };
+  }, [sessionId]);
 
   useEffect(() => {
     if (!showWarningModal) return;
@@ -642,7 +669,12 @@ export function ModelSettingsPanel({
                 </p>
               </details>
             ) : null}
-            <footer>
+            <footer
+              data-settings-target={
+                role === "embedding" ? "rebuild-index" : undefined
+              }
+              tabIndex={-1}
+            >
               <button
                 type="button"
                 disabled={busy === role || (compact && !dirty)}
@@ -656,7 +688,7 @@ export function ModelSettingsPanel({
                 disabled={busy === role}
                 onClick={() => void probe(role)}
               >
-                测试
+                测试已保存的连接
               </button>
               {role === "embedding" ? (
                 <button
@@ -824,8 +856,9 @@ function rebuildStateLabel(state: string): string {
 function CharacterStateCard({
   snapshot,
 }: {
-  snapshot: CharacterKernelSnapshot | null;
+  snapshot?: CharacterKernelSnapshot | null;
 }) {
+  if (snapshot === null) return <p role="status">暂时无法读取角色状态。</p>;
   if (!snapshot) return null;
   const relationship = snapshot.relationship;
   const affect = snapshot.affect;

@@ -122,6 +122,22 @@ describe("ModelSettingsPanel", () => {
     });
   });
 
+  it("keeps model drafts when the settings session becomes available", async () => {
+    const { rerender } = render(<ModelSettingsPanel sessionId={null} />);
+    const input =
+      await screen.findByLabelText<HTMLInputElement>("聊天模型 模型 ID");
+    fireEvent.change(input, { target: { value: "draft-before-session" } });
+
+    rerender(
+      <ModelSettingsPanel sessionId="00000000-0000-4000-8000-000000000001" />,
+    );
+    await screen.findByRole("region", { name: "角色状态" });
+
+    expect(
+      screen.getByLabelText<HTMLInputElement>("聊天模型 模型 ID").value,
+    ).toBe("draft-before-session");
+  });
+
   it("pauses a running index poll while hidden and resumes with the draft intact", async () => {
     vi.mocked(runtimeClient.getIndexRebuildStatus).mockResolvedValue({
       schema_version: "1.0",
@@ -263,7 +279,9 @@ describe("ModelSettingsPanel", () => {
         screen.getByLabelText<HTMLInputElement>("行为决策模型 API Key").value,
       ).toBe(""),
     );
-    fireEvent.click(within(card).getByText("测试", { selector: "button" }));
+    fireEvent.click(
+      within(card).getByText("测试已保存的连接", { selector: "button" }),
+    );
     await waitFor(() =>
       expect(runtimeClient.testModelConfiguration).toHaveBeenCalledWith(
         "behavior_decision",
@@ -407,7 +425,7 @@ describe("ModelSettingsPanel", () => {
       (button) => button.textContent === "保存",
     );
     const testButton = Array.from(chatCard.querySelectorAll("button")).find(
-      (button) => button.textContent === "测试",
+      (button) => button.textContent === "测试已保存的连接",
     );
     if (!saveButton || !testButton)
       throw new Error("expected chat model actions");

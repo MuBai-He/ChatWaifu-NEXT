@@ -8,6 +8,8 @@ export type SettingsIconName =
   | "brand"
   | "pet"
   | "companion"
+  | "microphone"
+  | "home"
   | "voice"
   | "models"
   | "channels"
@@ -24,6 +26,8 @@ export function SettingsIcon({ name }: { name: SettingsIconName }) {
 const iconNames: Record<Exclude<SettingsIconName, "brand">, ProductIconName> = {
   pet: "pet",
   companion: "companion",
+  microphone: "microphone",
+  home: "home",
   voice: "voice",
   models: "models",
   channels: "channel",
