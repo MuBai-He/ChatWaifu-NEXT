@@ -1,3 +1,4 @@
+import type { SettingsSearchRequest } from "./settingsRegistry";
 import { ModelSettingsPanel } from "../chat/ModelSettingsPanel";
 import type { CommonSettingsContext } from "./SettingsRuntimeContext";
 import { SettingsSectionIntro } from "./SettingsPrimitives";
@@ -5,9 +6,11 @@ import { SettingsSectionIntro } from "./SettingsPrimitives";
 export function ModelsSettingsSection({
   context,
   active = true,
+  searchRequest,
 }: {
   context: CommonSettingsContext;
   active?: boolean;
+  searchRequest?: SettingsSearchRequest;
 }) {
   return (
     <section className="desktop-settings-models" aria-label="模型设置">
@@ -18,6 +21,9 @@ export function ModelsSettingsSection({
       />
       <ModelSettingsPanel
         sessionId={context.sessionId}
+        indexRequest={
+          searchRequest?.target === "rebuild-index" ? searchRequest : undefined
+        }
         compact
         active={active}
       />

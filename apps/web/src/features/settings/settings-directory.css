@@ -1,0 +1,242 @@
+.settings-shell .settings-overview h2 {
+  margin: 0 0 12px;
+  font-size: 17px;
+}
+.settings-common {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 12px;
+  margin-bottom: 28px;
+}
+.settings-shell .settings-overview .settings-common-row {
+  display: grid;
+  align-content: start;
+  justify-content: stretch;
+  justify-items: start;
+  gap: 14px;
+  padding: 18px;
+  border: 1px solid var(--settings-glass-border);
+  border-radius: 16px;
+  background: var(--settings-card);
+  color: var(--settings-text);
+  text-align: start;
+  cursor: pointer;
+}
+.settings-shell .settings-overview .settings-common-row:hover:not(:disabled) {
+  background: var(--settings-raised);
+  border-color: var(--settings-control-border);
+}
+.settings-common-row > svg {
+  box-sizing: content-box;
+  width: 20px;
+  height: 20px;
+  padding: 9px;
+  border-radius: 11px;
+  background: var(--settings-accent-soft);
+  color: var(--settings-accent);
+}
+.settings-directory a {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  text-align: left;
+  color: var(--settings-text);
+  text-decoration: none;
+}
+.settings-directory a:hover {
+  background: var(--settings-raised);
+}
+.settings-directory a svg {
+  width: 20px;
+  height: 20px;
+  flex: none;
+}
+.settings-common span,
+.settings-directory a span {
+  display: grid;
+  gap: 3px;
+}
+.settings-common small,
+.settings-directory a small {
+  color: var(--settings-muted);
+  font-size: 12px;
+}
+.settings-directory a {
+  padding: 10px;
+  font-size: 13px;
+  border-radius: 11px;
+}
+.settings-heading-inner > .settings-directory-back {
+  margin-left: auto;
+  flex: none;
+}
+.settings-shell .settings-directory-back {
+  background: transparent;
+  color: var(--settings-muted);
+  border: 0;
+  padding: 0 8px 0 0;
+  min-height: 40px;
+  cursor: pointer;
+}
+@media (max-width: 700px) {
+  .settings-shell .settings-directory {
+    display: block;
+    overflow: auto;
+    max-height: 40dvh;
+  }
+  .settings-overview .settings-directory {
+    max-height: none;
+  }
+  .settings-shell .settings-directory .settings-nav-group {
+    display: grid;
+    margin: 0 0 10px;
+  }
+  .settings-shell .settings-directory .settings-nav-caption {
+    display: block;
+    padding: 8px;
+  }
+  .settings-shell .settings-directory button,
+  .settings-shell .settings-directory a {
+    width: 100%;
+    min-height: 44px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+  }
+  .settings-shell .settings-directory button small {
+    display: block;
+    white-space: normal;
+  }
+  .settings-shell .settings-directory button > span {
+    display: grid;
+    text-align: left;
+    white-space: normal;
+  }
+  .settings-shell .settings-directory button:hover {
+    background: var(--settings-raised);
+  }
+  .settings-shell .settings-directory-back {
+    min-height: 44px;
+  }
+  .settings-shell .settings-connection {
+    display: inline-flex;
+    font-size: 11px;
+  }
+}
+
+.daily-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 6px;
+  margin: 0 0 16px;
+}
+.settings-shell .daily-nav button {
+  min-height: 44px;
+  padding: 6px 12px;
+  background: var(--settings-card);
+  border: 1px solid var(--settings-glass-border);
+  border-radius: 10px;
+  color: var(--settings-text);
+  cursor: pointer;
+}
+.settings-shell .daily-nav button[aria-current="page"] {
+  background: var(--settings-primary-fill);
+  color: var(--settings-primary-text);
+}
+.settings-scroll .knowledge-page {
+  position: static;
+  height: auto;
+  min-height: 0;
+  max-width: 100%;
+  padding: 0;
+  overflow: visible;
+  background: transparent;
+}
+
+@media (min-width: 701px) {
+  .settings-shell[data-area="work"] .settings-sidebar,
+  .settings-shell[data-area="home"] .settings-sidebar {
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+}
+
+.daily-destinations {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: start;
+  gap: 6px;
+  margin-bottom: 20px;
+}
+.settings-shell .daily-destinations button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: start;
+  gap: 10px;
+  min-height: 44px;
+  padding: 9px 14px;
+  border: 1px solid var(--settings-glass-border);
+  border-radius: 11px;
+  background: transparent;
+  color: var(--settings-text);
+}
+.daily-destinations svg {
+  color: var(--settings-accent);
+}
+.settings-sidebar .daily-destinations {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  overflow-y: auto;
+}
+.settings-sidebar .daily-destinations button {
+  width: 100%;
+  border-color: transparent;
+}
+.settings-shell .daily-destinations button[aria-current="page"],
+.settings-shell .daily-destinations button:hover {
+  border-color: var(--settings-glass-border);
+  background: var(--settings-raised);
+}
+.work-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  margin-bottom: 22px;
+  border-bottom: 1px solid var(--settings-line);
+}
+.settings-shell .settings-scroll .work-tabs button {
+  position: relative;
+  padding: 10px 12px;
+  min-height: 44px;
+  border: 0;
+  border-radius: 8px 8px 0 0;
+  background: transparent;
+  color: var(--settings-muted);
+}
+.settings-shell .work-tabs button:hover,
+.settings-shell .work-tabs button[aria-current="page"] {
+  color: var(--settings-text);
+  background: var(--settings-accent-soft);
+}
+.work-tabs button[aria-current="page"]::after {
+  position: absolute;
+  inset: auto 10px -1px;
+  height: 2px;
+  background: var(--settings-accent);
+  content: "";
+}
+@media (max-width: 700px) {
+  .settings-shell .settings-overview .settings-common-row {
+    grid-template-columns: auto 1fr;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 14px;
+  }
+  .work-tabs {
+    gap: 0;
+  }
+  .settings-shell .settings-scroll .work-tabs button {
+    padding-inline: 8px;
+  }
+}

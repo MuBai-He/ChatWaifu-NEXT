@@ -5,6 +5,8 @@ export type ProductKind = "web" | "desktop";
 export type ProductSurface =
   | "application"
   | "avatar-lab"
+  | "work"
+  | "home"
   | "channels-settings"
   | "agent-settings"
   | "settings"

@@ -24,6 +24,7 @@ export type RuntimeViewAction =
   | { type: "text_revealed"; generationId: string; text: string }
   | { type: "text_replaced"; generationId: string; text: string }
   | { type: "text_completed"; generationId: string }
+  | { type: "text_cancelled"; generationId: string }
   | {
       type: "voice_status";
       activity: VoiceActivity;
@@ -66,6 +67,18 @@ export function runtimeEventReducer(
         message.generationId === action.generationId
           ? { ...message, pending: false }
           : message,
+      ),
+    };
+  }
+  if (action.type === "text_cancelled") {
+    return {
+      ...state,
+      messages: state.messages.flatMap((message) =>
+        message.generationId !== action.generationId
+          ? [message]
+          : message.text
+            ? [{ ...message, pending: false }]
+            : [],
       ),
     };
   }

@@ -3,7 +3,7 @@
   inset: 0;
   display: grid;
   grid-template-columns: 248px minmax(0, 1fr);
-  padding: 20px;
+  padding: 20px max(20px, calc((100% - 1360px) / 2));
   gap: 16px;
   width: 100%;
   height: 100dvh;
@@ -381,6 +381,11 @@
   display: grid;
   gap: 16px;
   padding: 0;
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 .settings-shell
   :is(

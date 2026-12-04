@@ -81,19 +81,41 @@ struct DesktopState {
     connection: Mutex<Option<ClientConnection>>,
 }
 
-#[tauri::command]
-async fn show_control_center(app: AppHandle) -> Result<(), String> {
-    show_control_center_window(&app)
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SettingsEntry {
+    #[default]
+    Overview,
+    Voice,
 }
 
-fn show_control_center_window(app: &AppHandle) -> Result<(), String> {
+impl SettingsEntry {
+    fn script(self) -> &'static str {
+        match self {
+            Self::Overview => {
+                "window.__CW_SETTINGS_ENTRY__='overview';window.dispatchEvent(new Event('cw-settings-open'));"
+            }
+            Self::Voice => {
+                "window.__CW_SETTINGS_ENTRY__='voice';window.dispatchEvent(new Event('cw-settings-open'));"
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn show_control_center(app: AppHandle, section: Option<SettingsEntry>) -> Result<(), String> {
+    show_control_center_window(&app, section.unwrap_or_default())
+}
+
+fn show_control_center_window(app: &AppHandle, section: SettingsEntry) -> Result<(), String> {
     let window = match app.get_webview_window(CONTROL_CENTER_LABEL) {
         Some(window) => {
-            refresh_development_window(app, &window)?;
+            open_settings_section(app, &window, section)?;
             window
         }
         None => WebviewWindowBuilder::new(app, CONTROL_CENTER_LABEL, control_center_entry(app))
             .initialization_script(CONTROL_CENTER_INIT_SCRIPT)
+            .initialization_script(section.script())
             .title("ChatWaifu NEXT · 桌宠设置")
             .always_on_top(true)
             .inner_size(960.0, 700.0)
@@ -115,17 +137,33 @@ fn show_control_center_window(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(debug_assertions)]
-fn refresh_development_window(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
-    if let Some(dev_url) = development_control_center_url(app) {
-        window.navigate(dev_url).map_err(window_error)?;
+fn open_settings_section(
+    _app: &AppHandle,
+    window: &WebviewWindow,
+    section: SettingsEntry,
+) -> Result<(), String> {
+    // A healthy dev window owns unsaved forms. Only navigate to recover a stale WebView.
+    #[cfg(debug_assertions)]
+    if let Some(mut expected) = development_control_center_url(_app) {
+        let current = window.url().map_err(window_error)?;
+        let correct_surface = current
+            .query_pairs()
+            .any(|(key, value)| key == NATIVE_SURFACE_QUERY && value == CONTROL_CENTER_SURFACE);
+        if current.origin() != expected.origin()
+            || current.path() != expected.path()
+            || !correct_surface
+        {
+            let destination = match section {
+                SettingsEntry::Overview => "overview",
+                SettingsEntry::Voice => "voice",
+            };
+            expected
+                .query_pairs_mut()
+                .append_pair("section", destination);
+            return window.navigate(expected).map_err(window_error);
+        }
     }
-    Ok(())
-}
-
-#[cfg(not(debug_assertions))]
-fn refresh_development_window(_app: &AppHandle, _window: &WebviewWindow) -> Result<(), String> {
-    Ok(())
+    window.eval(section.script()).map_err(window_error)
 }
 
 fn control_center_entry(_app: &AppHandle) -> WebviewUrl {
@@ -179,6 +217,34 @@ async fn set_avatar_overlay_click_through(
 ) -> Result<DesktopPreferences, String> {
     let state = app.state::<DesktopState>();
     set_click_through(&app, &state, enabled)
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HomeRequest {
+    session_id: String,
+    text: String,
+}
+
+#[tauri::command]
+async fn review_home_request(
+    app: AppHandle,
+    window: WebviewWindow,
+    request: HomeRequest,
+) -> Result<(), String> {
+    if window.label() != CONTROL_CENTER_LABEL
+        || request.session_id.is_empty()
+        || request.session_id.len() > 80
+        || request.text.trim().is_empty()
+        || request.text.chars().count() > 512
+    {
+        return Err("无效的家居请求".into());
+    }
+    let pet = required_window(&app, AVATAR_OVERLAY_LABEL)?;
+    set_overlay_visible(&app, &app.state::<DesktopState>(), true)?;
+    pet.set_focus().map_err(window_error)?;
+    app.emit_to(AVATAR_OVERLAY_LABEL, "review-home-request", request)
+        .map_err(window_error)
 }
 
 #[tauri::command]
@@ -345,6 +411,7 @@ pub fn run() {
             google_oauth::receive_google_oauth,
             google_oauth::cancel_google_oauth,
             show_control_center,
+            review_home_request,
             get_desktop_preferences,
             voice_terminal::sync_voice_terminal,
             set_avatar_overlay_always_on_top,
@@ -374,8 +441,7 @@ fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
     let tray_icon = Image::from_bytes(include_bytes!("../icons/tray-template.png"))?;
     let toggle_avatar =
         MenuItem::with_id(app, "toggle-avatar", "显示/隐藏角色", true, None::<&str>)?;
-    let control_center =
-        MenuItem::with_id(app, "control-center", "打开桌宠设置", true, None::<&str>)?;
+    let control_center = MenuItem::with_id(app, "control-center", "所有设置", true, None::<&str>)?;
     let click_through =
         MenuItem::with_id(app, "click-through", "切换透明区域穿透", true, None::<&str>)?;
     let restart_runtime =
@@ -407,7 +473,7 @@ fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
             "control-center" => {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Err(error) = show_control_center(app).await {
+                    if let Err(error) = show_control_center(app, None).await {
                         eprintln!("desktop tray control-center failed: {error}");
                     }
                 });
@@ -750,7 +816,7 @@ mod tests {
     fn control_center_command_is_async_for_windows_webview_creation() {
         fn assert_async_command<F, Fut>(_command: F)
         where
-            F: Fn(tauri::AppHandle) -> Fut,
+            F: Fn(tauri::AppHandle, Option<super::SettingsEntry>) -> Fut,
             Fut: Future<Output = Result<(), String>>,
         {
         }

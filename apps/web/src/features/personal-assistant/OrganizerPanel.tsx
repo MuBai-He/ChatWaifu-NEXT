@@ -54,11 +54,21 @@ const localDate = (seconds: number) => {
 export function OrganizerPanel({
   sessionId,
   active = true,
+  mode = "all",
 }: {
   sessionId: string;
   active?: boolean;
+  mode?: "all" | "daily" | "settings";
 }) {
-  const [page, setPage] = useState<"tasks" | "apple" | "devices">("tasks");
+  const [currentPage, setPage] = useState<"tasks" | "apple" | "devices">(
+    "tasks",
+  );
+  const page =
+    mode === "settings" && currentPage === "tasks"
+      ? "devices"
+      : mode === "daily" && currentPage === "devices"
+        ? "tasks"
+        : currentPage;
   const [data, setData] = useState<Organizer>(empty);
   const [destinations, setDestinations] = useState<WriteDestination[]>([]);
   const [binding, setBinding] = useState<DeviceBinding | null>(null);
@@ -324,17 +334,25 @@ export function OrganizerPanel({
             ["apple", "日历与提醒"],
             ["devices", "设备与权限"],
           ] as const
-        ).map(([id, title]) => (
-          <button
-            type="button"
-            key={id}
-            aria-pressed={page === id}
-            aria-controls={`organizer-${id}`}
-            onClick={() => setPage(id)}
-          >
-            {title}
-          </button>
-        ))}
+        )
+          .filter(([id]) =>
+            mode === "daily"
+              ? id !== "devices"
+              : mode === "settings"
+                ? id !== "tasks"
+                : true,
+          )
+          .map(([id, title]) => (
+            <button
+              type="button"
+              key={id}
+              aria-pressed={page === id}
+              aria-controls={`organizer-${id}`}
+              onClick={() => setPage(id)}
+            >
+              {title}
+            </button>
+          ))}
       </nav>
       {message && (
         <p className="assistant-feedback" role="status">
@@ -350,7 +368,11 @@ export function OrganizerPanel({
         <div className="assistant-empty">
           <strong>先连接一台桌宠设备</strong>
           <p>配对后，就能接收提醒和访问 Apple 日历。</p>
-          <button type="button" onClick={() => setPage("devices")}>
+          <button
+            hidden={mode === "daily"}
+            type="button"
+            onClick={() => setPage("devices")}
+          >
             前往配对
           </button>
         </div>
@@ -644,12 +666,18 @@ export function OrganizerPanel({
         <button
           className="assistant-primary assistant-submit"
           disabled={busy || !source}
+          hidden={mode === "settings"}
           onClick={() => void apple("list")}
         >
           {source?.resource === "calendar" ? "读取未来 7 天" : "读取列表"}
         </button>
         {source?.writable && (
-          <button disabled={busy} onClick={() => void setDefaultApple()}>
+          <button
+            data-default-destination=""
+            hidden={mode === "daily"}
+            disabled={busy}
+            onClick={() => void setDefaultApple()}
+          >
             {destinations.some(
               (d) =>
                 d.kind === source.resource &&
@@ -663,6 +691,7 @@ export function OrganizerPanel({
         )}
         {source?.writable && (
           <form
+            hidden={mode === "settings"}
             key={`${sourceKey}:${editing?.id ?? "new"}`}
             onSubmit={submitApple}
           >

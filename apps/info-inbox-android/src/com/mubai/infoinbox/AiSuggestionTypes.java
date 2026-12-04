@@ -11,9 +11,9 @@ public final class AiSuggestionTypes {
 
   public static String sectionLabel(String section) {
     return section.equals("memory")
-        ? "记忆"
-        : section.equals("reference") ? "资料" : section.equals("work") ? "事项"
-        : section.equals("history") ? "历史" : "当前";
+        ? "记忆建议"
+        : section.equals("reference") ? "资料建议" : section.equals("work") ? "事项建议"
+        : section.equals("history") ? "历史核对" : "全部当前";
   }
 
   private static String section(JSONObject item) {

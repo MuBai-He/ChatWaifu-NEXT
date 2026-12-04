@@ -737,7 +737,7 @@ export function AgendaOverview({
           <small>
             {defaultTarget
               ? `${defaultTarget.provider === "google" ? "Google" : "Apple"} · 已选默认写入位置`
-              : "请先在下方账户或设备设置中选择默认写入位置"}
+              : "请在“日历账户、默认写入目标与提醒设备”中选择写入位置"}
           </small>
           <button
             disabled={loading || !defaultTarget || uncertainCreate}

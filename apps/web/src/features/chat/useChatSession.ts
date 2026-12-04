@@ -65,6 +65,10 @@ export function useChatSession({
   const [subtitlePlayback, setSubtitlePlayback] =
     useState<SubtitlePlaybackProgress | null>(null);
   const activeGeneration = useRef<string | null>(null);
+  const latestReply = useRef<string | null>(null);
+  const [generating, setGenerating] = useState<string | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [interruptNotice, setInterruptNotice] = useState("");
   const voiceConnected = useRef(false);
   const nativeVoice = useRef(nativeVoicePlaying);
   const playbackCoordinator = useRef<PlaybackCoordinator | null>(null);
@@ -148,8 +152,14 @@ export function useChatSession({
         stopRemotePlayback,
         onSubtitle: setSubtitlePlayback,
         onError: setError,
-        onLipSyncStart: startLipSync,
-        onLipSyncStop: stopLipSync,
+        onLipSyncStart: () => {
+          setPlaying(true);
+          startLipSync();
+        },
+        onLipSyncStop: () => {
+          setPlaying(false);
+          stopLipSync();
+        },
       });
       playbackCoordinator.current.setRemoteConnected(
         voiceConnected.current || nativeVoice.current,
@@ -187,7 +197,8 @@ export function useChatSession({
   const stopText = useCallback((generationId?: string) => {
     if (!generationId) return;
     textProjector.current?.cancel(generationId);
-    dispatch({ type: "text_completed", generationId });
+    setGenerating((current) => (current === generationId ? null : current));
+    dispatch({ type: "text_cancelled", generationId });
   }, []);
 
   const stopAudio = useCallback(
@@ -224,6 +235,8 @@ export function useChatSession({
             stopAudio(previousGeneration);
           }
           activeGeneration.current = null;
+          latestReply.current = null;
+          setInterruptNotice("");
           playbackCoordinator.current?.resetSubtitles();
           setSubtitlePlayback(null);
           setMemories([]);
@@ -254,6 +267,9 @@ export function useChatSession({
             stopAudio(previousGeneration);
           }
           activeGeneration.current = generationId;
+          latestReply.current = generationId;
+          setGenerating(generationId);
+          setInterruptNotice("");
           setAvatarState("thinking");
           getPlaybackCoordinator()?.startGeneration(generationId);
           getTextProjector().start(generationId);
@@ -295,6 +311,7 @@ export function useChatSession({
           break;
         case "assistant.generation_completed": {
           if (!generationId || generationId !== activeGeneration.current) break;
+          setGenerating(null);
           getTextProjector().complete(
             generationId,
             payloadText(event.payload.text),
@@ -306,14 +323,16 @@ export function useChatSession({
           break;
         }
         case "assistant.generation_cancelled":
-        case "conversation.interrupted":
-          if (generationId) {
-            stopText(generationId);
-            stopAudio(generationId);
+        case "conversation.interrupted": {
+          const cancelled = generationId ?? activeGeneration.current;
+          if (cancelled) {
+            stopText(cancelled);
+            stopAudio(cancelled);
           }
           activeGeneration.current = null;
           setAvatarState("idle");
           break;
+        }
         case "system.error_raised": {
           const nested = event.payload.error;
           if (
@@ -468,6 +487,8 @@ export function useChatSession({
       stopAudio(previousGeneration);
     }
     activeGeneration.current = null;
+    latestReply.current = null;
+    setInterruptNotice("");
     dispatch({ type: "reset" });
     setMemories([]);
     playbackCoordinator.current?.resetSubtitles();
@@ -478,6 +499,7 @@ export function useChatSession({
   const {
     send,
     interruptActive,
+    interrupting,
     changeTtsProvider,
     refreshTtsProviders,
     resetAll,
@@ -503,6 +525,9 @@ export function useChatSession({
     onTtsSelected,
     onMemories: setMemories,
     onReset,
+    onInterruptResult: (generationId, notice) => {
+      if (latestReply.current === generationId) setInterruptNotice(notice);
+    },
   });
 
   const touch = useCallback(() => {
@@ -551,7 +576,13 @@ export function useChatSession({
     changeTtsProvider,
     refreshTtsProviders,
     send,
-    interruptActive,
+    interruptActive: () => interruptActive(playing),
+    canInterrupt:
+      connection === "connected" &&
+      !resetting &&
+      Boolean(generating || playing),
+    interrupting,
+    interruptNotice,
     resetAll,
     refreshMemories,
   };

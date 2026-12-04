@@ -1,4 +1,4 @@
-import { useCallback, useRef, type RefObject } from "react";
+import { useCallback, useRef, useState, type RefObject } from "react";
 
 import {
   getMemory,
@@ -31,6 +31,7 @@ interface ChatSessionCommandOptions {
   onTtsSelected: (providerId: string) => void;
   onMemories: (memories: MemoryItem[]) => void;
   onReset: () => void;
+  onInterruptResult: (generationId: string, notice: string) => void;
 }
 
 /**
@@ -59,6 +60,7 @@ export function useChatSessionCommands({
   onTtsSelected,
   onMemories,
   onReset,
+  onInterruptResult,
 }: ChatSessionCommandOptions) {
   const cancelActiveOutput = useCallback(() => {
     const generationId = activeGenerationRef.current;
@@ -113,17 +115,39 @@ export function useChatSessionCommands({
     ],
   );
 
-  const interruptActive = useCallback(async () => {
-    if (!sessionId) return;
-    cancelActiveOutput();
-    const pcId = getLivePcId();
-    if (pcId) stopLiveOutput();
+  const interruptInFlight = useRef(false);
+  const [interrupting, setInterrupting] = useState(false);
+  const interruptActive = async (wasPlaying: boolean) => {
+    const generationId = activeGenerationRef.current;
+    if (
+      !sessionId ||
+      !generationId ||
+      connection !== "connected" ||
+      interruptInFlight.current
+    )
+      return;
+    interruptInFlight.current = true;
+    setInterrupting(true);
+    setError(null);
     try {
-      await interrupt(sessionId, pcId ?? undefined);
+      cancelActiveOutput();
+      const pcId = getLivePcId();
+      if (pcId) stopLiveOutput();
+      const interrupted = await interrupt(sessionId, pcId ?? undefined);
+      onInterruptResult(
+        generationId,
+        interrupted || wasPlaying ? "已打断回复" : "回复已结束",
+      );
     } catch (error: unknown) {
-      setError(errorMessage(error, "打断失败"));
+      onInterruptResult(
+        generationId,
+        `打断失败：${errorMessage(error, "Runtime 未确认")}`,
+      );
+    } finally {
+      interruptInFlight.current = false;
+      setInterrupting(false);
     }
-  }, [cancelActiveOutput, getLivePcId, sessionId, setError, stopLiveOutput]);
+  };
 
   const changeTtsProvider = useCallback(
     async (providerId: string) => {
@@ -192,6 +216,7 @@ export function useChatSessionCommands({
   return {
     send,
     interruptActive,
+    interrupting,
     changeTtsProvider,
     refreshTtsProviders,
     resetAll,

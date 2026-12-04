@@ -503,26 +503,36 @@ function SkillsWorkspace({
               </div>
             </label>
             {!plugins.some((plugin) => plugin.plugin_id === "local.echo") ? (
-              <button
-                type="button"
-                disabled={busy !== null}
-                onClick={() =>
-                  void act("install-example", installExamplePlugin)
-                }
-              >
-                <ProductIcon name="plus" />
-                安装 Local Echo 测试插件
-              </button>
+              <details className="settings-advanced">
+                <summary data-settings-target="dev-plugin">开发测试</summary>
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() =>
+                    void act("install-example", installExamplePlugin)
+                  }
+                >
+                  <ProductIcon name="plus" />
+                  安装 Local Echo 测试插件
+                </button>
+              </details>
             ) : null}
           </section>
           {!plugins.length && !loading ? (
             <div className="extensions-empty">
               <strong>尚未安装插件</strong>
-              <p>从本地目录安装插件，或使用 Local Echo 检查运行环境。</p>
+              <p>可从本地目录安装插件。</p>
             </div>
           ) : (
             plugins.map((plugin) => (
-              <article className="extension-card" key={plugin.plugin_id}>
+              <article
+                className="extension-card"
+                data-settings-target={
+                  plugin.plugin_id === "local.echo" ? "dev-plugin" : undefined
+                }
+                tabIndex={-1}
+                key={plugin.plugin_id}
+              >
                 <header>
                   <div>
                     <h3>{plugin.name}</h3>

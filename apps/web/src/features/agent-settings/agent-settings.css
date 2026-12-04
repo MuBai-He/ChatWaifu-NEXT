@@ -53,10 +53,23 @@
   margin: 8px 0 0 8px;
 }
 
+.settings-shell[data-area="work"] .agent-settings {
+  padding: clamp(14px, 2vw, 24px);
+  border: 1px solid var(--settings-glass-border);
+  border-radius: 18px;
+  background: var(--settings-card);
+}
 .agent-harness-panel {
-  border-top: 1px solid var(--border-color, #aaa5);
-  margin-top: 1rem;
+  border-top: 1px solid var(--settings-line);
   padding-top: 1rem;
+}
+.agent-harness-panel > details {
+  padding: 4px 0;
+  border-top: 1px solid var(--settings-line);
+}
+.agent-harness-panel > details > summary {
+  min-height: 40px;
+  align-content: center;
 }
 .agent-harness-panel fieldset {
   display: grid;

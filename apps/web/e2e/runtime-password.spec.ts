@@ -92,21 +92,22 @@ test("configure, exchange, change and reconnect with a password", async ({
         : { items: [] };
     await route.fulfill({ json: body });
   });
+  await page.getByRole("searchbox", { name: "查找设置" }).fill("原文");
   await page
     .getByRole("navigation", { name: "设置分类" })
-    .getByRole("button", { name: /知识图谱/ })
+    .getByRole("link", { name: /打开个人资料/ })
     .click();
-  await page.getByRole("link", { name: "打开知识图谱 →" }).click();
   await expect(
-    page.getByRole("heading", { name: "知识地图", exact: true }),
+    page.getByRole("heading", { name: "资料与事项", level: 1 }),
   ).toBeVisible();
+  await page.getByRole("button", { name: "关系地图", exact: true }).click();
   await expect(
     page.getByRole("img", { name: /知识关系图，2 个节点/ }),
   ).toBeVisible();
   await page.getByText("关系列表（1）", { exact: true }).click();
   await expect(
     page.getByRole("button", {
-      name: "测试人物 → 测试项目 · 参与",
+      name: /查看关系：/,
       exact: true,
     }),
   ).toBeVisible();

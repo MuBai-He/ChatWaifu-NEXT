@@ -15,8 +15,10 @@ import { SettingsGroup, SettingsSectionIntro } from "./SettingsPrimitives";
 
 export function VoiceSettingsSection({
   context,
+  searchRequest,
 }: {
   context: Pick<CommonSettingsContext, "voice">;
+  searchRequest?: import("./settingsRegistry").SettingsSearchRequest;
 }) {
   const { voice } = context;
   const [registry, setRegistry] = useState<{
@@ -123,6 +125,7 @@ export function VoiceSettingsSection({
               !voice.sessionId || voice.ttsSwitching || configurationBusy
             }
             onChange={(event) => void changeProvider(event.target.value)}
+            data-settings-target="voice"
             aria-label="选择角色语音"
           >
             {choices.length ? (
@@ -211,6 +214,11 @@ export function VoiceSettingsSection({
         )}
       </SettingsGroup>
 
+      {searchRequest?.target === "test-voice" && !configurable && (
+        <p data-settings-target="test-voice" tabIndex={-1}>
+          当前音色没有单独的试听表单。可在对话中收听，或选择可配置的语音服务后保存并试听。
+        </p>
+      )}
       {configurable && (
         <TtsConfigurationPanel
           key={displayedProviderId}

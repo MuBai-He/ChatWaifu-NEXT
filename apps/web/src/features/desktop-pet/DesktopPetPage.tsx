@@ -20,6 +20,8 @@ import {
   shouldAutoOpenDesktopOnboarding,
 } from "../desktop-settings/desktopOnboarding";
 
+import { HomeRequestPreview, type HomeRequest } from "../settings/HomeRequest";
+
 const nativeVoiceLabels: Record<string, string> = {
   standby: "待命 · 你好宁宁",
   muted: "麦克风已静音",
@@ -74,11 +76,66 @@ export function DesktopPetPage() {
     endPushToTalk,
     toggleVoice,
     interruptActive,
+    canInterrupt,
+    interrupting,
+    interruptNotice,
     send,
   } = useChatSession({ playbackEnabled: true, nativeVoicePlaying });
   const [controlError, setControlError] = useState<string | null>(null);
   const [displaySettingsOpen, setDisplaySettingsOpen] = useState(false);
   const [draft, setDraft] = useState("");
+  const [homeRequest, setHomeRequest] = useState<HomeRequest | null>(() => {
+    if ("__TAURI_INTERNALS__" in window) return null;
+    try {
+      const raw = sessionStorage.getItem("cw2.preview.home-request");
+      const value: unknown = raw ? JSON.parse(raw) : null;
+      if (
+        value &&
+        typeof value === "object" &&
+        "sessionId" in value &&
+        typeof value.sessionId === "string" &&
+        "text" in value &&
+        typeof value.text === "string"
+      )
+        return { sessionId: value.sessionId, text: value.text };
+    } catch {
+      /* Browser session storage is optional. */
+    }
+    return null;
+  });
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      try {
+        sessionStorage.removeItem("cw2.preview.home-request");
+      } catch {
+        /* Storage unavailable. */
+      }
+      return;
+    }
+    let live = true;
+    let stop: (() => void) | undefined;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<HomeRequest>(
+          "review-home-request",
+          (e) => {
+            if (live) setHomeRequest(e.payload);
+          },
+          { target: { kind: "WebviewWindow", label: "avatar-overlay" } },
+        ),
+      )
+      .then((off) => {
+        if (live) stop = off;
+        else off();
+      })
+      .catch(() => {
+        if (live) setControlError("暂时无法接收家居请求");
+      });
+    return () => {
+      live = false;
+      stop?.();
+    };
+  }, []);
   const [sending, setSending] = useState(false);
   const dialogueRef = useRef<HTMLParagraphElement>(null);
   const subtitleGenerationRef = useRef<string | null>(null);
@@ -167,8 +224,15 @@ export function DesktopPetPage() {
     : character?.greeting || "";
   const displayDialogue = normalizeDesktopSubtitle(dialogue);
   const pending = latestAssistant?.pending ?? false;
+  const showDialogue =
+    preferences.showSubtitles && Boolean(displayDialogue || pending);
+  const noticeOutsideDialogue = showDialogue ? "" : interruptNotice;
+  const voiceConnecting =
+    !voiceConnected &&
+    (voiceCall.switching ||
+      ["requesting", "connecting", "reconnecting"].includes(voiceState));
   const canUseVoice = Boolean(
-    sessionId && connection === "connected" && !resetting,
+    sessionId && connection === "connected" && !resetting && !voiceConnecting,
   );
   const canSend = Boolean(
     sessionId && connection === "connected" && !resetting,
@@ -246,25 +310,33 @@ export function DesktopPetPage() {
     }
   };
 
-  const openControlCenter = useCallback(async (): Promise<boolean> => {
-    setControlError(null);
-    try {
-      if ("__TAURI_INTERNALS__" in window) {
-        const { invoke } = await import("@tauri-apps/api/core");
-        await invoke("show_control_center");
+  const openControlCenter = useCallback(
+    async (section: "overview" | "voice" = "overview"): Promise<boolean> => {
+      setControlError(null);
+      try {
+        if ("__TAURI_INTERNALS__" in window) {
+          const { invoke } = await import("@tauri-apps/api/core");
+          if (section === "overview") await invoke("show_control_center");
+          else await invoke("show_control_center", { section });
+          return true;
+        }
+        window.location.assign(
+          section === "voice"
+            ? "/desktop-settings?section=voice"
+            : "/desktop-settings",
+        );
         return true;
+      } catch (openError: unknown) {
+        const reason =
+          openError instanceof Error ? openError.message : String(openError);
+        setControlError(
+          reason ? `无法打开桌宠设置：${reason}` : "无法打开桌宠设置",
+        );
+        return false;
       }
-      window.location.assign("/desktop-settings");
-      return true;
-    } catch (openError: unknown) {
-      const reason =
-        openError instanceof Error ? openError.message : String(openError);
-      setControlError(
-        reason ? `无法打开桌宠设置：${reason}` : "无法打开桌宠设置",
-      );
-      return false;
-    }
-  }, []);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!shouldAutoOpenDesktopOnboarding(desktopHost)) return;
@@ -309,7 +381,7 @@ export function DesktopPetPage() {
         <canvas key={rendererKind} ref={canvasRef} />
       </button>
 
-      {preferences.showSubtitles && (displayDialogue || pending) ? (
+      {showDialogue ? (
         <section
           className="desktop-pet-dialogue"
           aria-live="polite"
@@ -320,6 +392,11 @@ export function DesktopPetPage() {
             {displayDialogue}
             {pending ? <i className="typing-caret" /> : null}
           </p>
+          {interruptNotice && (
+            <span role="status" className="desktop-pet-reply-status">
+              {interruptNotice}
+            </span>
+          )}
         </section>
       ) : null}
 
@@ -344,138 +421,201 @@ export function DesktopPetPage() {
         </fieldset>
       ) : null}
 
-      <form
-        className="desktop-pet-composer"
-        data-native-interactive="true"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void sendDraft();
-        }}
-      >
-        <input
-          type="text"
-          value={draft}
-          onChange={(event) => setDraft(event.currentTarget.value)}
-          placeholder={`和${character?.display_name ?? "绫地宁宁"}说点什么…`}
-          aria-label="桌宠文字消息"
-          autoComplete="off"
-          disabled={!canSend}
-        />
-        <button
-          type="submit"
-          aria-label="发送文字消息"
-          title="发送"
-          disabled={
-            !canSend ||
-            sending ||
-            !voiceCall.canSendDuringVoice ||
-            !draft.trim()
-          }
+      {homeRequest && homeRequest.sessionId === sessionId && (
+        <div className="desktop-home-request" data-native-interactive="true">
+          <HomeRequestPreview
+            text={homeRequest.text}
+            onCancel={() => setHomeRequest(null)}
+            disabled={!canSend || sending || !voiceCall.canSendDuringVoice}
+            onSend={async () => {
+              if (sending) return;
+              setSending(true);
+              try {
+                if (await send(homeRequest.text))
+                  setHomeRequest((current) =>
+                    current === homeRequest ? null : current,
+                  );
+              } finally {
+                setSending(false);
+              }
+            }}
+          />
+        </div>
+      )}
+      {homeRequest && sessionId && homeRequest.sessionId !== sessionId && (
+        <div
+          className="desktop-home-request home-request-preview"
+          role="status"
+          data-native-interactive="true"
         >
-          <ProductIcon name="send" />
-        </button>
-      </form>
-
-      <nav
-        className="desktop-pet-actions"
-        aria-label="桌宠操作"
-        data-native-interactive="true"
-      >
-        <button
-          type="button"
-          onClick={() => void openControlCenter()}
-          aria-label="打开控制中心"
-          title="打开控制中心"
-        >
-          <ProductIcon name="controlCenter" />
-        </button>
-        <button
-          className={displaySettingsOpen ? "active" : ""}
-          type="button"
-          onClick={() => setDisplaySettingsOpen((open) => !open)}
-          aria-label="桌宠显示设置"
-          aria-expanded={displaySettingsOpen}
-          title="字幕与状态显示"
-        >
-          <ProductIcon name="captions" />
-        </button>
-        {nativeVoice !== null ? (
-          <button
-            className={nativeVoicePlaying ? "voice active" : "voice ready"}
-            type="button"
-            onClick={() => void toggleNativeVoice()}
-            aria-label={
-              nativeVoice === "muted" ? "恢复语音唤醒" : "静音语音终端"
-            }
-            aria-pressed={nativeVoice === "muted"}
-            title={nativeVoiceLabels[nativeVoice] ?? "语音终端"}
-          >
-            <ProductIcon name="microphone" />
-            <span className="desktop-pet-voice-status" role="status">
-              {nativeVoiceLabels[nativeVoice] ?? "语音终端"}
-            </span>
+          对话已切换，请从当前会话重新选择家居设备。
+          <button type="button" onClick={() => setHomeRequest(null)}>
+            关闭
           </button>
-        ) : (
-          <>
+        </div>
+      )}
+      <div className="desktop-pet-input-row">
+        <form
+          className="desktop-pet-composer"
+          data-native-interactive="true"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void sendDraft();
+          }}
+        >
+          <input
+            type="text"
+            value={draft}
+            onChange={(event) => setDraft(event.currentTarget.value)}
+            placeholder={`和${character?.display_name ?? "绫地宁宁"}说点什么…`}
+            aria-label="桌宠文字消息"
+            autoComplete="off"
+            disabled={!canSend}
+          />
+          <button
+            type="submit"
+            aria-label="发送文字消息"
+            title="发送"
+            disabled={
+              !canSend ||
+              sending ||
+              !voiceCall.canSendDuringVoice ||
+              !draft.trim()
+            }
+          >
+            <ProductIcon name="send" />
+          </button>
+        </form>
+
+        <nav
+          className="desktop-pet-actions"
+          aria-label="桌宠操作"
+          data-native-interactive="true"
+        >
+          <button
+            type="button"
+            onClick={() => void openControlCenter()}
+            aria-label="所有设置"
+            title="所有设置"
+          >
+            <ProductIcon name="controlCenter" />
+          </button>
+          <button
+            className={displaySettingsOpen ? "active" : ""}
+            type="button"
+            onClick={() => setDisplaySettingsOpen((open) => !open)}
+            aria-label="桌宠显示设置"
+            aria-expanded={displaySettingsOpen}
+            title="字幕与状态显示"
+          >
+            <ProductIcon name="captions" />
+          </button>
+          {nativeVoice !== null ? (
             <button
-              className={
-                "voice " +
-                (voiceConnected
-                  ? "active"
-                  : voiceState === "unsupported"
-                    ? "unavailable"
-                    : "ready")
-              }
+              className={nativeVoicePlaying ? "voice active" : "voice ready"}
               type="button"
-              onClick={() => void toggleVoice()}
-              disabled={!canUseVoice}
+              onClick={() => void toggleNativeVoice()}
               aria-label={
-                voiceConnected
-                  ? "断开麦克风"
-                  : voiceState === "unsupported"
-                    ? "检查麦克风不可用原因"
-                    : "连接麦克风"
+                nativeVoice === "muted" ? "恢复语音唤醒" : "静音语音终端"
               }
-              aria-pressed={voiceConnected}
-              title={
-                voiceConnected
-                  ? "断开麦克风"
-                  : voiceState === "unsupported"
-                    ? "麦克风暂不可用，点击查看原因"
-                    : "连接麦克风"
-              }
+              aria-pressed={nativeVoice === "muted"}
+              title={nativeVoiceLabels[nativeVoice] ?? "语音终端"}
             >
               <ProductIcon name="microphone" />
+              <span className="desktop-pet-voice-status" role="status">
+                {nativeVoiceLabels[nativeVoice] ?? "语音终端"}
+              </span>
             </button>
-            <VoiceCallMenu
-              call={voiceCall}
-              disabled={!canUseVoice}
-              onSettings={() => void openControlCenter()}
-              onInterrupt={() => void interruptActive()}
-            />
-            {voiceConnected && voiceActivationMode === "push_to_talk" ? (
+          ) : (
+            <>
               <button
-                className={voiceTransmitting ? "active transmitting" : ""}
+                className={
+                  "voice " +
+                  (voiceConnected
+                    ? "active"
+                    : voiceState === "unsupported"
+                      ? "unavailable"
+                      : "ready")
+                }
                 type="button"
-                onPointerDown={(event) => {
-                  event.currentTarget.setPointerCapture?.(event.pointerId);
-                  beginDesktopPushToTalk();
-                }}
-                onPointerUp={endDesktopPushToTalk}
-                onPointerCancel={endDesktopPushToTalk}
-                onBlur={endDesktopPushToTalk}
-                aria-label="按住说话"
-                aria-pressed={voiceTransmitting}
-                title="按住说话"
+                onClick={() => void toggleVoice()}
+                disabled={!canUseVoice}
+                aria-label={
+                  voiceConnected
+                    ? "挂断"
+                    : voiceConnecting
+                      ? "正在连接语音…"
+                      : voiceState === "unsupported"
+                        ? "检查麦克风不可用原因"
+                        : "开始语音"
+                }
+                aria-pressed={voiceConnected}
+                title={
+                  voiceConnected
+                    ? "挂断"
+                    : voiceConnecting
+                      ? "正在连接语音…"
+                      : voiceState === "unsupported"
+                        ? "麦克风暂不可用，点击查看原因"
+                        : "开始语音"
+                }
               >
-                <ProductIcon name="pushToTalk" />
+                <ProductIcon name="microphone" />
               </button>
-            ) : null}
-          </>
-        )}
-      </nav>
+              {(canInterrupt || interrupting) && (
+                <button
+                  type="button"
+                  className="desktop-reply-interrupt"
+                  disabled={interrupting}
+                  aria-label={interrupting ? "正在打断…" : "打断回复"}
+                  title="打断回复"
+                  onClick={(event) => {
+                    if (document.activeElement === event.currentTarget)
+                      event.currentTarget.parentElement
+                        ?.querySelector<HTMLButtonElement>("button.voice")
+                        ?.focus();
+                    void interruptActive();
+                  }}
+                >
+                  <ProductIcon name="stop" />
+                </button>
+              )}
+              <VoiceCallMenu
+                call={voiceCall}
+                disabled={!canUseVoice}
+                onSettings={() => void openControlCenter("voice")}
+              />
+              {voiceConnected &&
+              !voiceCall.muted &&
+              voiceActivationMode === "push_to_talk" ? (
+                <button
+                  className={voiceTransmitting ? "active transmitting" : ""}
+                  type="button"
+                  onPointerDown={(event) => {
+                    event.currentTarget.setPointerCapture?.(event.pointerId);
+                    beginDesktopPushToTalk();
+                  }}
+                  onPointerUp={endDesktopPushToTalk}
+                  onPointerCancel={endDesktopPushToTalk}
+                  onBlur={endDesktopPushToTalk}
+                  aria-label="按住说话"
+                  aria-pressed={voiceTransmitting}
+                  title="按住说话"
+                >
+                  <ProductIcon name="pushToTalk" />
+                </button>
+              ) : null}
+            </>
+          )}
+        </nav>
+      </div>
 
-      {avatarWarning || error || preferenceError || controlError ? (
+      {avatarWarning ||
+      error ||
+      preferenceError ||
+      controlError ||
+      noticeOutsideDialogue ||
+      voiceConnecting ? (
         <p
           className="desktop-pet-notice"
           role="status"
@@ -484,6 +624,8 @@ export function DesktopPetPage() {
           {controlError ??
             preferenceError ??
             error ??
+            (noticeOutsideDialogue ||
+              (voiceConnecting ? "正在连接语音…" : null)) ??
             avatarWarning ??
             "Live2D 未就绪，已使用安全回退。"}
         </p>

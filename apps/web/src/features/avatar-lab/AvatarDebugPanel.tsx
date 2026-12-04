@@ -1,10 +1,6 @@
 import type { AvatarCue } from "@chatwaifu/protocol";
 
-import type { RendererKind } from "./useAvatarLab";
-
 interface AvatarDebugPanelProps {
-  rendererKind: RendererKind;
-  onRendererChange: (kind: RendererKind) => void;
   onCue: (
     kind: AvatarCue["kind"],
     name: string,
@@ -30,31 +26,13 @@ const CUES: Array<{ kind: AvatarCue["kind"]; name: string }> = [
   { kind: "gaze", name: "pointer" },
 ];
 
-export function AvatarDebugPanel({
-  rendererKind,
-  onRendererChange,
-  onCue,
-  onReset,
-}: AvatarDebugPanelProps) {
+export function AvatarDebugPanel({ onCue, onReset }: AvatarDebugPanelProps) {
   return (
     <section className="lab-panel debug-panel">
       <div className="panel-heading">
         <div>
-          <p className="panel-kicker">Semantic input</p>
-          <h2>Cue console</h2>
+          <h2>动作测试</h2>
         </div>
-        <label>
-          Renderer
-          <select
-            value={rendererKind}
-            onChange={(event) =>
-              onRendererChange(event.target.value as RendererKind)
-            }
-          >
-            <option value="fake">Fake / CI</option>
-            <option value="live2d">Official Live2D bridge</option>
-          </select>
-        </label>
       </div>
       <div className="cue-grid">
         {CUES.map((cue) => (
@@ -75,7 +53,7 @@ export function AvatarDebugPanel({
         <button
           type="button"
           className="cue-button cue-override"
-          aria-label="interrupt"
+          aria-label="中断实验动作"
           onClick={() =>
             onCue("override", "interrupt", {
               priority: 100,
@@ -83,16 +61,14 @@ export function AvatarDebugPanel({
             })
           }
         >
-          <small>override</small>
-          interrupt
+          中断实验动作
         </button>
         <button
           type="button"
           className="cue-button cue-reset"
           onClick={onReset}
         >
-          <small>scheduler</small>
-          reset
+          重置动作调度器
         </button>
       </div>
     </section>

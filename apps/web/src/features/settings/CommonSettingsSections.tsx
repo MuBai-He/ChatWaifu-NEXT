@@ -1,4 +1,7 @@
+import { CalendarTargets } from "../settings/CalendarTargets";
+import type { SettingsSearchRequest } from "./settingsRegistry";
 import { useState } from "react";
+import { AgentDevelopmentPanel } from "../agent-settings/AgentDevelopmentPanel";
 import { MemoryControlCenter } from "../chat/MemoryControlCenter";
 import { SkillsControlCenter } from "../chat/SkillsControlCenter";
 import { SkillConfirmationPrompt } from "../chat/SkillConfirmationPrompt";
@@ -16,9 +19,14 @@ import { SettingsTabs } from "./SettingsTabs";
 import { SettingsGroup, SettingsSectionIntro } from "./SettingsPrimitives";
 import type { CommonSettingsContext } from "./SettingsRuntimeContext";
 
-type Props = { context: CommonSettingsContext; active?: boolean };
+type Props = {
+  context: CommonSettingsContext;
+  active?: boolean;
+  daily?: boolean;
+  searchRequest?: import("./settingsRegistry").SettingsSearchRequest;
+};
 
-export function MemorySettingsSection({ context }: Props) {
+export function MemorySettingsSection({ context, active }: Props) {
   return (
     <>
       <SettingsSectionIntro
@@ -32,6 +40,9 @@ export function MemorySettingsSection({ context }: Props) {
       >
         <MemoryControlCenter
           sessionId={context.sessionId}
+          key={context.sessionId ?? "pending"}
+          embedded
+          active={active}
           onChanged={context.data.refreshMemories}
         />
       </SettingsGroup>
@@ -39,8 +50,24 @@ export function MemorySettingsSection({ context }: Props) {
   );
 }
 
-export function ExtensionsSettingsSection({ context, active = true }: Props) {
-  const [tab, setTab] = useState<"skills" | "plugins" | "mcp">("skills");
+export function ExtensionsSettingsSection({
+  context,
+  active = true,
+  searchRequest,
+}: Props) {
+  const [tab, setTab] = useState<"skills" | "plugins" | "mcp" | "development">(
+    "skills",
+  );
+  const [lastRequest, setLastRequest] = useState<
+    SettingsSearchRequest | undefined
+  >(undefined);
+  if (lastRequest !== searchRequest) {
+    setLastRequest(searchRequest);
+    if (searchRequest?.target === "candidates") setTab("development");
+    if (searchRequest?.target === "dev-plugin") setTab("plugins");
+  }
+  const [developmentVisited, setDevelopmentVisited] = useState(false);
+  if (tab === "development" && !developmentVisited) setDevelopmentVisited(true);
   const [mcpVisited, setMcpVisited] = useState(false);
   return (
     <section className="extensions-settings">
@@ -49,7 +76,7 @@ export function ExtensionsSettingsSection({ context, active = true }: Props) {
         <div>
           <h2>让角色拥有更多能力</h2>
           <p>
-            查看 Skills、安装插件或连接 MCP 服务。工具授权在“能力与任务”中管理。
+            查看 Skills、安装插件或连接 MCP 服务。可用范围在“工具与授权”中查看。
           </p>
         </div>
       </div>
@@ -60,6 +87,7 @@ export function ExtensionsSettingsSection({ context, active = true }: Props) {
           { id: "skills", label: "Skills" },
           { id: "plugins", label: "插件" },
           { id: "mcp", label: "MCP" },
+          { id: "development", label: "候选功能审批" },
         ]}
         selected={tab}
         onSelect={(id) => {
@@ -69,17 +97,29 @@ export function ExtensionsSettingsSection({ context, active = true }: Props) {
       />
       <div
         role="tabpanel"
-        id={`extensions-content-${tab === "mcp" ? "skills" : tab}`}
-        aria-labelledby={`extensions-tab-${tab === "mcp" ? "skills" : tab}`}
-        hidden={tab === "mcp"}
+        id={`extensions-content-${tab === "plugins" ? "plugins" : "skills"}`}
+        aria-labelledby={`extensions-tab-${tab === "plugins" ? "plugins" : "skills"}`}
+        hidden={tab !== "skills" && tab !== "plugins"}
       >
         <SkillsControlCenter
           sessionId={context.sessionId}
           presentation="embedded"
-          view={tab === "mcp" ? "skills" : tab}
-          active={active && tab !== "mcp"}
+          view={tab === "plugins" ? "plugins" : "skills"}
+          active={active && (tab === "skills" || tab === "plugins")}
         />
       </div>
+      {developmentVisited && context.sessionId && (
+        <div
+          hidden={tab !== "development"}
+          data-settings-target="candidates"
+          tabIndex={-1}
+          id="extensions-content-development"
+          aria-labelledby="extensions-tab-development"
+          role="tabpanel"
+        >
+          <AgentDevelopmentPanel sessionId={context.sessionId} />
+        </div>
+      )}
       {mcpVisited ? (
         <div
           role="tabpanel"
@@ -98,31 +138,56 @@ export function ExtensionsSettingsSection({ context, active = true }: Props) {
   );
 }
 
-export function ScheduleSettingsSection({ context, active = true }: Props) {
+export function ScheduleSettingsSection({
+  context,
+  active = true,
+  daily = false,
+}: Props) {
   const [notice, setNotice] = useState("");
   return (
     <div className="personal-assistant-settings">
+      {!daily && <CalendarTargets ready={Boolean(context.sessionId)} />}
       <SettingsSectionIntro
         icon="companion"
-        title="日程与提醒"
-        description="统一查看日历、提醒和计划任务；设备上的执行状态也会显示在这里。"
+        title={daily ? "日程与提醒" : "日历账户与提醒设备"}
+        description={
+          daily
+            ? "查看安排和计划提醒，核对原账户中的事项。"
+            : "选择日历来源、默认写入位置和接收提醒的设备。"
+        }
       />
       {context.sessionId ? (
         <>
-          <AgendaOverview sessionId={context.sessionId} active={active} />
-          <OrganizerPanel sessionId={context.sessionId} active={active} />
-          <SettingsGroup
-            title="Google 日历与任务"
-            description="管理当前 Runtime 已连接的账号；首次授权和权限升级请从桌面设置完成。"
-          >
-            <PersonalCalendarPanel
+          <div hidden={!daily}>
+            <AgendaOverview
               sessionId={context.sessionId}
-              onUpgrade={() =>
-                setNotice("请在桌面应用的“日程与提醒”中升级 Google 账号权限。")
-              }
+              active={active && daily}
             />
-            {notice && <p role="status">{notice}</p>}
-          </SettingsGroup>
+          </div>
+          <div data-calendar-provider="apple" tabIndex={-1}>
+            <OrganizerPanel
+              sessionId={context.sessionId}
+              active={active}
+              mode={daily ? "daily" : "settings"}
+            />
+          </div>
+          <div data-calendar-provider="google" tabIndex={-1}>
+            <SettingsGroup
+              title="Google 日历与任务"
+              description="管理当前 Runtime 已连接的账号；首次授权和权限升级请从桌面设置完成。"
+            >
+              <PersonalCalendarPanel
+                mode={daily ? "daily" : "settings"}
+                sessionId={context.sessionId}
+                onUpgrade={() =>
+                  setNotice(
+                    "请在桌面应用的“日程与提醒”中升级 Google 账号权限。",
+                  )
+                }
+              />
+              {notice && <p role="status">{notice}</p>}
+            </SettingsGroup>
+          </div>
         </>
       ) : (
         <p role="status">连接后可查看当前参与者的日程。</p>

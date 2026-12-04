@@ -299,12 +299,16 @@ describe("QQChannelPanel", () => {
       await screen.findByText("QQ 连接正常");
       fireEvent.click(
         action === "disconnect"
-          ? screen.getByRole("button", { name: "断开 QQ 连接" })
+          ? screen.getByRole("button", { name: "解除 QQ 绑定" })
           : screen.getByRole("switch", {
               name:
                 action === "toggle" ? "启用 QQ 连接" : "允许角色发送表情图片",
             }),
       );
+      if (action === "disconnect")
+        fireEvent.click(
+          screen.getByRole("button", { name: "确认解除 QQ 绑定" }),
+        );
       const mutationSignal =
         action === "disconnect"
           ? vi.mocked(runtimeClient.deleteChannelConnection).mock.calls[0]?.[1]
@@ -573,7 +577,11 @@ describe("QQChannelPanel", () => {
       ),
     );
     expect(await screen.findByText("QQ 连接正常")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "断开 QQ 连接" }));
+    fireEvent.click(screen.getByRole("button", { name: "解除 QQ 绑定" }));
+    fireEvent.click(screen.getByRole("button", { name: "保留绑定" }));
+    expect(runtimeClient.deleteChannelConnection).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "解除 QQ 绑定" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认解除 QQ 绑定" }));
     expect(
       await screen.findByRole("button", { name: "设置 QQ 连接" }),
     ).toBeTruthy();
@@ -710,7 +718,7 @@ describe("QQChannelPanel", () => {
         .disabled,
     ).toBe(true);
     expect(
-      screen.getByRole<HTMLButtonElement>("button", { name: "断开 QQ 连接" })
+      screen.getByRole<HTMLButtonElement>("button", { name: "解除 QQ 绑定" })
         .disabled,
     ).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "刷新 QQ 连接状态" }));

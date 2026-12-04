@@ -142,7 +142,9 @@ export function InteractionDiagnosticsPanel({
       open={open}
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
-      <summary>高级诊断：单次互动</summary>
+      <summary data-settings-target="interaction-log">
+        高级诊断：单次互动
+      </summary>
       {open ? (
         <div>
           <p>

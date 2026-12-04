@@ -350,7 +350,7 @@ function TtsConfigurationEditor({
             ))
         : null}
 
-      <footer>
+      <footer data-settings-target="test-voice" tabIndex={-1}>
         <span role={notice ? "status" : undefined} data-tone={notice?.tone}>
           {notice?.text}
         </span>
@@ -360,7 +360,7 @@ function TtsConfigurationEditor({
             disabled={Boolean(busy) || !configuration}
             onClick={() => void test()}
           >
-            {busy === "test" ? "测试中…" : "保存并测试"}
+            {busy === "test" ? "测试中…" : "保存并试听"}
           </button>
           <button
             type="button"

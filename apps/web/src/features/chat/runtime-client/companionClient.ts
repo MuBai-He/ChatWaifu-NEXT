@@ -6,17 +6,24 @@ import {
   type CompanionStatus,
   type ResourceStatus,
 } from "./contracts";
+import type { RuntimeRequestContext } from "../runtimeEndpoint";
 import { requestRuntime } from "./http";
 
-export async function getCompanionStatus(): Promise<CompanionStatus> {
-  return requestRuntime("/v1/companion/status", companionStatusSchema);
+export async function getCompanionStatus(
+  expectedContext?: RuntimeRequestContext,
+): Promise<CompanionStatus> {
+  return requestRuntime("/v1/companion/status", companionStatusSchema, {
+    expectedContext,
+  });
 }
 
 export async function updateCompanionSettings(
   settings: Omit<CompanionSettings, "schema_version" | "updated_at">,
+  expectedContext?: RuntimeRequestContext,
 ): Promise<CompanionSettings> {
   return requestRuntime("/v1/companion/settings", companionSettingsSchema, {
     method: "PUT",
+    expectedContext,
     body: JSON.stringify(settings),
   });
 }

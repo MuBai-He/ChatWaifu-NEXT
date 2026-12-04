@@ -60,8 +60,19 @@ const localTime = (ms: number | null) =>
 const timestamp = (text: string) => (text ? new Date(text).getTime() : null);
 type Conflict = z.infer<typeof conflictsSchema>["items"][number];
 
-export function KnowledgePage() {
-  const embedded = new URLSearchParams(location.search).get("embedded") === "1";
+export function KnowledgePage({
+  active = true,
+  workspace = false,
+  requestedTab,
+  workspaceSessionId,
+}: {
+  active?: boolean;
+  workspace?: boolean;
+  requestedTab?: string | null;
+  workspaceSessionId?: string | null;
+} = {}) {
+  const embedded =
+    !workspace && new URLSearchParams(location.search).get("embedded") === "1";
   const [client, setClient] = useState<KnowledgeClient | null>(null);
   const [graph, setGraph] = useState(emptyGraph);
   const [status, setStatus] = useState<z.infer<typeof statusSchema> | null>(
@@ -80,6 +91,15 @@ export function KnowledgePage() {
       ? requested
       : "records";
   });
+  const [lastTarget, setLastTarget] = useState(requestedTab);
+  if (lastTarget !== requestedTab) {
+    setLastTarget(requestedTab);
+    if (
+      requestedTab &&
+      ["map", "records", "ask", "conflicts"].includes(requestedTab)
+    )
+      setTab(requestedTab);
+  }
   const [recordKind, setRecordKind] = useState("");
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -120,6 +140,7 @@ export function KnowledgePage() {
   useEffect(() => {
     const controller = new AbortController();
     const initialize = async () => {
+      if (workspace && !workspaceSessionId) return;
       device.current =
         localStorage.getItem("cw2.knowledge.device") || crypto.randomUUID();
       localStorage.setItem("cw2.knowledge.device", device.current);
@@ -131,9 +152,10 @@ export function KnowledgePage() {
           throw new Error(
             "知识地图仅用于本人私有会话，请先在聊天页切换会话。 ",
           );
-        session = (
-          await bootstrapRuntimeSession(localStorage, controller.signal)
-        ).sessionId;
+        session = workspace
+          ? (workspaceSessionId ?? null)
+          : (await bootstrapRuntimeSession(localStorage, controller.signal))
+              .sessionId;
       }
       if (!controller.signal.aborted && session)
         setClient(new KnowledgeClient(session, embedded, controller.signal));
@@ -143,7 +165,7 @@ export function KnowledgePage() {
         setError(e instanceof Error ? e.message : "连接未完成");
     });
     return () => controller.abort();
-  }, [embedded]);
+  }, [embedded, workspace, workspaceSessionId]);
 
   const refresh = useCallback(
     async (background = false) => {
@@ -240,7 +262,7 @@ export function KnowledgePage() {
   }, [refresh, client]);
 
   useEffect(() => {
-    if (!client) return;
+    if (!client || !active) return;
     const timer = setInterval(() => {
       if (document.hidden || busy) return;
       void refresh(true).catch((e: unknown) => {
@@ -249,7 +271,7 @@ export function KnowledgePage() {
       });
     }, 30_000);
     return () => clearInterval(timer);
-  }, [client, refresh, busy]);
+  }, [client, refresh, busy, active]);
 
   async function run(action: () => Promise<void>) {
     if (activeOperation.current) return;
@@ -466,57 +488,68 @@ export function KnowledgePage() {
     await refresh();
   }
 
+  const Container = workspace ? "section" : "main";
   return (
-    <main className="knowledge-page">
-      <header className={`km-header${embedded ? " km-header-embedded" : ""}`}>
-        <div>
-          <span className="km-eyebrow">宁宁 · 个人资料</span>
-          <h1>个人资料</h1>
-          <p>把人物、项目与约定连起来，每个结论都能回到原文。</p>
-        </div>
-        {!embedded && <a href="/settings/knowledge">返回设置</a>}
-      </header>
-      <details className="km-sync">
-        <summary>
-          同步与处理状态{status?.index.failed ? " · 需要重试" : ""}
-        </summary>
-        <div className="km-status">
-          <span>
-            已同步 <strong>{status?.records ?? "—"}</strong> 条
-          </span>
-          <span>
-            索引完成{" "}
-            <strong>
-              {status?.indexed_records ?? status?.index.done ?? 0}
-            </strong>
-          </span>
-          <span>
-            处理中{" "}
-            <strong>
-              {(status?.index.pending ?? 0) + (status?.index.leased ?? 0)}
-            </strong>
-          </span>
-          {!!status?.index.failed && (
-            <button
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  if (!client) return;
-                  await client.request("/index/retry", ok, {
-                    session_id: client.session,
-                  });
-                  await refresh();
-                })
-              }
-            >
-              重试失败批次 ({status.index.failed})
-            </button>
+    <Container
+      className="knowledge-page"
+      data-workspace={workspace || undefined}
+    >
+      <div className="km-overview">
+        <header className={`km-header${embedded ? " km-header-embedded" : ""}`}>
+          <div>
+            {!workspace && <span className="km-eyebrow">宁宁 · 个人资料</span>}
+            {workspace ? <h2>个人资料</h2> : <h1>个人资料</h1>}
+            <p>把人物、项目与约定连起来，每个结论都能回到原文。</p>
+          </div>
+          {!embedded && location.pathname === "/knowledge" && (
+            <a href="/settings/knowledge">返回设置</a>
           )}
-          <button disabled={busy || !client} onClick={() => void run(refresh)}>
-            刷新
-          </button>
-        </div>
-      </details>
+        </header>
+        <details className="km-sync">
+          <summary>
+            同步与处理状态{status?.index.failed ? " · 需要重试" : ""}
+          </summary>
+          <div className="km-status">
+            <span>
+              已同步 <strong>{status?.records ?? "—"}</strong> 条
+            </span>
+            <span>
+              索引完成{" "}
+              <strong>
+                {status?.indexed_records ?? status?.index.done ?? 0}
+              </strong>
+            </span>
+            <span>
+              处理中{" "}
+              <strong>
+                {(status?.index.pending ?? 0) + (status?.index.leased ?? 0)}
+              </strong>
+            </span>
+            {!!status?.index.failed && (
+              <button
+                disabled={busy}
+                onClick={() =>
+                  void run(async () => {
+                    if (!client) return;
+                    await client.request("/index/retry", ok, {
+                      session_id: client.session,
+                    });
+                    await refresh();
+                  })
+                }
+              >
+                重试失败批次 ({status.index.failed})
+              </button>
+            )}
+            <button
+              disabled={busy || !client}
+              onClick={() => void run(refresh)}
+            >
+              刷新
+            </button>
+          </div>
+        </details>
+      </div>
       {error && (
         <div className="km-alert" role="alert">
           {error}{" "}
@@ -973,8 +1006,9 @@ export function KnowledgePage() {
           ))}
         </section>
       )}
-      {(node || edge || source || draft || record) && (
+      {active && (node || edge || source || draft || record) && (
         <KnowledgeDetail
+          workspace={workspace}
           onClose={closeDetail}
           footer={
             source ? null : draft ? (
@@ -1297,6 +1331,6 @@ export function KnowledgePage() {
             )}
         </KnowledgeDetail>
       )}
-    </main>
+    </Container>
   );
 }

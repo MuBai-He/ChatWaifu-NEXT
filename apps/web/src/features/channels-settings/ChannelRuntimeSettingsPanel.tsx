@@ -257,6 +257,8 @@ function ChannelRuntimeSettingsContent({
     <section
       className="channels-settings-card channel-runtime-settings"
       aria-label="交流与权限"
+      data-settings-target="audience"
+      tabIndex={-1}
     >
       <header className="channel-settings-section-heading">
         <h2>交流与权限</h2>

@@ -1,0 +1,46 @@
+.home-request-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  color: #f7f1f7;
+  background: #332839;
+}
+.home-request-preview span {
+  flex: 1 1 140px;
+  overflow-wrap: anywhere;
+}
+.home-request-preview button,
+.home-conversation-actions button {
+  min-height: 40px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  color: inherit;
+  background: #59415d;
+  border: 1px solid #866c89;
+}
+.desktop-home-request {
+  position: absolute;
+  z-index: 5;
+  bottom: 20%;
+  left: 12px;
+  right: 12px;
+  pointer-events: auto;
+}
+.home-conversation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px;
+  margin: 8px 0 16px;
+}
+.home-conversation-actions label {
+  display: grid;
+  gap: 4px;
+}
+.home-device-details > details > summary {
+  cursor: pointer;
+  min-height: 40px;
+}

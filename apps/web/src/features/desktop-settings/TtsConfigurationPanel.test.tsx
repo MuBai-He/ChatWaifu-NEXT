@@ -247,7 +247,7 @@ describe("TtsConfigurationPanel", () => {
       />,
     );
     await screen.findByLabelText("Access Token");
-    fireEvent.click(screen.getByRole("button", { name: "保存并测试" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存并试听" }));
     await waitFor(() =>
       expect(runtimeClient.updateTtsConfiguration).toHaveBeenCalled(),
     );

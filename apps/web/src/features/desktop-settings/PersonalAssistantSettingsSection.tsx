@@ -1,3 +1,4 @@
+import { CalendarTargets } from "../settings/CalendarTargets";
 import { OrganizerPanel } from "../personal-assistant/OrganizerPanel";
 import { AgendaOverview } from "../personal-assistant/AgendaOverview";
 import { useEffect, useRef, useState } from "react";
@@ -48,9 +49,11 @@ async function cancelFlow(flow: Flow) {
 export function PersonalAssistantSettingsSection({
   context,
   active: panelActive = true,
+  daily = false,
 }: {
   context: DesktopSettingsContext;
   active?: boolean;
+  daily?: boolean;
 }) {
   const [status, setStatus] = useState<Status | null>(null);
   const [message, setMessage] = useState("");
@@ -266,16 +269,19 @@ export function PersonalAssistantSettingsSection({
     <div className="personal-assistant-settings">
       <SettingsSectionIntro
         icon="companion"
-        title="个人助理"
+        title={daily ? "日程与提醒" : "日历账户与提醒设备"}
         description="在原账户管理日程与待办，桌宠负责到期提醒。"
       />
+      {!daily && <CalendarTargets ready={Boolean(context.sessionId)} />}
       <SettingsGroup title="账户、日程与提醒" description={description}>
         {sessionId && (
-          <AgendaOverview
-            key={`agenda:${sessionId}`}
-            sessionId={sessionId}
-            active={panelActive}
-          />
+          <div hidden={!daily}>
+            <AgendaOverview
+              key={`agenda:${sessionId}`}
+              sessionId={sessionId}
+              active={panelActive && daily}
+            />
+          </div>
         )}
         {statusError && (
           <button
@@ -285,9 +291,14 @@ export function PersonalAssistantSettingsSection({
             重新读取状态
           </button>
         )}
-        <details className="assistant-settings-details">
-          <summary>Google 账户与来源设置</summary>
-          <div className="desktop-settings-connection-row">
+        <details
+          data-calendar-provider="google"
+          className="assistant-settings-details"
+        >
+          <summary>
+            {daily ? "Google 日历与待办" : "Google 账户与来源设置"}
+          </summary>
+          <div hidden={daily} className="desktop-settings-connection-row">
             <span>
               <strong>Google 账号</strong>
               <small>使用系统浏览器登录，凭据由服务器保存。</small>
@@ -320,16 +331,23 @@ export function PersonalAssistantSettingsSection({
           {message && <p role="status">{message}</p>}
           {status?.state === "ready" && !statusError && sessionId && (
             <PersonalCalendarPanel
+              mode={daily ? "daily" : "settings"}
               key={`${sessionId}:${accountRevision}`}
               sessionId={sessionId}
               onUpgrade={(accountId) => void connect(accountId)}
             />
           )}
         </details>
-        <details className="assistant-settings-details">
-          <summary>Apple 设备与桌宠闹钟</summary>
+        <details
+          data-calendar-provider="apple"
+          className="assistant-settings-details"
+        >
+          <summary>
+            {daily ? "计划提醒与 Apple 事项" : "Apple 设备与桌宠闹钟"}
+          </summary>
           {sessionId ? (
             <OrganizerPanel
+              mode={daily ? "daily" : "settings"}
               key={sessionId}
               sessionId={sessionId}
               active={panelActive}

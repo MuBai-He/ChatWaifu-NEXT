@@ -22,8 +22,15 @@ import { useChatAvatar } from "../chat/useChatAvatar";
  * sockets, create an AudioContext, or request microphone access. The overlay
  * remains the sole media owner.
  */
-export function useSettingsRuntime() {
-  const avatar = useChatAvatar();
+export function useSettingsRuntime({
+  previewAvatar = false,
+  visible = true,
+}: { previewAvatar?: boolean; visible?: boolean } = {}) {
+  const showing = useRef(visible);
+  useEffect(() => {
+    showing.current = visible;
+  }, [visible]);
+  const avatar = useChatAvatar(previewAvatar);
   const reconnectRef = useRef<() => void>(() => {});
   const activeRead = useRef<AbortController | null>(null);
   const [health, setHealth] = useState<RuntimeHealth | null>(null);
@@ -108,7 +115,7 @@ export function useSettingsRuntime() {
           // Only one health read at a time; all reads belong to this boot.
           let refreshing = false;
           timer = window.setInterval(() => {
-            if (refreshing || signal.aborted) return;
+            if (!showing.current || refreshing || signal.aborted) return;
             refreshing = true;
             void getHealth(signal)
               .then((snapshot) => {

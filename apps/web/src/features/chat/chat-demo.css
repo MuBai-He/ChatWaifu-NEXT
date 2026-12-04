@@ -1551,8 +1551,15 @@
   object-fit: contain;
 }
 
-.vn-runtime {
+.vn-session-tools {
   display: flex;
+  align-items: center;
+  gap: 6px;
+  pointer-events: auto;
+}
+.vn-session-tools > button,
+.vn-runtime {
+  display: inline-flex;
   gap: 8px;
   align-items: center;
   padding: 7px 11px;
@@ -1560,7 +1567,10 @@
   border-radius: 999px;
   color: rgb(255 246 252 / 72%);
   background: rgb(25 15 33 / 38%);
-  font: 0.58rem var(--mono);
+  min-height: 34px;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.4;
   backdrop-filter: blur(14px);
 }
 
@@ -1576,10 +1586,20 @@
   box-shadow: 0 0 10px rgb(124 229 173 / 72%);
 }
 
-.vn-runtime small {
-  padding-left: 8px;
-  border-left: 1px solid rgb(255 255 255 / 15%);
-  color: rgb(255 246 252 / 42%);
+.vn-session-tools > button {
+  cursor: pointer;
+}
+.vn-session-tools > button:hover {
+  background: rgb(89 56 88 / 85%);
+}
+.vn-session-tools > button:focus-visible {
+  outline: 2px solid #efb1d3;
+  outline-offset: 2px;
+}
+.vn-session-tools svg {
+  width: 15px;
+  height: 15px;
+  color: #efb1d3;
 }
 
 .vn-character-title {
@@ -1868,6 +1888,21 @@
   padding-bottom: 20px;
   overflow-y: auto;
   overscroll-behavior: contain;
+  color-scheme: dark;
+  scrollbar-width: thin;
+  scrollbar-color: rgb(239 177 211 / 40%) transparent;
+}
+
+@media (min-width: 901px) and (min-height: 640px) {
+  .vn-settings-panel {
+    width: clamp(320px, 27vw, 420px);
+    max-height: calc(100dvh - 340px);
+  }
+}
+@media (pointer: coarse) {
+  .vn-session-tools > button {
+    min-height: 44px;
+  }
 }
 
 .vn-settings-panel > label {
@@ -2225,6 +2260,50 @@
   }
 }
 
+@media (min-width: 901px) {
+  .vn-dialogue-actions > button,
+  .vn-dialogue-actions .voice-call-menu summary,
+  .vn-dialogue-actions .voice-call-menu > button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    min-height: 40px;
+    padding: 8px 12px;
+    font-size: 13px;
+  }
+  .vn-dialogue-actions .vn-voice-button {
+    border-color: rgb(239 177 211 / 40%);
+    background: rgb(154 74 125 / 32%);
+    color: #fff5fc;
+  }
+  .vn-dialogue-actions .voice-call-menu-options,
+  .vn-dialogue-actions .voice-call-menu-status {
+    inset-inline: auto 0;
+  }
+}
+
+.vn-dialogue-actions .voice-call-menu summary {
+  border: 1px solid rgb(255 235 247 / 18%);
+  border-radius: 3px 10px;
+  background: rgb(255 255 255 / 5%);
+  color: #f3e1ee;
+}
+.vn-dialogue-actions .voice-call-menu-options {
+  box-shadow: 0 12px 32px rgb(16 10 24 / 40%);
+}
+.vn-dialogue-actions .voice-call-menu-options button {
+  display: grid;
+  justify-content: stretch;
+  gap: 2px;
+  padding: 8px 10px;
+  border-color: transparent;
+  border-radius: 7px;
+  background: transparent;
+}
+.vn-dialogue-actions .voice-call-menu-options button:hover:not(:disabled) {
+  background: rgb(239 177 211 / 12%);
+}
 @media (max-width: 900px) {
   .vn-topbar {
     top: 16px;
@@ -2232,7 +2311,6 @@
     left: 16px;
   }
 
-  .vn-runtime small,
   .vn-character-title span {
     display: none;
   }
@@ -2310,7 +2388,6 @@
   }
 
   .vn-brand small,
-  .vn-runtime span,
   .vn-character-title {
     display: none;
   }
@@ -2526,4 +2603,45 @@
 .vn-interface-toggle input:checked::before {
   transform: translateX(16px);
   background: #fff;
+}
+
+.vn-interrupt-status {
+  align-self: center;
+  padding-inline: 4px;
+  color: #efc4df;
+  font-size: 0.72rem;
+}
+
+.vn-conversation-data {
+  padding-top: 8px;
+  border-top: 1px solid rgb(255 255 255 / 15%);
+  font-size: 0.78rem;
+}
+
+.vn-conversation-data summary {
+  cursor: pointer;
+  min-height: 32px;
+  align-content: center;
+}
+
+.vn-conversation-data p {
+  margin-block: 6px;
+}
+
+.vn-conversation-data button {
+  min-height: 38px;
+  padding-inline: 10px;
+  border: 1px solid rgb(255 207 233 / 30%);
+  border-radius: 3px 10px;
+  background: rgb(154 74 125 / 28%);
+  color: inherit;
+  font: inherit;
+}
+
+@media (max-width: 720px) {
+  .vn-dialogue-actions > button,
+  .vn-dialogue-actions .voice-call-menu > button,
+  .vn-dialogue-actions .voice-call-menu > details > summary {
+    min-height: 44px;
+  }
 }

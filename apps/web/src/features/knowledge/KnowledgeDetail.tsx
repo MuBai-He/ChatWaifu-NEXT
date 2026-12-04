@@ -3,10 +3,12 @@ import { createPortal } from "react-dom";
 import { useModalFocus } from "../../components/useModalFocus";
 
 export function KnowledgeDetail({
+  workspace,
   onClose,
   children,
   footer,
 }: {
+  workspace: boolean;
   onClose: () => void;
   children: ReactNode;
   footer?: ReactNode;
@@ -17,6 +19,7 @@ export function KnowledgeDetail({
     <div
       ref={overlay}
       className="knowledge-page km-modal"
+      data-workspace={workspace || undefined}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}

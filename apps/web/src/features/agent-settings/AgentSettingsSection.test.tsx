@@ -41,7 +41,12 @@ it("loads persisted tasks without waiting for capability discovery", async () =>
   );
   const task = parseAgentTask({ ...fixtures.task, state: "cancelled" });
   reads.mockResolvedValue({ items: [task] });
-  render(<AgentSettingsSection context={{ sessionId: task.session_id }} />);
+  render(
+    <AgentSettingsSection
+      view="tasks"
+      context={{ sessionId: task.session_id }}
+    />,
+  );
   const taskRow = (await screen.findByText(task.goal)).closest("li");
   expect(taskRow?.textContent).toContain("已取消");
   await act(async () => {
@@ -50,7 +55,7 @@ it("loads persisted tasks without waiting for capability discovery", async () =>
   });
 });
 
-it("keeps a newer search when the initial catalog finishes later and retains grant options", async () => {
+it("keeps a newer capability search when the initial catalog finishes later", async () => {
   const all = fixtures.capabilities;
   const filtered = {
     ...all,
@@ -96,9 +101,7 @@ it("keeps a newer search when the initial catalog finishes later and retains gra
   });
   expect(screen.getByText("documents.create / word")).toBeTruthy();
   expect(screen.queryByText("workspace.files / read")).toBeNull();
-  expect(
-    screen.getByLabelText("workspace.files", { selector: "input" }),
-  ).toBeTruthy();
+  expect(screen.queryByText("创建授权任务")).toBeNull();
 });
 
 it.each(["waiting_event", "waiting_input"])(
@@ -108,7 +111,12 @@ it.each(["waiting_event", "waiting_input"])(
     let task = parseAgentTask({ ...fixtures.task, state });
     reads.mockImplementation(() => Promise.resolve({ items: [task] }));
     await act(async () => {
-      render(<AgentSettingsSection context={{ sessionId: task.session_id }} />);
+      render(
+        <AgentSettingsSection
+          view="tasks"
+          context={{ sessionId: task.session_id }}
+        />,
+      );
       await Promise.resolve();
     });
     expect(screen.getByText(task.goal)).toBeTruthy();
@@ -137,13 +145,15 @@ it("pauses task polling while hidden and retains an ordinary task draft", async 
   const context = { sessionId: task.session_id };
   let view!: ReturnType<typeof render>;
   await act(async () => {
-    view = render(<AgentSettingsSection context={context} />);
+    view = render(<AgentSettingsSection view="tasks" context={context} />);
     await Promise.resolve();
   });
   fireEvent.click(screen.getByText("创建授权任务", { exact: true }));
   const input = screen.getByRole("textbox", { name: "目标" });
   fireEvent.change(input, { target: { value: "尚未提交的目标" } });
-  view.rerender(<AgentSettingsSection context={context} active={false} />);
+  view.rerender(
+    <AgentSettingsSection view="tasks" context={context} active={false} />,
+  );
   const before = reads.mock.calls.length;
   await act(async () => {
     await vi.advanceTimersByTimeAsync(7000);
@@ -151,7 +161,7 @@ it("pauses task polling while hidden and retains an ordinary task draft", async 
   expect(reads).toHaveBeenCalledTimes(before);
   expect((input as HTMLTextAreaElement).value).toBe("尚未提交的目标");
   await act(async () => {
-    view.rerender(<AgentSettingsSection context={context} />);
+    view.rerender(<AgentSettingsSection view="tasks" context={context} />);
     await Promise.resolve();
   });
   expect(reads).toHaveBeenCalledTimes(before + 1);

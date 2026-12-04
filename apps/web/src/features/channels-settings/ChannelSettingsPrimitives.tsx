@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import type { ChannelConnectionSnapshot } from "../chat/runtimeClient";
 
 export function ChannelSettingsDisclosure({
@@ -6,14 +6,20 @@ export function ChannelSettingsDisclosure({
   description,
   children,
   open = false,
+  target,
 }: {
   title: string;
   description?: string;
   children: ReactNode;
   open?: boolean;
+  target?: string;
 }) {
   return (
-    <details className="channel-settings-disclosure" open={open || undefined}>
+    <details
+      data-settings-target={target}
+      className="channel-settings-disclosure"
+      open={open || undefined}
+    >
       <summary>
         <strong>{title}</strong>
         {description ? <small>{description}</small> : null}
@@ -62,5 +68,45 @@ export function ChannelConnectionDetails({
         接收者由配对确定。更换账号或主人需重新绑定；群成员在群管理中单独授权。
       </p>
     </ChannelSettingsDisclosure>
+  );
+}
+
+export function ChannelAccountChoice({
+  accounts,
+  target,
+  onChoose,
+}: {
+  accounts: ChannelConnectionSnapshot[];
+  target: string;
+  onChoose: (account: ChannelConnectionSnapshot) => void;
+}) {
+  const picker = useRef<HTMLElement>(null);
+  useEffect(() => {
+    picker.current?.focus({ preventScroll: true });
+    picker.current?.scrollIntoView?.({ block: "nearest" });
+  }, [target]);
+  return (
+    <section
+      className="channels-settings-card"
+      data-settings-target={target}
+      tabIndex={-1}
+      ref={picker}
+      aria-label="选择绑定账号"
+    >
+      <h3>选择要管理的账号</h3>
+      {accounts.map((account) => (
+        <button
+          key={account.configuration.connection_id}
+          type="button"
+          onClick={() => onChoose(account)}
+        >
+          {account.configuration.name} ·{" "}
+          {(
+            account.configuration.account_key ||
+            account.configuration.connection_id
+          ).slice(-6)}
+        </button>
+      ))}
+    </section>
   );
 }

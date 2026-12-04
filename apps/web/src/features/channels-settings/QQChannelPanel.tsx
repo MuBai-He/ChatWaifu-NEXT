@@ -1,3 +1,5 @@
+import { ChannelAccountChoice } from "./ChannelSettingsPrimitives";
+import { useSettingFocus } from "../settings/useSettingFocus";
 import { effectiveChannelPresentation } from "./channelPresentationDefaults";
 import {
   useCallback,
@@ -43,7 +45,10 @@ import "./qq-channel-panel.css";
 type Operation =
   "start" | "cancel" | "test" | "toggle" | "stickers" | "disconnect";
 
+import type { SettingsSearchRequest } from "../settings/settingsRegistry";
+
 type Props = {
+  entryRequest?: SettingsSearchRequest;
   characterId: string;
   runtimeOnline: boolean;
 };
@@ -62,9 +67,14 @@ export function QQChannelPanel(props: Props) {
   );
 }
 
-function QQChannelContent({ characterId, runtimeOnline }: Props) {
+function QQChannelContent({ characterId, runtimeOnline, entryRequest }: Props) {
+  const groupRequest =
+    entryRequest?.target === "group-routes" ? entryRequest : undefined;
   const [connection, setConnectionState] =
     useState<ChannelConnectionSnapshot | null>(null);
+  const panel = useRef<HTMLElement>(null);
+  const [picked, setPicked] = useState<SettingsSearchRequest>();
+  useSettingFocus(panel, picked === entryRequest ? picked : undefined);
   const [connections, setConnections] = useState<ChannelConnectionSnapshot[]>(
     [],
   );
@@ -94,7 +104,13 @@ function QQChannelContent({ characterId, runtimeOnline }: Props) {
   );
   const [pairing, setPairing] = useState<QQPairingSnapshot | null>(null);
   const [setupOpen, setSetupOpen] = useState(false);
-  const [groupsOpen, setGroupsOpen] = useState(false);
+  const [groupsOpen, setGroupsOpen] = useState(Boolean(groupRequest));
+  const [lastGroupRequest, setLastGroupRequest] = useState(groupRequest);
+  if (lastGroupRequest !== groupRequest) {
+    setLastGroupRequest(groupRequest);
+    if (groupRequest) setGroupsOpen(true);
+  }
+  const [disconnectFor, setDisconnectFor] = useState<string | null>(null);
   const [endpoint, setEndpoint] = useState("ws://127.0.0.1:3001");
   const [accessToken, setAccessToken] = useState("");
   const [loading, setLoading] = useState(true);
@@ -471,11 +487,30 @@ function QQChannelContent({ characterId, runtimeOnline }: Props) {
         ? "QQ 状态未确认"
         : connection
           ? connectionHealth(connection.status)
-          : "未连接";
+          : "QQ 未绑定";
 
+  if (
+    connectionVerified &&
+    entryRequest?.target &&
+    connections.length > 1 &&
+    picked !== entryRequest
+  )
+    return (
+      <ChannelAccountChoice
+        accounts={connections}
+        target={entryRequest.target}
+        onChoose={(account) => {
+          setConnection(account);
+          setDisconnectFor(null);
+          setGroupsOpen(Boolean(groupRequest));
+          setPicked(entryRequest);
+        }}
+      />
+    );
   return (
     <section
       className="channels-settings-card qq-channel-panel"
+      ref={panel}
       aria-label="QQ 连接"
     >
       <header className="channels-settings-provider-heading">
@@ -514,7 +549,8 @@ function QQChannelContent({ characterId, runtimeOnline }: Props) {
                         event.currentTarget.value,
                     ) ?? null,
                   );
-                  setGroupsOpen(false);
+                  setGroupsOpen(Boolean(groupRequest));
+                  setDisconnectFor(null);
                   setNotice(null);
                 }}
               >
@@ -569,13 +605,39 @@ function QQChannelContent({ characterId, runtimeOnline }: Props) {
             >
               {operation === "test" ? "正在检查…" : "检查 QQ 连接"}
             </button>
+            {disconnectFor === connection.configuration.connection_id && (
+              <>
+                <p role="status">
+                  确认解除「{connection.configuration.name}」的 QQ
+                  绑定？解绑后该账号停止收发，需要重新配对。
+                </p>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setDisconnectFor(null)}
+                >
+                  保留绑定
+                </button>
+              </>
+            )}
             <button
-              className="qq-channel-secondary-action"
               type="button"
+              className="qq-channel-secondary-action"
               disabled={!runtimeOnline || busy || !connectionVerified}
-              onClick={() => void operateConnection("disconnect")}
+              onClick={() => {
+                if (disconnectFor !== connection.configuration.connection_id) {
+                  setDisconnectFor(connection.configuration.connection_id);
+                  return;
+                }
+                setDisconnectFor(null);
+                void operateConnection("disconnect");
+              }}
             >
-              {operation === "disconnect" ? "正在断开…" : "断开 QQ 连接"}
+              {operation === "disconnect"
+                ? "正在断开…"
+                : disconnectFor === connection.configuration.connection_id
+                  ? "确认解除 QQ 绑定"
+                  : "解除 QQ 绑定"}
             </button>
           </div>
           <ChannelPresentationPanel
@@ -585,6 +647,9 @@ function QQChannelContent({ characterId, runtimeOnline }: Props) {
               connectionRevisionRef.current += 1;
               setConnection(updated);
               setConnectionVerified(true);
+              setNotice(
+                "已保存 " + updated.configuration.name + " 的 QQ 回复节奏。",
+              );
             }}
             onRefresh={refreshConnection}
           />
@@ -616,6 +681,7 @@ function QQChannelContent({ characterId, runtimeOnline }: Props) {
           <button
             type="button"
             className="qq-channel-secondary-action"
+            data-settings-target="group-routes"
             aria-expanded={groupsOpen}
             onClick={() => setGroupsOpen((value) => !value)}
           >
@@ -665,6 +731,24 @@ function QQChannelContent({ characterId, runtimeOnline }: Props) {
         </div>
       ) : (
         <div className="qq-channel-content">
+          <p
+            data-settings-target={
+              connectionVerified && !loading ? "qq-cadence" : undefined
+            }
+            tabIndex={-1}
+          >
+            完成 QQ 配对后，可以设置这条连接的回复节奏。
+          </p>
+          {groupRequest && (
+            <p
+              data-settings-target={
+                connectionVerified && !loading ? "group-routes" : undefined
+              }
+              tabIndex={-1}
+            >
+              配对 QQ 后，选择群并核对成员的回复权限。
+            </p>
+          )}
           {pairing ? (
             <p role="status">{pairingStatusLabel(pairing.status)}</p>
           ) : null}

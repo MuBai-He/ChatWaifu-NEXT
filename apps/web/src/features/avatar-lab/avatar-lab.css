@@ -1,6 +1,7 @@
 .avatar-lab-page {
   width: min(1440px, calc(100% - 36px));
-  padding-top: 44px;
+  margin-inline: auto;
+  padding-block: 26px;
 }
 
 .airi-motion-field {
@@ -9,6 +10,7 @@
   margin: 16px 0;
 }
 
+.airi-motion-panel .panel-heading button,
 .airi-motion-field select {
   width: 100%;
   padding: 10px 12px;
@@ -16,6 +18,12 @@
   border-radius: 10px;
   background: white;
   color: var(--ink);
+}
+
+.airi-motion-panel .panel-heading button {
+  width: auto;
+  flex: none;
+  cursor: pointer;
 }
 
 .airi-motion-field input {
@@ -48,12 +56,13 @@
   align-items: end;
   justify-content: space-between;
   gap: 48px;
-  margin-bottom: 32px;
+  margin-bottom: 22px;
 }
 
 .lab-hero h1 {
   margin: 10px 0 0;
-  font-size: clamp(2.5rem, 7vw, 5.6rem);
+  font-size: clamp(1.8rem, 3.2vw, 3rem);
+  line-height: 1.12;
 }
 
 .lab-hero > p {
@@ -111,8 +120,6 @@
 }
 
 .avatar-stage {
-  position: sticky;
-  top: 18px;
   padding: 12px;
 }
 
@@ -211,7 +218,7 @@
   font-size: 0.7rem;
 }
 
-select,
+.avatar-lab-page select,
 .source-chip {
   border: 1px solid var(--line);
   border-radius: 9px;
@@ -219,7 +226,7 @@ select,
   color: var(--ink);
 }
 
-select {
+.avatar-lab-page select {
   padding: 8px 10px;
 }
 
@@ -372,6 +379,16 @@ select {
   font-size: 0.68rem;
 }
 
+@media (min-width: 1051px) {
+  .lab-render-section {
+    position: sticky;
+    top: 14px;
+  }
+  .avatar-canvas-frame {
+    aspect-ratio: auto;
+    height: clamp(300px, 59dvh, 660px);
+  }
+}
 @media (max-width: 1050px) {
   .lab-hero {
     display: grid;
@@ -380,10 +397,6 @@ select {
 
   .lab-layout {
     grid-template-columns: 1fr;
-  }
-
-  .avatar-stage {
-    position: static;
   }
 }
 

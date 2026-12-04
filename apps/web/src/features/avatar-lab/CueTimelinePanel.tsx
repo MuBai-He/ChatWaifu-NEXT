@@ -17,7 +17,7 @@ export function CueTimelinePanel({
       <div className="panel-heading">
         <div>
           <p className="panel-kicker">Reducer output</p>
-          <h2>Cue timeline</h2>
+          <h2>事件时间线</h2>
         </div>
         <span className="source-chip">
           rev {snapshot?.scheduler.revision ?? 0}

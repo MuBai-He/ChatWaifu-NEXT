@@ -267,16 +267,16 @@ public class AiReviewUiTest {
       assertTrue(
           "Missing card type: " + label,
           views().stream().anyMatch(v -> ("建议类型：" + label).equals(v.getContentDescription())));
-    section("记忆");
+    section("记忆建议");
     control("多选建议").performClick();
     control("全选本页").performClick();
     assertEquals(2, selected());
-    section("资料");
+    section("资料建议");
     assertEquals(0, selected());
     control("多选建议").performClick();
     control("全选本页").performClick();
     assertEquals(1, selected());
-    section("事项");
+    section("事项建议");
     assertEquals(0, selected());
     control("多选建议").performClick();
     control("全选本页").performClick();
@@ -289,7 +289,7 @@ public class AiReviewUiTest {
     add(1, "memory");
     add(2, "reference");
     open();
-    section("记忆");
+    section("记忆建议");
     control("多选建议").performClick();
     control("全选本页").performClick();
     assertEquals(1, selected());
@@ -352,7 +352,7 @@ public class AiReviewUiTest {
     add(1, "memory");
     add(2, "reference");
     open();
-    section("记忆");
+    section("记忆建议");
     proposalCard("合成建议 1").performClick();
     org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
     android.app.AlertDialog review = ShadowAlertDialog.getLatestAlertDialog();
@@ -500,7 +500,7 @@ public class AiReviewUiTest {
     open();
     assertTrue(views().stream().noneMatch(v -> v instanceof TextView
         && ((TextView) v).getText().toString().equals("合成建议 2")));
-    control("历史").performClick();
+    control("历史核对").performClick();
     settle();
     assertNotNull(proposalCard("合成建议 2"));
     JSONObject selected = AiSuggestionTypes.filter(memory.suggestions(), "history").getJSONObject(0);
@@ -571,9 +571,9 @@ public class AiReviewUiTest {
     assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
     try {
       long started = System.nanoTime();
-      control("历史").performClick();
+      control("历史核对").performClick();
       assertNotNull(proposalCard("合成建议 2"));
-      control("当前").performClick();
+      control("全部当前").performClick();
       assertNotNull(proposalCard("合成建议 1"));
       System.out.println("two_cached_section_switches_ms=" + (System.nanoTime() - started) / 1000000L);
       memory.reviewState(AiSuggestionTypes.filter(memory.suggestions(), "memory")
@@ -631,7 +631,7 @@ public class AiReviewUiTest {
   public void historyOrderHasAVisibleWayBackToRecentFirst() throws Exception {
     add(1);
     open();
-    control("处理状态与更多操作").performClick();
+    control("同步与整理状态").performClick();
     control("从最早历史接着整理").performClick();
     android.app.AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
     assertEquals("从最早尚未整理的消息开始？", org.robolectric.Shadows.shadowOf(dialog).getTitle().toString());
@@ -639,7 +639,7 @@ public class AiReviewUiTest {
     HistoryImport.request(context, true);
     control("刷新整理结果").performClick();
     settle();
-    control("处理状态与更多操作").performClick();
+    control("同步与整理状态").performClick();
     control("切回新消息优先").performClick();
     assertEquals(
         "切回新消息优先？",

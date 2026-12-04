@@ -176,6 +176,7 @@ async function readJson(response: Response): Promise<unknown> {
   try {
     return JSON.parse(text) as unknown;
   } catch (error: unknown) {
+    if (!response.ok) return {};
     throw new Error(`Runtime 返回了非 JSON 响应 (${response.status})`, {
       cause: error,
     });

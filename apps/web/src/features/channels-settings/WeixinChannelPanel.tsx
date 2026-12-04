@@ -1,3 +1,6 @@
+import type { SettingsSearchRequest } from "../settings/settingsRegistry";
+import { ChannelAccountChoice } from "./ChannelSettingsPrimitives";
+import { useSettingFocus } from "../settings/useSettingFocus";
 import { effectiveChannelPresentation } from "./channelPresentationDefaults";
 import {
   useCallback,
@@ -31,7 +34,11 @@ import { WeixinAuthorizationCard } from "./WeixinAuthorizationCard";
 import { ChannelConnectionDetails } from "./ChannelSettingsPrimitives";
 import { ChannelPresentationPanel } from "./ChannelPresentationPanel";
 
-type Props = { characterId: string; runtimeOnline: boolean };
+type Props = {
+  entryRequest?: SettingsSearchRequest;
+  characterId: string;
+  runtimeOnline: boolean;
+};
 type Operation =
   "start" | "verify" | "cancel" | "toggle" | "stickers" | "disconnect";
 const terminal = (s: ChannelAuthorizationSnapshot["status"]) =>
@@ -45,7 +52,10 @@ export function WeixinChannelPanel(props: Props) {
   );
   return <WeixinContent key={`${epoch}:${props.characterId}`} {...props} />;
 }
-function WeixinContent({ characterId, runtimeOnline }: Props) {
+function WeixinContent({ characterId, runtimeOnline, entryRequest }: Props) {
+  const panel = useRef<HTMLElement>(null);
+  const [picked, setPicked] = useState<SettingsSearchRequest>();
+  useSettingFocus(panel, picked === entryRequest ? picked : undefined);
   const [connections, setConnections] = useState<ChannelConnectionSnapshot[]>(
     [],
   );
@@ -376,9 +386,30 @@ function WeixinContent({ characterId, runtimeOnline }: Props) {
         ? "状态未确认"
         : connection
           ? connectionState(connection)
-          : "未连接";
+          : "微信未绑定";
+  if (
+    verified &&
+    entryRequest?.target &&
+    connections.length > 1 &&
+    picked !== entryRequest
+  )
+    return (
+      <ChannelAccountChoice
+        accounts={connections}
+        target={entryRequest.target}
+        onChoose={(account) => {
+          setSelectedId(account.configuration.connection_id);
+          setConfirmRemoval(false);
+          setPicked(entryRequest);
+        }}
+      />
+    );
   return (
-    <section className="channels-settings-card" aria-label="微信连接">
+    <section
+      ref={panel}
+      className="channels-settings-card"
+      aria-label="微信连接"
+    >
       <header className="channels-settings-provider-heading">
         <span className="channels-settings-provider-icon">
           <SettingsIcon name="channels" />
@@ -483,7 +514,12 @@ function WeixinContent({ characterId, runtimeOnline }: Props) {
             <ChannelPresentationPanel
               connection={connection}
               editable={editable}
-              onSaved={remember}
+              onSaved={(updated) => {
+                remember(updated);
+                setNotice(
+                  "已保存 " + updated.configuration.name + " 的微信回复节奏。",
+                );
+              }}
               onRefresh={refresh}
             />
             <ChannelConnectionDetails connection={connection} />
@@ -539,7 +575,15 @@ function WeixinContent({ characterId, runtimeOnline }: Props) {
           </>
         ) : !loading ? (
           <div className="channels-settings-empty-state">
-            <h3>绑定微信消息</h3>
+            <h3
+              data-settings-target={
+                verified && !loading ? "weixin-cadence" : undefined
+              }
+              tabIndex={-1}
+            >
+              绑定微信消息
+            </h3>
+            <p>绑定微信后，可以设置这条连接的回复节奏。</p>
             <p>
               生成二维码后，用手机扫码并确认。Runtime
               会接收并回复绑定主人的消息。

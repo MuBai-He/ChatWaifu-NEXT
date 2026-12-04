@@ -30,16 +30,14 @@ export function AvatarLabPage() {
             ChatWaifu NEXT
           </a>
           <p className="eyebrow">
-            {experiment
-              ? "CW2 × AIRI · Motion Lab"
-              : "Phase 2 · isolated renderer laboratory"}
+            {experiment ? "CW2 × AIRI · Motion Lab" : "开发工具"}
           </p>
           <h1>{experiment ? "宁宁 · 动作实验" : "Live2D Avatar Lab"}</h1>
         </div>
         <p>
           {experiment
             ? "切换安静与活泼的动作，看看哪一种更适合宁宁。也可以随时回到原有动作。"
-            : "High-level AvatarCue in, renderer state out. No Runtime, model, Pipecat, or Tauri process is involved."}
+            : "使用模拟或 Live2D 渲染器检查角色动作、音频口型和事件记录。"}
         </p>
       </header>
 
@@ -52,25 +50,37 @@ export function AvatarLabPage() {
       ) : null}
 
       <div className="lab-layout">
-        <AvatarViewport
-          key={rendererKind}
-          canvasRef={lab.canvasRef}
-          snapshot={lab.snapshot}
-          onResize={lab.resize}
-          onPointer={lab.handlePointer}
-        />
+        <section className="lab-render-section" aria-label="渲染预览">
+          <div className="panel-heading">
+            <h2>渲染预览</h2>{" "}
+            <label>
+              渲染器
+              <select
+                value={rendererKind}
+                onChange={(event) =>
+                  setRendererKind(event.target.value as RendererKind)
+                }
+              >
+                <option value="fake">模拟渲染器</option>
+                <option value="live2d">Live2D 渲染器</option>
+              </select>
+            </label>
+          </div>
+          <AvatarViewport
+            key={rendererKind}
+            canvasRef={lab.canvasRef}
+            snapshot={lab.snapshot}
+            onResize={lab.resize}
+            onPointer={lab.handlePointer}
+          />
+        </section>
         <div className="lab-controls">
           <AiriMotionPanel
             controllerRef={lab.controllerRef}
             rendererKind={rendererKind}
             ready={lab.snapshot?.status === "ready"}
           />
-          <AvatarDebugPanel
-            rendererKind={rendererKind}
-            onRendererChange={setRendererKind}
-            onCue={lab.sendCue}
-            onReset={lab.reset}
-          />
+          <AvatarDebugPanel onCue={lab.sendCue} onReset={lab.reset} />
           <AudioDebugPanel
             onStart={lab.startSpeaking}
             onStop={lab.stopSpeaking}

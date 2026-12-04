@@ -78,15 +78,32 @@
   white-space: pre-wrap;
 }
 
+.desktop-pet-reply-status {
+  display: block;
+  margin-block-start: 3px;
+  color: #efc4df;
+  font-size: 0.68rem;
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+
 .desktop-pet-dialogue p::-webkit-scrollbar {
   display: none;
 }
 
-.desktop-pet-actions,
-.desktop-pet-composer {
+.desktop-pet-input-row {
   position: absolute;
   z-index: 14;
-  bottom: 12px;
+  inset: auto 12px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.desktop-pet-actions,
+.desktop-pet-composer {
   opacity: 0;
   pointer-events: none;
   transform: translateY(6px);
@@ -101,15 +118,15 @@
 .desktop-pet-shell:focus-within .desktop-pet-composer,
 .desktop-pet-shell[data-actions-active="true"] .desktop-pet-actions,
 .desktop-pet-shell[data-actions-active="true"] .desktop-pet-composer,
-.desktop-pet-actions:has(.desktop-pet-voice-status) {
+.desktop-pet-actions:has(.desktop-pet-voice-status, .desktop-reply-interrupt) {
   opacity: 1;
   pointer-events: auto;
   transform: translateY(0);
 }
 
 .desktop-pet-composer {
-  right: 170px;
-  left: 12px;
+  flex: 1 1 96px;
+  min-width: 0;
   display: flex;
   height: 30px;
   align-items: center;
@@ -179,13 +196,13 @@
 }
 
 .desktop-pet-actions {
-  right: 12px;
+  position: relative;
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 100%;
+  margin-inline-start: auto;
   gap: 6px;
-}
-
-.desktop-pet-shell:has(.desktop-pet-voice-status) .desktop-pet-composer {
-  right: 210px;
 }
 
 .desktop-pet-display-settings {
