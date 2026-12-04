@@ -5,6 +5,7 @@ const activeStates = new Set([
   "connecting",
   "listening",
   "transcribing",
+  "thinking",
   "follow_up",
   "speaking",
   "speaking_xiaoai",
