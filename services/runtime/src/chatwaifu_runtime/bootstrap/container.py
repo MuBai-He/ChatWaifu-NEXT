@@ -369,9 +369,13 @@ class RuntimeContainer:
                 **({"home_light": self.home_lights} if self.home_lights.configured else {}),
                 **({"rk_music": self.rk_music} if self.rk_music.configured else {}),
             },
-            unavailable_builtins=(
-                (frozenset() if self.home_lights.configured else frozenset({"home.light"}))
-                | (frozenset() if self.rk_music.configured else frozenset({"rk.music"}))
+            unavailable_builtins=frozenset(
+                skill_id
+                for skill_id, configured in (
+                    ("home.light", self.home_lights.configured),
+                    ("rk.music", self.rk_music.configured),
+                )
+                if not configured
             ),
             shared_generation_handler_targets=frozenset({"channel_voice"}),
             generation_permission_policy=ChannelPublicWebPolicy(
@@ -497,7 +501,7 @@ class RuntimeContainer:
             models=self.model_configurations,
             source_context=self.runtime_skills,
             source_answer_frames=source_answer_frames,
-            resolve_device_turn=self._resolve_home_command,
+            resolve_device_turn=self._resolve_device_command,
         )
         self.sticker_repository = SqliteStickerLibraryRepository(self.database)
         self.sticker_usage: StickerUsageRepository = SQLiteStickerUsageRepository(self.database)
@@ -1664,21 +1668,25 @@ class RuntimeContainer:
             return False
         return not await self.channel_proactive_repository.is_channel_session(session_id)
 
-    async def _resolve_home_command(
+    async def _resolve_device_command(
         self,
         accepted: GenerationAccepted,
         text: str,
         start_opening: Callable[[ComfortFeeling], None] | None,
+        allowed_skill_ids: frozenset[str] | None,
     ) -> DeviceTurnReply | None:
         context = GenerationSkillContext(
             accepted.session_id, accepted.turn_id, accepted.generation_id, "agent"
         )
         if (
-            self.rk_music.configured
+            (allowed_skill_ids is None or "rk.music" in allowed_skill_ids)
+            and self.rk_music.configured
             and music_request(text)
             and await self.rk_music.authorize(context)
         ):
             return await self._resolve_music_command(accepted)
+        if allowed_skill_ids is not None and "home.light" not in allowed_skill_ids:
+            return None
         if not self.home_lights.may_recognize(context.session_id, text):
             return None
         turn = await self._read_home_turn(context)
