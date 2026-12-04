@@ -147,16 +147,15 @@ export function ScheduleSettingsSection({
   const [notice, setNotice] = useState("");
   return (
     <div className="personal-assistant-settings">
-      {!daily && <CalendarTargets ready={Boolean(context.sessionId)} />}
-      <SettingsSectionIntro
-        icon="companion"
-        title={daily ? "日程与提醒" : "日历账户与提醒设备"}
-        description={
-          daily
-            ? "查看安排和计划提醒，核对原账户中的事项。"
-            : "选择日历来源、默认写入位置和接收提醒的设备。"
-        }
-      />
+      {daily ? (
+        <SettingsSectionIntro
+          icon="companion"
+          title="日程与提醒"
+          description="查看安排和计划提醒，核对原账户中的事项。"
+        />
+      ) : (
+        <CalendarTargets ready={Boolean(context.sessionId)} />
+      )}
       {context.sessionId ? (
         <>
           <div hidden={!daily}>
