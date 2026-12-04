@@ -32,7 +32,15 @@ def settings(tmp_path: Path) -> Settings:
 
 def test_pages_assets_and_private_api_boundary(settings: Settings) -> None:
     with TestClient(create_app(settings)) as client:
-        for path in ["/", "/work", "/home", "/knowledge", "/settings/knowledge", "/settings/connection", "/settings/data"]:
+        for path in [
+            "/",
+            "/work",
+            "/home",
+            "/knowledge",
+            "/settings/knowledge",
+            "/settings/connection",
+            "/settings/data",
+        ]:
             response = client.get(path)
             assert response.status_code == 200
             assert "Login shell" in response.text
