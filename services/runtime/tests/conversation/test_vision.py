@@ -480,6 +480,7 @@ async def test_stale_after_loader_prevents_llm_stream() -> None:
 @pytest.mark.asyncio
 async def test_non_image_turn_failure_uses_provider_error() -> None:
     service = MagicMock(spec=ConversationService)
+    service._resolve_device_turn = None
     service._repository = MagicMock()
     service._repository.prepare_history = AsyncMock(return_value=())
     service._photo_recall = None

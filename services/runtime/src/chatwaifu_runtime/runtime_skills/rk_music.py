@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import ipaddress
-import json
 import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import httpx
 from chatwaifu_protocol.base import JsonObject
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
 
 from chatwaifu_runtime.runtime_skills.adapters import GenerationSkillContext
 from chatwaifu_runtime.runtime_skills.errors import SkillExecutionError
+
+_DEVICE_REPLY: TypeAdapter[JsonObject] = TypeAdapter(JsonObject)
+
+
+def playback_state(body: JsonObject) -> JsonObject:
+    current = body.get("current")
+    state = current.get("state") if isinstance(current, dict) else None
+    return state if isinstance(state, dict) else {}
 
 
 class DeviceConfig(BaseModel):
@@ -93,7 +100,7 @@ class RkMusic:
             and music_request(await self._read_turn(context) or "") is not None
         )
 
-    async def __call__(self, context: GenerationSkillContext, _arguments: JsonObject) -> JsonObject:
+    async def __call__(self, context: GenerationSkillContext, arguments: JsonObject) -> JsonObject:
         request = music_request(await self._read_turn(context) or "")
         if not self._config or request is None:
             raise SkillExecutionError("music_not_authorized", "请在当前对话明确说明要做的音乐操作")
@@ -107,17 +114,16 @@ class RkMusic:
                         self._endpoint, headers=headers, json={"action": "status"}
                     )
                     first.raise_for_status()
-                    current = first.json().get("current")
-                    if isinstance(current, dict):
-                        state = current.get("state", {})
+                    state = playback_state(_DEVICE_REPLY.validate_json(first.content))
+                    if state:
                         request["sessionId"] = state.get("sessionId")
                     if music_request(await self._read_turn(context) or "") is None:
                         raise SkillExecutionError("stale_music_turn", "这轮音乐指令已经结束")
                 result = await client.post(self._endpoint, headers=headers, json=request)
                 if result.status_code not in {200, 409, 502}:
                     result.raise_for_status()
-                body = result.json()
-        except (httpx.HTTPError, json.JSONDecodeError) as error:
+                body = _DEVICE_REPLY.validate_json(result.content)
+        except (httpx.HTTPError, ValidationError) as error:
             raise SkillExecutionError(
                 "music_device_unavailable", "鲁班猫播放控制暂时不可达", retryable=True
             ) from error
@@ -134,14 +140,16 @@ class RkMusic:
                 return {"reply": f"现在是{hour}点{minute}分。"}
             return {"reply": "鲁班猫没有返回有效的时间。"}
         if request["action"] == "list":
-            tracks = [x for x in body.get("tracks", [])[:6] if isinstance(x, str)]
+            entries = body.get("tracks")
+            tracks = (
+                [x for x in entries[:6] if isinstance(x, str)] if isinstance(entries, list) else []
+            )
             return {
                 "reply": "本地曲库有 " + "、".join(tracks) if tracks else "本地曲库还没有歌曲。"
             }
-        current = body.get("current")
-        state = current.get("state", {}) if isinstance(current, dict) else {}
-        track = state.get("track", {})
-        title = str(track.get("title") or "这首歌")[:128]
+        state = playback_state(body)
+        track = state.get("track")
+        title = str(track.get("title") or "这首歌")[:128] if isinstance(track, dict) else "这首歌"
         if not state:
             return {"reply": "现在没有在放歌。"}
         verb = "已暂停" if state.get("phase") == "paused" else "正在播放"
