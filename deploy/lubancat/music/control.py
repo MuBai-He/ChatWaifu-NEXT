@@ -8,6 +8,7 @@ import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 
+from display import DisplayUnavailable
 from receivers import Receiver, sample
 
 LOG = logging.getLogger(__name__)
@@ -261,7 +262,7 @@ class Controls:
 
 class ControlHandler(BaseHTTPRequestHandler):
     def do_POST(self):
-        if self.path != "/control/v1/action":
+        if self.path not in ("/control/v1/action", "/control/v1/display"):
             self.send_error(404)
             return
         if not hmac.compare_digest(
@@ -285,8 +286,19 @@ class ControlHandler(BaseHTTPRequestHandler):
             self.reply(400, {"status": "invalid_request"})
             return
         try:
-            self.reply(200, self.server.controls.operate(data))
-        except Refused as error:
+            if self.path == "/control/v1/display":
+                if set(data) != {"action"} or data["action"] not in (
+                    "status",
+                    "enable",
+                    "disable",
+                    "reload",
+                ):
+                    self.reply(400, {"status": "invalid_request"})
+                    return
+                self.reply(200, self.server.display.operate(data["action"]))
+            else:
+                self.reply(200, self.server.controls.operate(data))
+        except (Refused, DisplayUnavailable) as error:
             self.reply(409, {"status": "unavailable", "message": str(error)})
         except (OSError, ValueError, RuntimeError) as error:
             LOG.warning("Music operation failed: %s", type(error).__name__)

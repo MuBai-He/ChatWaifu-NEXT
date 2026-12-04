@@ -57,6 +57,7 @@ from chatwaifu_runtime.companion.activity import ActivityTracker
 from chatwaifu_runtime.companion.ambient import AmbientCompanionService
 from chatwaifu_runtime.companion.resources import ResourceLifecycleService
 from chatwaifu_runtime.companion.settings import CompanionSettingsService
+from chatwaifu_runtime.config.rk_device import RkDeviceConfig
 from chatwaifu_runtime.config.settings import OpenAIRealtimeConfig, Settings
 from chatwaifu_runtime.conversation.models import (
     ComfortFeeling,
@@ -352,7 +353,8 @@ class RuntimeContainer:
         self.home_lights = HomeAssistantLights(
             settings.home_assistant, settings.data_dir, self._home_owner_turn, self._read_home_turn
         )
-        self.rk_music = RkMusic(settings.data_dir / "rk-music.json", self._read_music_turn)
+        self.rk_device = RkDeviceConfig.load(settings.data_dir / "rk-music.json")
+        self.rk_music = RkMusic(self.rk_device, self._read_music_turn)
         self.runtime_skills = RuntimeSkillService(
             settings.skills_dir,
             settings.data_dir,

@@ -29,6 +29,7 @@ from chatwaifu_runtime.api.knowledge_routes import sync_router
 from chatwaifu_runtime.api.password_routes import router as password_router
 from chatwaifu_runtime.api.personal_assistant_routes import router as personal_assistant_router
 from chatwaifu_runtime.api.photo_memory_routes import router as photo_memory_router
+from chatwaifu_runtime.api.rk_display_routes import router as rk_display_router
 from chatwaifu_runtime.api.routes import router
 from chatwaifu_runtime.api.sticker_library_routes import router as sticker_library_router
 from chatwaifu_runtime.api.web_client import mount_web_client
@@ -190,6 +191,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(information_router)
     app.include_router(harness_router)
     app.include_router(home_assistant_router)
+    app.include_router(rk_display_router)
     app.include_router(sync_router)
     app.include_router(knowledge_router)
     app.include_router(sticker_library_router)

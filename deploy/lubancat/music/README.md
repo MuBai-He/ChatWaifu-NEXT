@@ -181,3 +181,25 @@ the corresponding receiver. AirPlay availability depends on whether the
 phone's app exposes remote control. Say 「换成你的歌单」 to explicitly
 transfer a casting session to the CW2 library. Requests are bound to the
 current playback session so a delayed command cannot act on a new source.
+
+## 电视桌宠自启和热重载
+
+配对的设备可通过 Web 或桌面端的「连接与诊断 → RK3588 电视桌宠」管理。
+Runtime 使用已有的私网设备地址和服务器端凭据调用独立的
+`/control/v1/display`。该接口只接受查询状态、开启自启、关闭自启、重载页面四种操作。
+
+板端全屏 Web 构建增加 `VITE_CW2_RK_DISPLAY=1`。配对启动器跳转到应用前，
+在板端页面的同源启动脚本中设置 `sessionStorage.setItem("chatwaifu.rk-display.kiosk", "1")`。
+在只监听回环的 kiosk nginx 中加入：
+
+```nginx
+location = /display/v1/client {
+    proxy_set_header Host $http_host;
+    proxy_pass http://127.0.0.1:18783;
+}
+```
+
+全屏桌宠使用 `chatwaifu-web-local.service` 用户服务，安装目标为
+`graphical-session.target`，服务段设 `Restart=always` 和 `RestartSec=3`。
+开关只变更下次图形登录时的启动状态。热重载由当前板端网页执行，下一份页面用
+一次性回执确认。设备离线或超时会在控制端提示。构图和音乐模式仍按各自客户端保存。

@@ -1,3 +1,4 @@
+import { RkDisplayPanel } from "../settings/RkDisplayPanel";
 import { CalendarTargets } from "../settings/CalendarTargets";
 import type { SettingsSearchRequest } from "./settingsRegistry";
 import { useState } from "react";
@@ -243,6 +244,9 @@ export function ConnectionSettingsSection({ context, active = true }: Props) {
           </button>
         </div>
       </SettingsGroup>
+      {active && context.runtime.connection === "connected" && (
+        <RkDisplayPanel key={context.sessionId} />
+      )}
       <PasswordSettingsPanel
         active={active}
         online={context.runtime.connection === "connected"}

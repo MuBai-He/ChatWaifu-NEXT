@@ -1,3 +1,4 @@
+import { RkDisplayPanel } from "../settings/RkDisplayPanel";
 import type { DesktopSettingsContext } from "./DesktopSettingsContext";
 import { PasswordSettingsPanel } from "../connection/PasswordSettingsPanel";
 import { InteractionDiagnosticsPanel } from "../diagnostics/InteractionDiagnosticsPanel";
@@ -59,6 +60,9 @@ export function ConnectionSettingsSection({
           </button>
         </div>
       </SettingsGroup>
+      {active && context.runtime.connection === "connected" && (
+        <RkDisplayPanel key={context.sessionId} />
+      )}
       <PasswordSettingsPanel
         active={active}
         online={context.runtime.connection === "connected"}
