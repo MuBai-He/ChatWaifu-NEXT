@@ -3,6 +3,7 @@
 import re
 
 from chatwaifu_protocol.base import JsonValue
+from chatwaifu_runtime.home_assistant.catalog import normalize
 from chatwaifu_runtime.home_assistant.config import HomeClimate, HomeCover, HomeDevice
 from chatwaifu_runtime.home_assistant.service import DeviceRequest
 
@@ -45,7 +46,11 @@ def resolve_command(
         if match is None:
             continue
         target = match["target"]
-        matching = [d for d in devices if target in (d.name, *d.aliases)]
+        matching = [
+            d
+            for d in devices
+            if normalize(target) in {normalize(label) for label in (d.name, *d.aliases)}
+        ]
         if len(matching) != 1:
             continue
         device = matching[0]

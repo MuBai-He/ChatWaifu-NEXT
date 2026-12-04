@@ -299,11 +299,19 @@ class RuntimeSkillRouter:
         bounded_limit = min(limit, MAX_AGENT_TOOL_LIMIT)
         bounded_budget = min(schema_budget_bytes, MAX_AGENT_SCHEMA_BUDGET_BYTES)
         definitions = tuple(self._definitions())
+        scoped_home = any(skill.enabled and skill.skill_id == "home.light" for skill in definitions)
+        explicit_ha_mcp = any(
+            term in query.casefold() for term in ("ha mcp", "home assistant mcp", "assist mcp")
+        )
         candidates: list[CapabilityCandidate] = []
         for skill in definitions:
-            if not skill.enabled:
+            if not skill.enabled or (
+                scoped_home and is_home_assistant_mcp(skill) and not explicit_ha_mcp
+            ):
                 continue
             for capability in skill.capabilities:
+                if skill.skill_id == "home.light" and capability.name == "operate":
+                    continue
                 candidate = project_capability_candidate(
                     skill,
                     capability,
@@ -482,14 +490,26 @@ def is_safe_object_schema(schema: Mapping[str, JsonValue]) -> bool:
 _safe_object_schema = is_safe_object_schema
 
 
+def is_home_assistant_mcp(skill: SkillDefinition) -> bool:
+    return skill.source == "mcp_connection" and any(
+        capability.name == "homeassistant__GetLiveContext" for capability in skill.capabilities
+    )
+
+
 def project_live_tools(definitions: Iterable[SkillDefinition]) -> tuple[ProjectedSkillTool, ...]:
     """Project locally mediated tools for the Live Responses model."""
     selected: list[CapabilityCandidate] = []
     budget = MAX_AGENT_SCHEMA_BUDGET_BYTES
     for skill in sorted(definitions, key=lambda definition: definition.skill_id):
-        if not skill.enabled or skill.skill_id.startswith(("channel.", "qq.")):
+        if (
+            not skill.enabled
+            or skill.skill_id.startswith(("channel.", "qq."))
+            or is_home_assistant_mcp(skill)
+        ):
             continue
         for capability in sorted(skill.capabilities, key=lambda item: item.name):
+            if skill.skill_id == "home.light" and capability.name != "resolve":
+                continue
             candidate = project_capability_candidate(
                 skill, capability, query="", require_relevance=False
             )

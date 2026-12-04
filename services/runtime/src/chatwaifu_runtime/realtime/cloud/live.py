@@ -69,7 +69,10 @@ class OpenAILiveBackend:
                         "\n\nDelegation policy: Delegate requests that need a Runtime tool "
                         "before answering, including reading or changing home devices. "
                         "Wait for a verified tool result before reporting device state or "
-                        "claiming that an action completed."
+                        "claiming completion. Use the same home function when the owner describes "
+                        "room discomfort or answers a device question. For companion "
+                        "results, respond in character using the returned observations. Speak the "
+                        "returned question verbatim so the owner can confirm the exact action."
                     )
                 await session.send(
                     {

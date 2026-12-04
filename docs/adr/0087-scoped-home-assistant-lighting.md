@@ -33,3 +33,29 @@ committed. The legacy cloud realtime read-only projection keeps its existing
 eligibility rules.
 
 See [installation and acceptance](../operations/home-assistant.md).
+
+## Device discovery extension
+
+The authenticated integration catalog exposes paginated registry metadata. The
+Runtime combines that metadata with explicit adapter bindings and owner
+preferences. Registry membership, exposure and display priority convey no
+execution authority. Existing lighting and climate bindings still use their
+dedicated endpoints. Typed selector and button operations use explicit bindings.
+A monitoring binding can read a switch's reported state. It cannot send a
+switch service call.
+
+The current-turn handler resolves the committed owner utterance locally. Live
+voice exposes one scoped home function and reads the same committed transcript.
+HA MCP remains available through its independently confirmed connection. A
+scheduled device command requires a separate authorization model.
+
+Daily Web and desktop voice explicitly select the cascade. An explicitly
+started continuous call may exercise the same operations through its scoped
+Live projection. Clear commands return the adapter's receipt immediately.
+Comfort statements can read a known room through the same grants and feed
+bounded observations into the current Character Kernel reply with tools
+disabled. Runtime supplies any actionable question and binds its choices to
+the session, originating turn and a two-minute expiry. An adjacent affirmative
+reply consumes one offered choice after the original question was presented.
+For voice this requires acknowledged spoken text. The executor rechecks the
+current catalog and authorization before dispatch.

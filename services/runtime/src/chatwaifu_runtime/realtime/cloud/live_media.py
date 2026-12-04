@@ -42,6 +42,7 @@ from chatwaifu_runtime.realtime.cloud.live import LIVE_BACKEND, PCM_RATE, OpenAI
 from chatwaifu_runtime.realtime.cloud.openai_events import object_value, string_value
 from chatwaifu_runtime.realtime.contracts import VoiceTurnIdentity
 from chatwaifu_runtime.realtime.pipecat.processor import build_playback_marker
+from chatwaifu_runtime.runtime_skills.adapters import GenerationSkillContext
 from chatwaifu_runtime.runtime_skills.agent_router import ProjectedSkillTool, project_live_tools
 from chatwaifu_runtime.runtime_skills.service import RuntimeSkillService
 
@@ -72,6 +73,7 @@ class LiveMediaBridge(FrameProcessor):
         skills: RuntimeSkillService | None,
         tools: tuple[ProjectedSkillTool, ...],
         playback: PlaybackService | None,
+        home_request: Callable[[GenerationSkillContext], Awaitable[bool]] | None = None,
     ) -> None:
         super().__init__()  # pyright: ignore[reportUnknownMemberType]
         self._session = session
@@ -88,6 +90,8 @@ class LiveMediaBridge(FrameProcessor):
         self._event_ids: set[str] = set()
         self._event_order: asyncio.Queue[str] = asyncio.Queue(maxsize=1024)
         self._tools = {tool.name: tool for tool in tools}
+        self._home_request = home_request
+        self._home_tool = next((tool for tool in tools if tool.skill_id == "home.light"), None)
         self.closed_event = asyncio.Event()
         self._input: asyncio.Queue[InputAudioRawFrame] = asyncio.Queue(maxsize=50)
         self._resampler: soxr.ResampleStream | None = None
@@ -563,6 +567,26 @@ class LiveMediaBridge(FrameProcessor):
             parsed = json.loads(arguments)
             if not isinstance(parsed, dict):
                 return {"ok": False, "error": "Invalid tool arguments"}
+            if (
+                self._home_request is not None
+                and self._home_tool is not None
+                and projection != self._home_tool
+                and await self._home_request(
+                    GenerationSkillContext(
+                        identity.session_id,
+                        identity.turn_id,
+                        identity.generation_id,
+                        "agent",
+                    )
+                )
+            ):
+                return {
+                    "ok": False,
+                    "error": (
+                        "当前是家居请求。请调用家居能力读取这一轮的回执，"
+                        "不要创建提醒或调用其他设备工具。"
+                    ),
+                }
             invoke = asyncio.create_task(
                 skills.invoke(
                     session_id=identity.session_id,

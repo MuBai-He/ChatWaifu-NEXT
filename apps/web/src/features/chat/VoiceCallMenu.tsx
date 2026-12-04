@@ -46,7 +46,7 @@ export function VoiceCallMenu({
             ? labels[call.engine]
             : call.selected
               ? labels[call.selected]
-              : "通话方式"}
+              : labels.cascade}
           <span aria-hidden="true">▾</span>
         </summary>
         <div className="voice-call-menu-options">
@@ -55,14 +55,14 @@ export function VoiceCallMenu({
             disabled={disabled || call.switching}
             onClick={() => choose("cascade")}
           >
-            传统语音 <small>角色声线</small>
+            传统语音 <small>日常对话 · 角色声线</small>
           </button>
           <button
             type="button"
             disabled={disabled || call.switching}
             onClick={() => choose("openai_live")}
           >
-            GPT‑Live <small>连续收音并发送至 OpenAI</small>
+            GPT‑Live 连续通话 <small>连续收音并发送至 OpenAI</small>
           </button>
           {call.connected && (
             <button
@@ -81,6 +81,11 @@ export function VoiceCallMenu({
           </button>
         </div>
       </details>
+      {call.connected && call.engine === "openai" && (
+        <small className="voice-call-home-hint">
+          家居控制可切到传统语音或 GPT‑Live。
+        </small>
+      )}
       {call.connected && (
         <button
           type="button"

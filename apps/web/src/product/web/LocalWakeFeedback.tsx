@@ -1,8 +1,19 @@
 import { useEffect, useState } from "react";
 import "./local-wake-feedback.css";
 
+const activeStates = new Set([
+  "connecting",
+  "listening",
+  "transcribing",
+  "follow_up",
+  "speaking",
+  "speaking_xiaoai",
+  "live",
+  "call",
+]);
+
 export function LocalWakeFeedback() {
-  const [listening, setListening] = useState(false);
+  const [active, setActive] = useState(false);
 
   useEffect(() => {
     const lifetime = new AbortController();
@@ -21,9 +32,11 @@ export function LocalWakeFeedback() {
           ? ((await response.json()) as { state?: unknown } | null)
           : null;
         if (!lifetime.signal.aborted)
-          setListening(status?.state === "listening");
+          setActive(
+            typeof status?.state === "string" && activeStates.has(status.state),
+          );
       } catch {
-        if (!lifetime.signal.aborted) setListening(false);
+        if (!lifetime.signal.aborted) setActive(false);
       } finally {
         if (!lifetime.signal.aborted) timer = window.setTimeout(poll, 200);
       }
@@ -36,7 +49,5 @@ export function LocalWakeFeedback() {
     };
   }, []);
 
-  return listening ? (
-    <div className="local-wake-ring" aria-hidden="true" />
-  ) : null;
+  return active ? <div className="local-wake-ring" aria-hidden="true" /> : null;
 }

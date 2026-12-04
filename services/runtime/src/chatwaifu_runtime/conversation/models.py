@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
 
+from chatwaifu_protocol.base import JsonValue
 from chatwaifu_protocol.character import PromptContextIdentity
 from chatwaifu_protocol.session import GenerationState
 
@@ -24,6 +25,7 @@ type ConversationOrigin = Literal[
     "local_text", "voice", "proactive", "external_channel", "home_assistant"
 ]
 type ConversationOutputMode = Literal["text", "audio", "avatar"]
+type ComfortFeeling = Literal["热", "冷", "闷"]
 type ConversationChatType = Literal["direct", "group"]
 
 REDACTED_ASSISTANT_PLACEHOLDER: str = "[Photo response omitted]"
@@ -201,6 +203,16 @@ class ConversationSourceContext:
                 else None
             ),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceTurnReply:
+    """A terminal receipt, or sensor evidence for the character's normal reply."""
+
+    text: str
+    companion: bool = False
+    question: str = ""
+    facts: tuple[JsonValue, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

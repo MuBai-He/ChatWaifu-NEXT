@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from chatwaifu_runtime.bootstrap.container import RuntimeContainer
 from chatwaifu_runtime.conversation.models import ConversationTurnOptions
-from chatwaifu_runtime.home_assistant.service import HomeGrants
+from chatwaifu_runtime.home_assistant.service import CatalogEdit, HomeGrants
 from chatwaifu_runtime.runtime_skills.errors import SkillExecutionError
 
 router = APIRouter(prefix="/v1/home-assistant", tags=["home-assistant"])
@@ -58,6 +58,41 @@ async def save_lights(request: Request, body: HomeGrants) -> JsonObject:
         raise HTTPException(409, str(error)) from None
     except (OSError, SkillExecutionError):
         raise HTTPException(503, "家居授权保存失败") from None
+
+
+def _catalog_channels(container: RuntimeContainer, catalog: JsonObject) -> JsonObject:
+    voice = container.realtime_configuration.current_snapshot()
+    return {
+        **catalog,
+        "live_enabled": (
+            container.settings.home_assistant.voice_enabled
+            and voice.cloud_tools_enabled
+            and voice.live_egress_consent
+            and voice.api_key_configured
+        ),
+    }
+
+
+@router.get("/catalog")
+async def home_catalog(request: Request) -> JsonObject:
+    try:
+        container = _runtime(request)
+        return _catalog_channels(container, await container.home_lights.catalog(refresh=True))
+    except SkillExecutionError:
+        raise HTTPException(503, "智能家居目录暂不可用") from None
+
+
+@router.patch("/catalog")
+async def edit_home_catalog(request: Request, body: CatalogEdit) -> JsonObject:
+    try:
+        container = _runtime(request)
+        return _catalog_channels(container, await container.home_lights.edit_catalog(body))
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    except FileExistsError as error:
+        raise HTTPException(409, str(error)) from None
+    except (OSError, SkillExecutionError):
+        raise HTTPException(503, "家居设置保存失败") from None
 
 
 def _conversation_id(key: str, session_id: UUID) -> str:

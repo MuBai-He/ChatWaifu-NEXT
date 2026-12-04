@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import logging
 import time
 from collections import deque
 from fractions import Fraction
@@ -111,6 +112,35 @@ class PulseAudio:
             await self.__aexit__()
             raise
         return self
+
+    async def play_wake_chime(self):
+        import numpy as np
+
+        # A short bell with a soft attack, on the same echo-cancelled sink as speech.
+        t = np.arange(7680) / 48_000
+        envelope = np.minimum(t / 0.008, 1) * np.exp(-30 * t) * np.minimum((0.16 - t) / 0.01, 1)
+        pcm = (4000 * envelope * np.sin(2 * np.pi * 880 * t)).astype("<i2").tobytes()
+        process = None
+        try:
+            async with asyncio.timeout(2):
+                process = await asyncio.create_subprocess_exec(
+                    "pacat",
+                    f"--device={self.sink}",
+                    "--raw",
+                    "--format=s16le",
+                    "--rate=48000",
+                    "--channels=1",
+                    "--latency-msec=40",
+                    "--stream-name=CW2 wake chime",
+                    stdin=asyncio.subprocess.PIPE,
+                )
+                await process.communicate(pcm)
+                if process.returncode:
+                    raise RuntimeError(f"pacat exited with {process.returncode}")
+        except (OSError, RuntimeError, TimeoutError) as error:
+            logging.getLogger(__name__).warning("Wake chime unavailable: %s", error)
+        finally:
+            await stop_process(process)
 
     async def write(self, frame):
         if self.output is None:

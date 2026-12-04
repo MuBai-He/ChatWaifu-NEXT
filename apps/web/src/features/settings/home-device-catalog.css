@@ -1,0 +1,67 @@
+.home-catalog-controls,
+.home-device-preferences form {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-block: 0.75rem;
+}
+
+.home-catalog-search,
+.home-device-preferences label {
+  display: grid;
+  gap: 0.3rem;
+  max-inline-size: 100%;
+}
+
+.home-catalog-groups h3 {
+  font-size: 0.95rem;
+  margin: 1rem 0 0.45rem;
+}
+
+.home-catalog-device {
+  border-block-start: 1px solid var(--settings-border, currentColor);
+}
+
+.home-catalog-device > summary,
+.home-device-preferences > summary {
+  cursor: pointer;
+  min-block-size: 44px;
+  align-content: center;
+}
+
+.home-catalog-device summary small {
+  margin-inline-start: 0.6rem;
+}
+
+.home-device-details {
+  padding: 0.5rem 0.75rem 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.home-device-name,
+.home-device-actions li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.65rem;
+  align-items: baseline;
+}
+
+.home-device-actions {
+  display: grid;
+  padding: 0;
+  gap: 0.4rem;
+  list-style: none;
+}
+
+.home-device-actions label {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 32px;
+  gap: 0.4rem;
+}
+
+.home-device-details small,
+.home-catalog-device summary small {
+  opacity: 0.8;
+}

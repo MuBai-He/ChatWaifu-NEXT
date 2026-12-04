@@ -17,6 +17,7 @@ import {
   subscribeRuntimeContext,
   type RuntimeRequestContext,
 } from "../chat/runtimeEndpoint";
+import { HomeDeviceCatalog } from "./HomeDeviceCatalog";
 import { SettingsGroup } from "./SettingsPrimitives";
 
 const actions = z.enum([
@@ -72,7 +73,9 @@ export function HomeAssistantSettingsSection({
     getRuntimeContextRevision,
     getRuntimeContextRevision,
   );
-  return active ? <LightGrantsForm key={runtimeRevision} /> : null;
+  return active ? (
+    <HomeDeviceCatalog key={runtimeRevision} legacy={<LightGrantsForm />} />
+  ) : null;
 }
 
 function LightGrantsForm() {

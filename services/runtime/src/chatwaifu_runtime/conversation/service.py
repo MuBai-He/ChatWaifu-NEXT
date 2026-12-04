@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal
@@ -52,14 +52,17 @@ from chatwaifu_runtime.character_kernel.service import (
     TurnCharacterContext,
 )
 from chatwaifu_runtime.characters.service import CharacterProfile, CharacterService
+from chatwaifu_runtime.conversation.comfort import grounded_continuation, spoken_opening
 from chatwaifu_runtime.conversation.group_discussion import project_group_discussion
 from chatwaifu_runtime.conversation.models import (
     REDACTED_ASSISTANT_PLACEHOLDER,
+    ComfortFeeling,
     ConfirmedConversationTurn,
     ConversationHistoryEntry,
     ConversationOrigin,
     ConversationSourceContext,
     ConversationTurnOptions,
+    DeviceTurnReply,
     GenerationAccepted,
     GenerationContextSnapshot,
     SessionDataReset,
@@ -142,7 +145,11 @@ class ConversationService:
         source_context: SourceContextPort | None = None,
         source_answer_frames: bool = False,
         resolve_device_turn: (
-            Callable[[GenerationAccepted, str, str | None], Awaitable[str | None]] | None
+            Callable[
+                [GenerationAccepted, str, Callable[[ComfortFeeling], None] | None],
+                Awaitable[DeviceTurnReply | None],
+            ]
+            | None
         ) = None,
     ) -> None:
         self._repository = repository
@@ -1563,6 +1570,8 @@ class ConversationService:
         options: ConversationTurnOptions,
         snapshot: GenerationContextSnapshot,
     ) -> None:
+        device_reply: DeviceTurnReply | None = None
+        opening_task: asyncio.Task[str] | None = None
         output = ""
         segmenter = StreamingTextSegmenter() if options.emits("audio") else None
         segment_index = 0
@@ -1601,6 +1610,39 @@ class ConversationService:
                 memory_projection_submitted = True
             segment_index += 1
 
+        async def voice_opening(feeling: ComfortFeeling) -> str:
+            text = await spoken_opening(
+                self._models.voice_ack_provider(snapshot.chat_config),
+                accepted.generation_id,
+                character.display_name,
+                character_context.plan.tone,
+                feeling,
+            )
+            await self._check_generation_guard(accepted, options)
+            await self._emit_generic(
+                accepted, "assistant.text_delta", {"text": text}, ephemeral=True
+            )
+            await deliver_segment(text)
+            return text
+
+        def start_opening(feeling: ComfortFeeling) -> None:
+            nonlocal opening_task
+            if opening_task is None:
+                opening_task = asyncio.create_task(
+                    voice_opening(feeling), name="comfort-voice-opening"
+                )
+
+        async def finish_opening() -> None:
+            nonlocal opening_task, output
+            if opening_task is not None:
+                output += await opening_task
+                opening_task = None
+
+        async def stop_opening() -> None:
+            if opening_task is not None:
+                opening_task.cancel()
+                await asyncio.gather(opening_task, return_exceptions=True)
+
         try:
             if options.emits("audio"):
                 await self._emit_generic(
@@ -1624,18 +1666,23 @@ class ConversationService:
                 await self._emit_avatar(accepted, "state", "thinking", priority=60)
             history = await self._repository.prepare_history(accepted.generation_id, history)
             if (
-                options.origin in {"home_assistant", "voice"}
+                options.origin in {"home_assistant", "voice", "local_text"}
+                and options.image_loader is None
                 and self._resolve_device_turn is not None
                 and (options.allowed_skill_ids is None or "home.light" in options.allowed_skill_ids)
                 and options.allow_tools
                 and trigger == "user"
             ):
                 await self._check_generation_guard(accepted, options)
-                direct = await self._resolve_device_turn(
-                    accepted, user_text, _previous_local_user_text(history, options.source_context)
+                device_reply = await self._resolve_device_turn(
+                    accepted,
+                    user_text,
+                    start_opening if options.origin == "voice" and segmenter is not None else None,
                 )
                 self._ensure_generation_context(accepted, memory_context)
-                if direct is not None:
+                if device_reply is not None and not device_reply.companion:
+                    await finish_opening()
+                    direct = device_reply.text
                     await self._emit_generic(
                         accepted, "assistant.text_delta", {"text": direct}, ephemeral=True
                     )
@@ -1643,7 +1690,7 @@ class ConversationService:
                         await deliver_segment(direct)
                     await self._complete(
                         accepted,
-                        direct,
+                        output + direct,
                         emit_avatar=options.emits("avatar"),
                         source_context=options.source_context,
                     )
@@ -1746,6 +1793,27 @@ class ConversationService:
                 max_output_tokens=snapshot.chat_config.budget.max_output_tokens,
                 tool_result_max_bytes=snapshot.chat_config.budget.tool_result_max_bytes,
             )
+            if device_reply is not None:
+                # Device labels, options and readings are data, never role instructions.
+                evidence = json.dumps(
+                    {"observations": device_reply.facts, "summary": device_reply.text},
+                    ensure_ascii=False,
+                )
+                request = replace(
+                    request,
+                    context=(
+                        *request.context,
+                        ("user", "本轮家居工具返回的数据\n" + evidence),
+                    ),
+                    system_prompt=request.system_prompt
+                    + (
+                        "\n开场安抚由本轮语音单独播出，直接接着报告房间的读数或说明缺少哪些信息。"
+                        if opening_task is not None
+                        else "\n按你的角色自然回应主人的感受。"
+                    )
+                    + "只引用已回读的数值。"
+                    "没有读数就不要猜。没有执行任何设备调整。简短回应，不另提操作或追问。本轮如需追问由运行时附上。",
+                )
             if options.group_discussion is not None:
                 await self._check_generation_guard(accepted, options)
                 request = await project_group_discussion(
@@ -1839,7 +1907,7 @@ class ConversationService:
                         runtime_fallback,
                     )
             await self._check_generation_guard(accepted, options)
-            async for delta in self._agent.stream(
+            deltas = self._agent.stream(
                 request,
                 session_id=accepted.session_id,
                 turn_id=accepted.turn_id,
@@ -1855,21 +1923,43 @@ class ConversationService:
                     turn_id=accepted.turn_id,
                     generation_id=accepted.generation_id,
                 ),
-                allow_tools=trigger == "user" and options.allow_tools,
+                allow_tools=device_reply is None and trigger == "user" and options.allow_tools,
                 allow_skill_confirmation=options.allow_skill_confirmation,
                 llm=snapshot.chat_provider,
                 tools=snapshot.visible_tools,
                 source_context=sources,
                 source_answer_turn=answer_turn,
                 allowed_skill_ids=options.allowed_skill_ids,
-            ):
+            )
+            if device_reply is not None and device_reply.companion and opening_task is not None:
+                deltas = grounded_continuation(
+                    deltas, device_reply.text, opening_task, runtime_fallback
+                )
+            try:
+                async for delta in deltas:
+                    # The factual model can already be streaming while segment zero is synthesized.
+                    await finish_opening()
+                    self._ensure_generation_context(accepted, memory_context)
+                    output += delta
+                    await self._emit_generic(
+                        accepted, "assistant.text_delta", {"text": delta}, ephemeral=True
+                    )
+                    if segmenter is not None:
+                        for segment in segmenter.feed(delta):
+                            await deliver_segment(segment)
+            finally:
+                if isinstance(deltas, AsyncGenerator):
+                    await deltas.aclose()
+            await finish_opening()
+            if device_reply is not None and device_reply.question:
                 self._ensure_generation_context(accepted, memory_context)
-                output += delta
+                question = device_reply.question
+                output += question
                 await self._emit_generic(
-                    accepted, "assistant.text_delta", {"text": delta}, ephemeral=True
+                    accepted, "assistant.text_delta", {"text": question}, ephemeral=True
                 )
                 if segmenter is not None:
-                    for segment in segmenter.feed(delta):
+                    for segment in segmenter.feed(question):
                         await deliver_segment(segment)
             if segmenter is not None:
                 for segment in segmenter.flush():
@@ -1885,10 +1975,12 @@ class ConversationService:
                 reply_origin=reply_origin if self._source_answer_frames else None,
             )
         except asyncio.CancelledError as error:
+            await stop_opening()
             reason = str(error.args[0]) if error.args else "interrupted"
             await self._cancelled(accepted, reason)
             raise
         except Exception as error:
+            await stop_opening()
             if isinstance(error, SourceAnswerFrameError):
                 error_code = "source_answer_frame_rejected"
                 logger.info(

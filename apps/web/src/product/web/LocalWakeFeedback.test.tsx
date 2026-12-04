@@ -8,7 +8,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("keeps the ring visible only while the board is listening", async () => {
+it("keeps the ring visible throughout the active call", async () => {
   vi.useFakeTimers();
   let state = "connecting";
   let available = true;
@@ -27,7 +27,7 @@ it("keeps the ring visible only while the board is listening", async () => {
     });
 
   await poll();
-  expect(ring()).toBeNull();
+  expect(ring()).not.toBeNull();
 
   state = "listening";
   await poll();
@@ -36,12 +36,17 @@ it("keeps the ring visible only while the board is listening", async () => {
   await poll(4_000);
   expect(ring()).toBe(listeningRing);
 
-  for (const inactive of [
+  for (const active of [
     "transcribing",
     "speaking_xiaoai",
     "follow_up",
-    "standby",
+    "speaking",
   ]) {
+    state = active;
+    await poll();
+    expect(ring()).toBe(listeningRing);
+  }
+  for (const inactive of ["standby", "error", "muted", "offline"]) {
     state = inactive;
     await poll();
     expect(ring()).toBeNull();

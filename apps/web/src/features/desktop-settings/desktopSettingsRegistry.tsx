@@ -113,7 +113,7 @@ export const desktopSettingsRegistry =
     {
       id: "home-assistant",
       label: "智能家居",
-      description: "Home Assistant 灯具与动作授权",
+      description: "Home Assistant 设备与动作授权",
       icon: "skills",
       group: "连接与设备",
       keywords: ["HA", "灯光", "照明"],

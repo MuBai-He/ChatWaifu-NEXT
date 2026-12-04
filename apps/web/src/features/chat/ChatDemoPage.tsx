@@ -451,7 +451,9 @@ export function ChatDemoPage({ mediaOwner = true }: ChatDemoPageProps) {
           </div>
           <div className="vn-dialogue-copy" aria-live="polite">
             <p>
-              {currentText}
+              {currentMessage?.role === "assistant"
+                ? currentText.replace(/\n(?:[ \t]*\n)+/g, "\n")
+                : currentText}
               {currentMessage?.pending ? <i className="typing-caret" /> : null}
             </p>
             <ProductIcon className="vn-continue" name="continue" />

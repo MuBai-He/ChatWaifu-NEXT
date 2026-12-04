@@ -117,7 +117,14 @@ def score(args, config):
             stats["false_wakes"] = sum(hit_counts)
             stats["false_wakes_per_hour"] = round(stats["false_wakes"] * 3600 / duration, 3)
         summaries.append(stats)
-    fields = ("model", "keywords", "wake_model_suffix", "wake_denoise_model", "wake_gain")
+    fields = (
+        "model",
+        "keywords",
+        "wake_model_suffix",
+        "wake_denoise_model",
+        "wake_gain",
+        "standby_wake_model",
+    )
     settings = {key: config[key] for key in fields if key in config}
     print(json.dumps({"settings": settings, "groups": summaries}, ensure_ascii=False, indent=2))
 
