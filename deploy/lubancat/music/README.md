@@ -92,6 +92,8 @@ on the loopback conversation page under **角色和模型设置 → 音乐模式
 It starts disabled and remembers the browser's preference. Turning the
 switch on subscribes to the current bridge snapshot and subsequent changes.
 
+The kiosk uses its own GTK 3 profile. Import [the WebKit select-menu stylesheet](../webkit-select.css) from that profile's `gtk-3.0/gtk.css` and restart the kiosk to apply the dark menu to native dropdowns.
+
 On the board's loopback display server, proxy the music path to the local
 bridge and allow event streaming to flush immediately. For example, use
 this location in the display's existing server block.

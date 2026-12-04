@@ -1,0 +1,12 @@
+/* Loaded by the kiosk's private GTK 3 profile. WebKitGTK draws the open
+   select menu as a GTK tree view in a popup outside the page's CSS. */
+webkitwebview window scrolledwindow treeview.view {
+  color: #eee5ef;
+  background-color: #151119;
+}
+
+webkitwebview window scrolledwindow treeview.view:selected,
+webkitwebview window scrolledwindow treeview.view:hover {
+  color: #fff7fc;
+  background-color: #704d6b;
+}
