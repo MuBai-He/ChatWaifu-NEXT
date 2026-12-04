@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import json
 import logging
 import time
 from collections import deque
@@ -15,6 +16,10 @@ RATE = 16_000
 FRAME = 320
 BYTES = FRAME * 2
 SILENCE = bytes(BYTES)
+LOG = logging.getLogger(__name__)
+MONITOR_SOURCE = "cw2_voice_monitor_capture"
+MONITOR_MIC = "cw2_voice_monitor_microphone"
+MONITOR_REFERENCE = "cw2_voice_monitor_reference"
 
 
 class InputTrack(MediaStreamTrack):
@@ -49,42 +54,132 @@ class InputTrack(MediaStreamTrack):
         return frame
 
 
-async def pulse(*arguments):
+async def audio_command(program, *arguments):
     process = await asyncio.create_subprocess_exec(
-        "pactl", *arguments, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        program, *arguments, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
     )
     try:
         async with asyncio.timeout(2):
             stdout, _ = await process.communicate()
     finally:
         if process.returncode is None:
-            process.kill()
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
             await process.wait()
     if process.returncode:
-        raise RuntimeError(f"pactl {arguments[0]} failed")
+        raise RuntimeError(f"{program} {arguments[0]} failed")
     return stdout.decode().strip()
 
 
-async def stop_process(process):
-    if process is not None and process.returncode is None:
+async def pulse(*arguments):
+    return await audio_command("pactl", *arguments)
+
+
+async def stop_process(process, *, drain_stdout=False):
+    if process is None or (process.returncode is not None and not drain_stdout):
+        return
+    if process.returncode is None:
         with contextlib.suppress(ProcessLookupError):
             process.kill()
-        await process.wait()
+    if drain_stdout and process.stdout is not None:
+        # When a reader has stopped, asyncio may pause the pipe transport with
+        # buffered PCM. Drain the terminated child's pipe before waiting for EOF.
+        await process.stdout.read()
+    await process.wait()
+
+
+async def open_capture(source, *, pinned=False):
+    options = (
+        ("--property=node.dont-reconnect=true", "--property=node.dont-fallback=true")
+        if pinned
+        else ()
+    )
+    return await asyncio.create_subprocess_exec(
+        "parec",
+        *options,
+        f"--device={source}",
+        "--raw",
+        "--format=s16le",
+        "--rate=16000",
+        "--channels=1",
+        "--latency-msec=40",
+        stdout=asyncio.subprocess.PIPE,
+    )
+
+
+def monitor_arguments(source, sink):
+    fixed_target = {"node.dont-reconnect": True, "node.dont-fallback": True}
+    return json.dumps(
+        {
+            "monitor.mode": True,
+            "audio.rate": 48000,
+            "audio.position": ["FL", "FR"],
+            "node.latency": "480/48000",
+            "capture.props": {
+                **fixed_target,
+                "node.name": MONITOR_MIC,
+                "target.object": source,
+                "audio.position": ["MONO"],
+            },
+            "source.props": {
+                "node.name": MONITOR_SOURCE,
+                "audio.position": ["MONO"],
+                "priority.session": 0,
+            },
+            "sink.props": {
+                **fixed_target,
+                "node.name": MONITOR_REFERENCE,
+                "target.object": sink,
+            },
+        },
+        ensure_ascii=True,
+    )
+
+
+def monitor_links_ready(graph, source, sink):
+    incoming = set()
+    port = ""
+    for line in graph.splitlines():
+        if not line.startswith((" ", "	")):
+            port = line.strip()
+        elif (link := line.strip()).startswith("|<- "):
+            incoming.add((port, link[4:]))
+    return {
+        (f"{MONITOR_MIC}:input_MONO", f"{source}:capture_MONO"),
+        (f"{MONITOR_REFERENCE}:input_FL", f"{sink}:monitor_FL"),
+        (f"{MONITOR_REFERENCE}:input_FR", f"{sink}:monitor_FR"),
+    }.issubset(incoming)
 
 
 class PulseAudio:
-    def __init__(self, source, sink, echo_cancel):
+    def __init__(self, source, sink, echo_cancel, echo_reference="voice_output"):
+        if echo_reference not in ("voice_output", "speaker_monitor"):
+            raise ValueError("echo_reference must be voice_output or speaker_monitor")
         self.source = source
+        self.physical_source = source
         self.sink = sink
+        self.follow_default_sink = not sink or sink == "@DEFAULT_SINK@"
         self.echo_cancel = echo_cancel
+        self.echo_reference = echo_reference
         self.module = None
+        self.monitor = None
+        self.monitor_watch = None
         self.capture = None
         self.output = None
 
     async def __aenter__(self):
         try:
-            self.sink = self.sink or await pulse("get-default-sink")
-            if self.echo_cancel:
+            use_monitor = self.echo_cancel and self.echo_reference == "speaker_monitor"
+            if not self.sink or (use_monitor and self.follow_default_sink):
+                self.sink = await pulse("get-default-sink")
+            if use_monitor:
+                try:
+                    await self.start_monitor()
+                except TimeoutError as error:
+                    raise RuntimeError(
+                        "PipeWire could not link the microphone and both speaker monitor channels"
+                    ) from error
+            elif self.echo_cancel:
                 self.module = await pulse(
                     "load-module",
                     "module-echo-cancel",
@@ -98,16 +193,9 @@ class PulseAudio:
                 )
                 self.source = "cw2_voice_capture"
                 self.sink = "cw2_voice_playback"
-            self.capture = await asyncio.create_subprocess_exec(
-                "parec",
-                f"--device={self.source}",
-                "--raw",
-                "--format=s16le",
-                "--rate=16000",
-                "--channels=1",
-                "--latency-msec=40",
-                stdout=asyncio.subprocess.PIPE,
-            )
+            self.capture = await open_capture(self.source, pinned=self.monitor is not None)
+            if self.monitor is not None:
+                self.monitor_watch = asyncio.create_task(self.watch_monitor())
         except BaseException:
             await self.__aexit__()
             raise
@@ -142,6 +230,55 @@ class PulseAudio:
         finally:
             await stop_process(process)
 
+    async def start_monitor(self):
+        names = await pulse("list", "short", "sources")
+        if any(line.split()[1:2] == [MONITOR_SOURCE] for line in names.splitlines()):
+            raise RuntimeError("CW2 speaker monitor capture is already running")
+        self.monitor = await asyncio.create_subprocess_exec(
+            "pw-cli", "-m", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL
+        )
+        config = monitor_arguments(self.physical_source, self.sink)
+        self.monitor.stdin.write(f"load-module libpipewire-module-echo-cancel {config}\n".encode())
+        await self.monitor.stdin.drain()
+        async with asyncio.timeout(4):
+            while self.monitor.returncode is None:
+                graph = await audio_command("pw-link", "-l")
+                names = await pulse("list", "short", "sources")
+                source_ready = any(
+                    line.split()[1:2] == [MONITOR_SOURCE] for line in names.splitlines()
+                )
+                if source_ready and monitor_links_ready(graph, self.physical_source, self.sink):
+                    self.source = MONITOR_SOURCE
+                    LOG.info("Voice echo reference uses physical output monitor %s", self.sink)
+                    return
+                await asyncio.sleep(0.1)
+        raise RuntimeError("PipeWire speaker monitor stopped during initialization")
+
+    async def watch_monitor(self):
+        while True:
+            try:
+                async with asyncio.timeout(2):
+                    await self.monitor.wait()
+                reason = "PipeWire echo monitor exited"
+                break
+            except TimeoutError:
+                pass
+            try:
+                if self.follow_default_sink and self.sink != await pulse("get-default-sink"):
+                    reason = "default audio output changed"
+                    break
+                graph = await audio_command("pw-link", "-l")
+                if not monitor_links_ready(graph, self.physical_source, self.sink):
+                    reason = "speaker monitor reference or microphone link disconnected"
+                    break
+            except (OSError, RuntimeError, TimeoutError):
+                reason = "checking speaker monitor routing failed"
+                break
+        LOG.warning("Restarting the voice capture after %s", reason)
+        # Terminal.run sees EOF and tears down the current voice call. systemd
+        # starts a fresh terminal whose monitor is paired with the new output.
+        await stop_process(self.capture)
+
     async def write(self, frame):
         if self.output is None:
             self.output = await asyncio.create_subprocess_exec(
@@ -163,8 +300,13 @@ class PulseAudio:
         await stop_process(output)
 
     async def __aexit__(self, *_args):
+        if self.monitor_watch is not None:
+            self.monitor_watch.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.monitor_watch
         await self.flush()
-        await stop_process(self.capture)
+        await stop_process(self.capture, drain_stdout=True)
+        await stop_process(self.monitor)
         if self.module is not None:
             with contextlib.suppress(RuntimeError, TimeoutError):
                 await pulse("unload-module", self.module)

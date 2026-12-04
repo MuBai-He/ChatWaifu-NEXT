@@ -17,10 +17,12 @@ const KnowledgePage = lazy(() =>
 
 interface WebProductAppProps {
   surface?: WebSurface;
+  musicModeAvailable?: boolean;
 }
 
 export function WebProductApp({
   surface = resolveWebSurface(window.location.pathname),
+  musicModeAvailable = false,
 }: WebProductAppProps) {
   if (surface === "knowledge")
     return (
@@ -49,7 +51,7 @@ export function WebProductApp({
           />
         </Suspense>
       ) : (
-        <ChatDemoPage />
+        <ChatDemoPage musicModeAvailable={musicModeAvailable} />
       )}
     </ConversationScopeGate>
   );

@@ -15,6 +15,7 @@ from uuid import UUID
 import httpx
 from audio import BYTES, AdaptiveGain, InputTrack, PulseAudio
 from peer import Call
+from playback_wake import PlaybackWakeFallback
 from wake import HANG_UP, WAKE, WakeWords
 
 LOG = logging.getLogger("chatwaifu-voice")
@@ -117,13 +118,15 @@ class Terminal:
         deadline = 30 if call.engine == "openai_live" else 8
         if call.phase in {"listening", "transcribing"}:
             deadline = 30
+        if call.phase == "thinking":
+            deadline = 110
         if call.phase == "speaking_xiaoai":
             deadline = 50
         if self.connecting is None and now - call.last_activity >= deadline:
             await self.stop_call()
             self.status("standby")
 
-    async def run(self, audio):
+    async def run(self, audio, fallback=None):
         headers = {"Authorization": f"Bearer {self.connection['token']}"}
         async with httpx.AsyncClient(
             base_url=self.connection["base_url"], headers=headers, trust_env=False, timeout=12
@@ -144,6 +147,8 @@ class Terminal:
                             await self.stop_call()
                             session, self.muted = selected, muted
                             self.status("muted" if muted else "standby" if session else "unbound")
+                    if fallback is not None and (self.muted or session is None or self.call):
+                        fallback.idle()
                     if self.muted or session is None:
                         continue
                     keyword = (
@@ -153,9 +158,15 @@ class Terminal:
                     )
                     if self.call is None:
                         self.past.append(raw)
-                        if keyword == WAKE:
+                        from_fallback = (
+                            keyword != WAKE and fallback is not None and fallback.update(raw, now)
+                        )
+                        if keyword == WAKE or from_fallback:
                             self.wake_at_ms = time.time_ns() // 1_000_000
-                            LOG.info("wake word detected")
+                            if from_fallback:
+                                LOG.info("wake word detected via playback fallback")
+                            else:
+                                LOG.info("wake word detected")
                             initial = [self.gain.process(frame) for frame in self.past]
                             self.connect(client, audio, session, "cascade", initial)
                             self.chime = asyncio.create_task(
@@ -209,8 +220,15 @@ async def main(directory):
             source,
             config.get("sink"),
             config.get("echo_cancel", True) and terminal.output == "local",
+            echo_reference=config.get("echo_reference", "voice_output"),
         ) as audio:
-            await terminal.run(audio)
+            if config.get("wake_playback_fallback", False) and audio.monitor is not None:
+                async with PlaybackWakeFallback(
+                    audio.physical_source, audio.sink, WAKE, WakeWords(config), WakeWords(config)
+                ) as fallback:
+                    await terminal.run(audio, fallback)
+            else:
+                await terminal.run(audio)
     except asyncio.CancelledError:
         raise
     finally:

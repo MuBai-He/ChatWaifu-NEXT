@@ -146,7 +146,12 @@ class ConversationService:
         source_answer_frames: bool = False,
         resolve_device_turn: (
             Callable[
-                [GenerationAccepted, str, Callable[[ComfortFeeling], None] | None],
+                [
+                    GenerationAccepted,
+                    str,
+                    Callable[[ComfortFeeling], None] | None,
+                    frozenset[str] | None,
+                ],
                 Awaitable[DeviceTurnReply | None],
             ]
             | None
@@ -296,6 +301,7 @@ class ConversationService:
         *,
         turn_id: UUID,
         generation_id: UUID,
+        allow_skill_confirmation: bool = True,
     ) -> GenerationAccepted:
         """Commit a VAD/STT turn using the identity allocated at speech start."""
 
@@ -304,7 +310,9 @@ class ConversationService:
             text,
             turn_id=turn_id,
             generation_id=generation_id,
-            options=ConversationTurnOptions(origin="voice"),
+            options=ConversationTurnOptions(
+                origin="voice", allow_skill_confirmation=allow_skill_confirmation
+            ),
         )
 
     async def begin_realtime_generation(
@@ -1669,7 +1677,6 @@ class ConversationService:
                 options.origin in {"home_assistant", "voice", "local_text"}
                 and options.image_loader is None
                 and self._resolve_device_turn is not None
-                and (options.allowed_skill_ids is None or "home.light" in options.allowed_skill_ids)
                 and options.allow_tools
                 and trigger == "user"
             ):
@@ -1678,6 +1685,7 @@ class ConversationService:
                     accepted,
                     user_text,
                     start_opening if options.origin == "voice" and segmenter is not None else None,
+                    options.allowed_skill_ids,
                 )
                 self._ensure_generation_context(accepted, memory_context)
                 if device_reply is not None and not device_reply.companion:

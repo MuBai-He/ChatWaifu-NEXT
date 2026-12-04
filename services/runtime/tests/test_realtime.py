@@ -628,6 +628,7 @@ async def test_voice_domain_bridge_transcribe_open_mic_wake_phrase_submits_strip
         expected_stripped_text,
         turn_id=harness.identity.turn_id,
         generation_id=harness.identity.generation_id,
+        allow_skill_confirmation=True,
     )
 
 
@@ -675,6 +676,7 @@ async def test_voice_domain_bridge_transcribe_push_to_talk_accepts_direct_questi
         direct_question,
         turn_id=harness.identity.turn_id,
         generation_id=harness.identity.generation_id,
+        allow_skill_confirmation=True,
     )
 
 
@@ -737,3 +739,21 @@ async def test_voice_domain_bridge_transcribe_cancellation_propagates_without_er
     harness.conversation.submit_voice_transcript.assert_not_called()
     harness.conversation.cancel.assert_not_called()
     assert harness.processor._stt_task is None
+
+
+@pytest.mark.asyncio
+async def test_wetype_voice_terminal_never_waits_for_a_screen_confirmation() -> None:
+    harness = _VoiceBridgeTestHarness(activation_mode="wake_word", wetype_port=8766)
+    stream = AsyncMock()
+    stream.finish.return_value = SttResult(text="现在几点了？", language="zh", provider="wetype")
+
+    await harness.processor._transcribe(harness.identity, b"audio-payload", stream)
+    await harness.drain_tasks()
+
+    harness.conversation.submit_voice_transcript.assert_awaited_once_with(
+        harness.identity.session_id,
+        "现在几点了？",
+        turn_id=harness.identity.turn_id,
+        generation_id=harness.identity.generation_id,
+        allow_skill_confirmation=False,
+    )

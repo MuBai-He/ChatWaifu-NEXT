@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0",
+  "instructions": "SKILL.md",
+  "definition":
+    {
+      "skill_id": "rk.music",
+      "version": "1.0.0",
+      "name": "鲁班猫音乐",
+      "description": "查询、暂停、继续和切换鲁班猫正在播放的音乐，也可以播放 CW2 本地曲库。",
+      "capabilities":
+        [
+          {
+            "name": "resolve",
+            "description": "按主人当前的原话处理投歌和本地曲库指令，返回设备确认后的结果。",
+            "input_schema":
+              {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+              },
+            "output_schema": { "type": "object" },
+            "side_effect": "write",
+            "required_permissions": ["rk.music"],
+            "confirmation_required": true,
+            "timeout_seconds": 12,
+          },
+        ],
+      "interruptible": true,
+      "background_allowed": false,
+      "execution_modes": ["interactive"],
+    },
+  "adapter": { "kind": "builtin", "handler": "rk_music" },
+}

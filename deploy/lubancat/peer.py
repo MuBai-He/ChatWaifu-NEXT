@@ -107,6 +107,7 @@ class Call:
             if signal in {
                 "listening",
                 "transcribing",
+                "thinking",
                 "openai_live",
                 "hang_up",
                 "empty",
