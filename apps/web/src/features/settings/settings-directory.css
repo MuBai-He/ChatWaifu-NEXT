@@ -133,7 +133,9 @@
   gap: 20px;
   min-width: 0;
 }
-.settings-scroll .personal-assistant-settings > .desktop-settings-section-intro {
+.settings-scroll
+  .personal-assistant-settings
+  > .desktop-settings-section-intro {
   margin: 0;
 }
 .daily-nav {
