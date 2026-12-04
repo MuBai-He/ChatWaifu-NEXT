@@ -1,4 +1,5 @@
 import { useRef } from "react";
+import { SettingsGroup } from "./SettingsPrimitives";
 
 export function CalendarTargets({ ready }: { ready: boolean }) {
   const picker = useRef<HTMLDivElement>(null);
@@ -34,18 +35,23 @@ export function CalendarTargets({ ready }: { ready: boolean }) {
   }
   return (
     <div ref={picker} tabIndex={-1} data-settings-target="calendar-target">
-      <h3>默认写入目标</h3>
-      <p>
-        选择来源后，可将有写入权限的日历或待办列表设为默认。尚无来源时先连接账号或配对设备。
-      </p>
-      <nav aria-label="选择日历来源" className="daily-nav">
-        <button type="button" disabled={!ready} onClick={() => open("google")}>
-          Google 账户与列表
-        </button>
-        <button type="button" disabled={!ready} onClick={() => open("apple")}>
-          Apple 设备与来源
-        </button>
-      </nav>
+      <SettingsGroup
+        title="默认写入目标"
+        description="选择来源后，可将有写入权限的日历或待办列表设为默认。尚无来源时先连接账号或配对设备。"
+      >
+        <nav aria-label="选择日历来源" className="daily-nav">
+          <button
+            type="button"
+            disabled={!ready}
+            onClick={() => open("google")}
+          >
+            Google 账户与列表
+          </button>
+          <button type="button" disabled={!ready} onClick={() => open("apple")}>
+            Apple 设备与来源
+          </button>
+        </nav>
+      </SettingsGroup>
     </div>
   );
 }

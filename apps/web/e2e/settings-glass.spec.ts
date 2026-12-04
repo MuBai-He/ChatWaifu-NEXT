@@ -1014,6 +1014,11 @@ test("populated MCP, model roles and organizer subpages remain readable", async 
   await enter(page, info);
   for (const size of [dimensions[0], dimensions[4]]) {
     await page.setViewportSize(size);
+    if (size.width < 700) {
+      await expect(
+        page.getByRole("button", { name: "‹ 设置目录" }),
+      ).toBeVisible();
+    }
     await selectSettingsSection(page, /扩展与 MCP/);
     await page.getByRole("tab", { name: "MCP", exact: true }).click();
     const item = page.locator(".mcp-connection-list article > button");
@@ -1049,6 +1054,37 @@ test("populated MCP, model roles and organizer subpages remain readable", async 
       await tab.click();
       await containedControls(page);
     }
+  }
+});
+
+test("action labels, warnings and calendar navigation keep separate layout space", async ({
+  page,
+}, info) => {
+  await enter(page, info);
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await selectSettingsSection(page, /^(本地数据与模型包|对话数据) /);
+    const row = page.locator('[data-settings-target="conversation-data"]');
+    const label = (await row.locator("strong").boundingBox())!;
+    const warning = (await row.locator("small").boundingBox())!;
+    const clear = (await row.getByRole("button").boundingBox())!;
+    expect(warning.y - (label.y + label.height)).toBeGreaterThanOrEqual(4);
+    if (width === 390) {
+      expect(clear.y - (warning.y + warning.height)).toBeGreaterThanOrEqual(8);
+    } else {
+      expect(clear.x - (warning.x + warning.width)).toBeGreaterThanOrEqual(12);
+    }
+
+    await selectSettingsSection(page, /日历账户与提醒设备/);
+    const shortcut = (await page
+      .getByRole("button", { name: "查看日程与提醒" })
+      .boundingBox())!;
+    const target = (await page
+      .locator('[data-settings-target="calendar-target"]')
+      .boundingBox())!;
+    expect(target.y - (shortcut.y + shortcut.height)).toBeGreaterThanOrEqual(
+      16,
+    );
   }
 });
 
