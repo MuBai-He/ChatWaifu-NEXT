@@ -267,12 +267,15 @@ export function PersonalAssistantSettingsSection({
 
   return (
     <div className="personal-assistant-settings">
-      <SettingsSectionIntro
-        icon="companion"
-        title={daily ? "日程与提醒" : "日历账户与提醒设备"}
-        description="在原账户管理日程与待办，桌宠负责到期提醒。"
-      />
-      {!daily && <CalendarTargets ready={Boolean(context.sessionId)} />}
+      {daily ? (
+        <SettingsSectionIntro
+          icon="companion"
+          title="日程与提醒"
+          description="在原账户管理日程与待办，桌宠负责到期提醒。"
+        />
+      ) : (
+        <CalendarTargets ready={Boolean(context.sessionId)} />
+      )}
       <SettingsGroup title="账户、日程与提醒" description={description}>
         {sessionId && (
           <div hidden={!daily}>

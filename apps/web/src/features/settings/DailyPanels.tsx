@@ -24,7 +24,11 @@ export function DailyPanels({
       )}
       {visited.has("work-agenda") && (
         <div hidden={selected !== "work-agenda"}>
-          <button type="button" onClick={openAccounts}>
+          <button
+            className="settings-return"
+            type="button"
+            onClick={openAccounts}
+          >
             日历账户、默认写入目标与提醒设备
           </button>
         </div>

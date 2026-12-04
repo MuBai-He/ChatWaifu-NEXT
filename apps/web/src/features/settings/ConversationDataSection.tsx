@@ -52,7 +52,7 @@ export function ConversationDataSection({
         <div
           data-settings-target="conversation-data"
           tabIndex={-1}
-          className="desktop-settings-danger-row"
+          className="settings-action-row desktop-settings-danger-row"
         >
           <div>
             <strong>重置对话与记忆</strong>

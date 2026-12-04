@@ -125,12 +125,22 @@
   }
 }
 
+.settings-scroll .settings-return {
+  margin-block-end: 20px;
+}
+.settings-scroll .personal-assistant-settings {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+}
+.settings-scroll .personal-assistant-settings > .desktop-settings-section-intro {
+  margin: 0;
+}
 .daily-nav {
   display: flex;
   flex-wrap: wrap;
   align-content: flex-start;
-  gap: 6px;
-  margin: 0 0 16px;
+  gap: 8px;
 }
 .settings-shell .daily-nav button {
   min-height: 44px;
