@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from control import ControlHandler, Controls, LocalLibrary, Refused
+from display import Display
 from metadata import MAX_ARTWORK, MediaResources
 from online_catalog import PROVIDERS
 from receivers import DLNA, AirPlay
@@ -205,6 +206,39 @@ class Music:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def do_POST(self):
+        host = self.headers.get("Host", "")
+        if (
+            self.path != "/display/v1/client"
+            or self.headers.get("X-CW2-Kiosk") != "1"
+            or host.partition(":")[0] != "127.0.0.1"
+            or self.headers.get("Origin", "http://" + host) != "http://" + host
+        ):
+            self.send_error(404)
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 256:
+                raise ValueError
+            self.connection.settimeout(3)
+            body = json.loads(self.rfile.read(size))
+            if not isinstance(body, dict) or not isinstance(body.get("page"), str):
+                raise ValueError
+            ack = body.get("ack")
+            if ack is not None and not isinstance(ack, str):
+                raise ValueError
+            reply = self.server.display.heartbeat(body["page"], ack)
+        except (OSError, ValueError):
+            self.send_error(400)
+            return
+        payload = json.dumps(reply).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
     def do_GET(self):
         music = self.server.music
@@ -452,13 +486,14 @@ def poll_local(music, stop):
         stop.wait(0.5)
 
 
-def serve_controls(address, port, token, controls, stop):
+def serve_controls(address, port, token, controls, stop, display):
     while not stop.is_set():
         try:
             with ThreadingHTTPServer((address, port), ControlHandler) as server:
                 server.timeout = 0.5
                 server.auth = b"Bearer " + token
                 server.controls = controls
+                server.display = display
                 while not stop.is_set():
                     server.handle_request()
         except OSError:
@@ -552,6 +587,7 @@ def main():
             packets = udp_packets(udp, stop)
         with ThreadingHTTPServer(("127.0.0.1", args.http_port), Handler) as server:
             server.music, server.stop = music, stop
+            server.display = Display()
             server.subscribers = threading.BoundedSemaphore(8)
             server.timeout = 0.5
             workers = [
@@ -579,6 +615,7 @@ def main():
                             control_token,
                             Controls(music, args.dlna_url, library),
                             stop,
+                            server.display,
                         ),
                         daemon=True,
                     )

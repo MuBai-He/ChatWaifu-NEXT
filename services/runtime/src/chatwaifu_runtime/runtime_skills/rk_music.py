@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import ipaddress
 import re
 from collections.abc import Awaitable, Callable
-from pathlib import Path
 
 import httpx
 from chatwaifu_protocol.base import JsonObject
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
+from pydantic import TypeAdapter, ValidationError
 
+from chatwaifu_runtime.config.rk_device import RkDeviceConfig
 from chatwaifu_runtime.runtime_skills.adapters import GenerationSkillContext
 from chatwaifu_runtime.runtime_skills.errors import SkillExecutionError
 
@@ -21,13 +20,6 @@ def playback_state(body: JsonObject) -> JsonObject:
     current = body.get("current")
     state = current.get("state") if isinstance(current, dict) else None
     return state if isinstance(state, dict) else {}
-
-
-class DeviceConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    address: str
-    port: int = Field(default=18794, ge=1, le=65535)
-    token: SecretStr = Field(min_length=32)
 
 
 def music_request(text: str) -> JsonObject | None:
@@ -72,19 +64,11 @@ def music_request(text: str) -> JsonObject | None:
 class RkMusic:
     def __init__(
         self,
-        path: Path,
+        config: RkDeviceConfig | None,
         read_turn: Callable[[GenerationSkillContext], Awaitable[str | None]],
     ) -> None:
         self._read_turn = read_turn
-        self._config = (
-            DeviceConfig.model_validate_json(path.read_text()) if path.is_file() else None
-        )
-        self._endpoint = ""
-        if self._config:
-            ip = ipaddress.ip_address(self._config.address)
-            if ip.version != 4 or ip.is_unspecified or not ip.is_private:
-                raise ValueError("RK music controls need a private IPv4 device address")
-            self._endpoint = f"http://{ip}:{self._config.port}/control/v1/action"
+        self._config = config
 
     @property
     def configured(self) -> bool:
@@ -104,22 +88,21 @@ class RkMusic:
         request = music_request(await self._read_turn(context) or "")
         if not self._config or request is None:
             raise SkillExecutionError("music_not_authorized", "请在当前对话明确说明要做的音乐操作")
-        headers = {"Authorization": f"Bearer {self._config.token.get_secret_value()}"}
+        headers = self._config.headers()
+        endpoint = f"{self._config.base_url}/action"
         try:
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(4.5, connect=1.8), trust_env=False, follow_redirects=False
             ) as client:
                 if request["action"] not in {"status", "list", "clock"}:
-                    first = await client.post(
-                        self._endpoint, headers=headers, json={"action": "status"}
-                    )
+                    first = await client.post(endpoint, headers=headers, json={"action": "status"})
                     first.raise_for_status()
                     state = playback_state(_DEVICE_REPLY.validate_json(first.content))
                     if state:
                         request["sessionId"] = state.get("sessionId")
                     if music_request(await self._read_turn(context) or "") is None:
                         raise SkillExecutionError("stale_music_turn", "这轮音乐指令已经结束")
-                result = await client.post(self._endpoint, headers=headers, json=request)
+                result = await client.post(endpoint, headers=headers, json=request)
                 if result.status_code not in {200, 409, 502}:
                     result.raise_for_status()
                 body = _DEVICE_REPLY.validate_json(result.content)

@@ -4,6 +4,7 @@ import "./features/chat/skill-confirmation-prompt.css";
 
 import { mountProduct } from "./product/mountProduct";
 import { ConnectedProduct, WebProductApp } from "./product/web/WebProductApp";
+import { startKioskReload } from "./product/web/startKioskReload";
 import { resolveWebSurface } from "./product/web/webSurface";
 import "./features/settings/settings-controls.css";
 
@@ -32,3 +33,10 @@ mountProduct({
       />
     ),
 });
+
+if (
+  import.meta.env.VITE_CW2_RK_DISPLAY === "1" &&
+  window.location.hostname === "127.0.0.1"
+) {
+  startKioskReload();
+}
