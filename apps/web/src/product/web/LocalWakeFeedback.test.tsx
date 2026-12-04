@@ -38,6 +38,10 @@ it("keeps the ring visible throughout the active call", async () => {
 
   for (const active of [
     "transcribing",
+    "thinking",
+    "listening",
+    "transcribing",
+    "thinking",
     "speaking_xiaoai",
     "follow_up",
     "speaking",
