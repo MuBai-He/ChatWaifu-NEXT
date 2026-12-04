@@ -129,6 +129,11 @@ for the same track.
 The layout accepts an optional same-origin `lyricsRef` under
 `/music/v1/`. Text is either `{"kind":"plain","text":"…"}` or
 `{"kind":"timed","lines":[{"startMs":70000,"text":"…"}]}`.
+Timed lines can also carry a `translation` and timestamped `words`.
+NetEase YRC supplies word start times and durations. The bridge falls back
+to LRC when word timings are unavailable and pairs translated lines by
+timestamp within the matched recording. **双语歌词** appears for tracks
+with aligned translations and remembers the preference on this display.
 If a receiver has no synchronized position, available lyrics are shown as
 plain text. Artwork can be a bounded image data URL or a same-origin music
 asset. The bridge serves those references through the board's music
@@ -203,3 +208,7 @@ location = /display/v1/client {
 `graphical-session.target`，服务段设 `Restart=always` 和 `RestartSec=3`。
 开关只变更下次图形登录时的启动状态。热重载由当前板端网页执行，下一份页面用
 一次性回执确认。设备离线或超时会在控制端提示。构图和音乐模式仍按各自客户端保存。
+
+如果重载已经收到回执，但实际屏幕的进度、人物和设置面板仍停在旧帧，在板上执行
+`systemctl --user restart chatwaifu-web-local.service` 可重新打开显示窗口。
+用屏幕上的进度变化及设置面板的开闭确认恢复。AirPlay 接收和音乐桥各自独立运行。

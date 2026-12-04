@@ -1,5 +1,5 @@
 .vn-shell {
-  --music-motion: 540ms cubic-bezier(0.18, 0.8, 0.2, 1);
+  --music-motion: 680ms cubic-bezier(0.42, 0, 0.24, 1);
 }
 
 .vn-shell .vn-avatar {
@@ -43,7 +43,6 @@
     -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC",
     sans-serif;
   pointer-events: none;
-  will-change: transform, opacity;
   opacity: 0;
   visibility: hidden;
   transform: translateX(-35%);
@@ -131,6 +130,18 @@
   outline-offset: 3px;
 }
 
+.music-scene-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.5em;
+}
+
+.music-scene-actions button[aria-pressed="true"] {
+  background: rgb(255 245 252 / 23%);
+  border-color: rgb(255 245 252 / 60%);
+}
+
 .music-scene-lyrics {
   --music-lyric-size: clamp(1.625rem, 5.18vh, 4rem);
   position: absolute;
@@ -186,9 +197,9 @@
 
 .music-lyric-list .music-lyric-fit {
   min-height: 1.22em;
-  transform-origin: left top;
+  transform-origin: left center;
   transform: scale(0.75);
-  opacity: 0.7;
+  opacity: 0.76;
   transition:
     transform 280ms cubic-bezier(0.18, 0.82, 0.24, 1),
     opacity 260ms ease;
@@ -202,6 +213,14 @@
 .music-lyric-list li[data-distance="3"] .music-lyric-fit {
   opacity: 0.32;
   transform: scale(0.66);
+}
+
+.music-lyric-list li[data-past="true"] .music-lyric-fit {
+  opacity: 0.34;
+}
+
+.music-lyric-list li[data-past="true"][data-distance="3"] .music-lyric-fit {
+  opacity: 0.24;
 }
 
 .music-lyric-list li[aria-current="true"] .music-lyric-fit {
@@ -242,8 +261,43 @@
   }
 }
 
+.music-lyric-list {
+  --music-unsung: rgb(247 234 234 / 42%);
+}
+
 .music-lyric-word[data-sung="false"] {
-  color: rgb(247 234 234 / 63%);
+  color: var(--music-unsung);
+}
+
+.music-lyric-word[data-filling] {
+  background-clip: text;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.music-lyric-translation {
+  display: block;
+  margin-top: 0.22em;
+  font-size: 0.54em;
+  font-weight: 500;
+  line-height: 1.28;
+  opacity: 0.84;
+}
+
+.music-scene[data-open="true"]
+  :is(.music-timed-viewport, .music-plain-lyrics, .music-recent-lyrics) {
+  animation: music-lyrics-arrive 360ms ease-out;
+}
+
+@keyframes music-lyrics-arrive {
+  from {
+    translate: -1.4rem 0;
+    opacity: 0;
+  }
+  to {
+    translate: 0 0;
+    opacity: 1;
+  }
 }
 
 .music-lyrics-status,
@@ -394,6 +448,8 @@
   }
 
   .music-sender-lyric,
+  .music-scene[data-open="true"]
+    :is(.music-timed-viewport, .music-plain-lyrics, .music-recent-lyrics),
   .music-lyric-list .music-lyric-fit {
     animation: none;
     transition: none;

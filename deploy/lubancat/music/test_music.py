@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 from bridge import KodiOutput, Music, read_airplay, udp_packets
-from metadata import MediaResources, parse_lyrics
+from metadata import MediaResources, catalog_lyrics, parse_lyrics
+from online_catalog import CatalogLyrics
 from receivers import DLNA, AirPlay
 
 
@@ -348,7 +349,10 @@ class MusicTests(unittest.TestCase):
                     ]
                 }
             },
-            "/api/song/lyric": {"lrc": {"lyric": "[00:01]First line\n[00:04]Second line"}},
+            "/api/song/lyric": {
+                "lrc": {"lyric": "[00:01]First line\n[00:04]Second line"},
+                "tlyric": {"lyric": "[00:01]第一句\n[00:02]没有对应原文\n[00:04]Second line"},
+            },
             "/api/song/detail/": {"songs": [{"id": 71, "album": {"picUrl": cover}}]},
         }
 
@@ -368,7 +372,24 @@ class MusicTests(unittest.TestCase):
         self.assertEqual(lyrics["match"]["platform"], "netease")
         self.assertEqual(lyrics["match"]["id"], "71")
         self.assertEqual(lyrics["lines"][1]["startMs"], 4000)
+        self.assertEqual(lyrics["lines"][0]["translation"], "第一句")
+        self.assertNotIn("translation", lyrics["lines"][1])
         self.assertEqual(requests.call_count, 5)
+
+    def test_yrc_preserves_words_and_uses_the_matching_translation_clock(self):
+        source = CatalogLyrics(
+            lrc="[00:02]One two",
+            translated="[00:02]旧时间轴",
+            yrc="[1500,800](1500,200,0)One (1750,550,0)two",
+            yrc_translated="[00:01.500]一二",
+        )
+        row = catalog_lyrics(source)["lines"][0]
+        self.assertEqual(
+            (row["startMs"], row["text"], row["translation"]), (1500, "One two", "一二")
+        )
+        self.assertEqual(row["words"][1], {"startMs": 1750, "durationMs": 550, "text": "two"})
+        fallback = catalog_lyrics(CatalogLyrics(source.lrc, source.translated, "[1500,800]bad"))
+        self.assertEqual(fallback["lines"][0]["translation"], "旧时间轴")
 
     def test_dlna_lyrics_and_artwork_are_scoped_to_the_current_track(self):
         resources = MediaResources(media_origins=["http://media.local:52184"])

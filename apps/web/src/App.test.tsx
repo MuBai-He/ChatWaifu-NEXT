@@ -233,7 +233,11 @@ describe("ChatWaifu usable demo", () => {
                 lines: [
                   { startMs: 65000, text: "把旧信折起来" },
                   { startMs: 67000, text: "水面再亮一盏灯" },
-                  { startMs: 69000, text: "下一站沿着河走" },
+                  {
+                    startMs: 69000,
+                    text: "下一站沿着河走",
+                    translation: "Walk along the river",
+                  },
                 ],
               }),
             )
@@ -333,6 +337,26 @@ describe("ChatWaifu usable demo", () => {
           .closest("li")
           ?.getAttribute("aria-current"),
       ).toBe("true");
+      const translation = screen.getByRole("button", { name: "双语歌词" });
+      expect(translation.getAttribute("aria-pressed")).toBe("false");
+      expect(screen.queryByText("Walk along the river")).toBeNull();
+      fireEvent.click(translation);
+      expect(
+        screen
+          .getByText("Walk along the river")
+          .closest("li")
+          ?.getAttribute("aria-current"),
+      ).toBe("true");
+      expect(
+        screen
+          .getByText("水面再亮一盏灯", { selector: ".music-lyric-fit" })
+          .closest("li")
+          ?.getAttribute("data-past"),
+      ).toBe("true");
+      expect(screen.getByRole<HTMLProgressElement>("progressbar").value).toBe(
+        70000,
+      );
+      fireEvent.click(translation);
       expect(
         fetchLyrics.mock.calls.filter(
           ([input]) => typeof input === "string" && input.endsWith(lyricsRef),

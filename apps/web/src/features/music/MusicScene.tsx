@@ -2,6 +2,7 @@ import { Airplay, Cast, ChevronLeft, Music2 } from "lucide-react";
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -18,9 +19,14 @@ const lyricsSchema = z.discriminatedUnion("kind", [
         z.object({
           startMs: z.number().nonnegative(),
           text: z.string(),
+          translation: z.string().max(1000).optional(),
           words: z
             .array(
-              z.object({ startMs: z.number().nonnegative(), text: z.string() }),
+              z.object({
+                startMs: z.number().nonnegative(),
+                durationMs: z.number().nonnegative().optional(),
+                text: z.string(),
+              }),
             )
             .max(160)
             .optional(),
@@ -31,6 +37,7 @@ const lyricsSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("plain"), text: z.string().max(40_000) }),
 ]);
 type Lyrics = z.infer<typeof lyricsSchema>;
+const translationPreference = "chatwaifu.web.music-translation.v1";
 
 function musicAsset(ref: string | undefined, kind: "lyrics" | "artwork") {
   if (!ref) return undefined;
@@ -122,6 +129,26 @@ export function MusicScene({
     `${sessionKey}/${track.id}`,
     musicAsset(track.lyricsRef, "lyrics"),
   );
+  const hasTranslation = useMemo(
+    () =>
+      lyrics?.kind === "timed" && lyrics.lines.some((line) => line.translation),
+    [lyrics],
+  );
+  const [bilingual, setBilingual] = useState(() => {
+    try {
+      return localStorage.getItem(translationPreference) === "true";
+    } catch {
+      return false;
+    }
+  });
+  function toggleTranslation() {
+    setBilingual(!bilingual);
+    try {
+      localStorage.setItem(translationPreference, String(!bilingual));
+    } catch {
+      /* The current session can still show bilingual lyrics. */
+    }
+  }
 
   useEffect(() => {
     if (!advancing) return;
@@ -161,10 +188,21 @@ export function MusicScene({
           </span>
           {status ? <span role="status">{status}</span> : null}
         </div>
-        <button type="button" onClick={onDismiss}>
-          <ChevronLeft aria-hidden="true" />
-          返回对话
-        </button>
+        <div className="music-scene-actions">
+          {hasTranslation && (
+            <button
+              type="button"
+              aria-pressed={bilingual}
+              onClick={toggleTranslation}
+            >
+              双语歌词
+            </button>
+          )}
+          <button type="button" onClick={onDismiss}>
+            <ChevronLeft aria-hidden="true" />
+            返回对话
+          </button>
+        </div>
       </header>
       <div className="music-scene-lyrics" aria-label="歌词">
         {lyrics?.kind === "timed" && lyrics.lines.length > 0 ? (
@@ -173,6 +211,7 @@ export function MusicScene({
             lines={lyrics.lines}
             position={position}
             moving={advancing}
+            bilingual={bilingual}
           />
         ) : lyrics?.kind === "plain" && lyrics.text.trim() ? (
           <p className="music-plain-lyrics">{lyrics.text}</p>
@@ -186,6 +225,7 @@ export function MusicScene({
                   className={distance === 0 ? "music-sender-lyric" : undefined}
                   aria-current={distance === 0 ? "true" : undefined}
                   data-distance={distance}
+                  data-past={distance > 0}
                 >
                   <FittedLyric text={line} />
                 </li>
@@ -298,10 +338,12 @@ function TimedLyrics({
   lines,
   position,
   moving,
+  bilingual,
 }: {
   lines: Extract<Lyrics, { kind: "timed" }>["lines"];
   position: number | undefined;
   moving: boolean;
+  bilingual: boolean;
 }) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLOListElement>(null);
@@ -388,7 +430,13 @@ function TimedLyrics({
   if (position === undefined) {
     return (
       <p className="music-plain-lyrics">
-        {lines.map((line) => line.text).join("\n")}
+        {lines
+          .map((line) =>
+            bilingual && line.translation
+              ? line.text + "\n" + line.translation
+              : line.text,
+          )
+          .join("\n")}
       </p>
     );
   }
@@ -405,21 +453,46 @@ function TimedLyrics({
               data-lyric-index={lyricIndex}
               aria-current={distance === 0 ? "true" : undefined}
               data-distance={Math.min(3, distance)}
+              data-past={lyricIndex < current}
             >
               <FittedLyric text={line.text}>
                 {line.words?.length
-                  ? line.words.map((word, wordIndex) => (
-                      <span
-                        key={wordIndex}
-                        className="music-lyric-word"
-                        data-sung={
-                          distance === 0 ? word.startMs <= position : undefined
-                        }
-                      >
-                        {word.text}
-                      </span>
-                    ))
+                  ? line.words.map((word, wordIndex) => {
+                      const duration =
+                        word.durationMs ??
+                        (line.words?.[wordIndex + 1]?.startMs ?? word.startMs) -
+                          word.startMs;
+                      const elapsed = position - word.startMs;
+                      const filling =
+                        distance === 0 && elapsed >= 0 && elapsed < duration;
+                      return (
+                        <span
+                          key={wordIndex}
+                          className="music-lyric-word"
+                          data-sung={
+                            distance === 0
+                              ? word.startMs <= position
+                              : undefined
+                          }
+                          style={
+                            filling
+                              ? {
+                                  backgroundImage: `linear-gradient(to right, currentColor ${(elapsed / duration) * 100}%, var(--music-unsung) 0%)`,
+                                }
+                              : undefined
+                          }
+                          data-filling={filling || undefined}
+                        >
+                          {word.text}
+                        </span>
+                      );
+                    })
                   : line.text}
+                {bilingual && line.translation && (
+                  <span className="music-lyric-translation" lang="zh">
+                    {line.translation}
+                  </span>
+                )}
               </FittedLyric>
             </li>
           );
