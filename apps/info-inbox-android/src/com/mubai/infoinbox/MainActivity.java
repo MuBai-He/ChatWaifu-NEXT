@@ -547,7 +547,7 @@ public final class MainActivity extends Activity {
     }, !review);
     suggestions.setSelected(review);
     sources.setSelected(!review);
-    NativeUi.actions(this,container,suggestions,sources);
+    NativeUi.actions(this, container, suggestions, sources).setPadding(0, 0, 0, dp(8));
   }
 
   private void inbox() {
