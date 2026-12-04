@@ -1667,6 +1667,7 @@ class ConversationService:
             history = await self._repository.prepare_history(accepted.generation_id, history)
             if (
                 options.origin in {"home_assistant", "voice", "local_text"}
+                and options.image_loader is None
                 and self._resolve_device_turn is not None
                 and (options.allowed_skill_ids is None or "home.light" in options.allowed_skill_ids)
                 and options.allow_tools
