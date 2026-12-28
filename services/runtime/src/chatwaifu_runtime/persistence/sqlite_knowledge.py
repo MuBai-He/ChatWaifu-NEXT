@@ -755,11 +755,20 @@ class SQLiteKnowledgeRepository:
                     "DELETE FROM knowledge_fts WHERE owner=? AND record_id=?",
                     (owner, record.record_id),
                 )
+                if current.kind != "source" and current.confirmed:
+                    await c.execute(
+                        "DELETE FROM knowledge_confirmed_fts WHERE owner=? AND record_id=?",
+                        (owner, record.record_id),
+                    )
             if not record.deleted:
-                await c.execute(
-                    "INSERT INTO knowledge_fts VALUES(?,?,?)",
-                    (owner, record.record_id, self.lexical(record.title + " " + record.text)),
+                projection = (
+                    owner,
+                    record.record_id,
+                    self.lexical(record.title + " " + record.text),
                 )
+                await c.execute("INSERT INTO knowledge_fts VALUES(?,?,?)", projection)
+                if record.confirmed and record.kind != "source":
+                    await c.execute("INSERT INTO knowledge_confirmed_fts VALUES(?,?,?)", projection)
             if (
                 record.confirmed
                 and record.kind in ("memory", "todo", "event")
@@ -1298,6 +1307,7 @@ class SQLiteKnowledgeRepository:
         collection: bool = False,
         before: tuple[int, str] | None = None,
         prefer_phrase: bool = False,
+        for_prompt: bool = False,
     ) -> list[aiosqlite.Row]:
         args: list[object] = [owner]
         sql = (
@@ -1305,8 +1315,27 @@ class SQLiteKnowledgeRepository:
             "knowledge_policies p ON p.owner=r.owner AND p.room_id=r.room_id "
             "WHERE r.owner=? AND r.deleted=0 AND coalesce(p.excluded,0)=0"
         )
-        if collection:
+        if collection or for_prompt:
             sql += " AND r.kind IN ('memory','reference','todo','event')"
+        if for_prompt:
+            # Apply scope and type BEFORE the candidate limit. The source archive
+            # is much larger than the confirmed collection. A stale parent must
+            # not crowd out a current fact, even when its own room is allowed.
+            sql += """
+                AND r.confirmed=1
+                AND json_extract(r.payload,'$.origin.source_type') IS NOT 'formal_memory'
+                AND json_extract(r.payload,'$.state') NOT IN ('cancelled','completed')
+                AND NOT EXISTS (
+                    SELECT 1 FROM json_each(r.payload,'$.source_refs') ref
+                    LEFT JOIN knowledge_records parent ON parent.owner=r.owner
+                      AND parent.record_id=json_extract(ref.value,'$.record_id')
+                      AND parent.revision=json_extract(ref.value,'$.revision')
+                    LEFT JOIN knowledge_policies pp ON pp.owner=parent.owner
+                      AND pp.room_id=parent.room_id
+                    WHERE parent.record_id IS NULL OR parent.deleted OR parent.kind!='source'
+                       OR pp.excluded=1
+                )
+            """
         if before is not None:
             sql += " AND (r.updated_at < ? OR (r.updated_at = ? AND r.record_id < ?))"
             args.extend([before[0], before[0], before[1]])
@@ -1322,13 +1351,24 @@ class SQLiteKnowledgeRepository:
             match = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
             if not match:
                 return []
+            index = "knowledge_confirmed_fts" if for_prompt else "knowledge_fts"
             sql += (
-                " AND r.record_id IN (SELECT record_id FROM knowledge_fts WHERE "
-                "knowledge_fts MATCH ? AND owner=?)"
+                f" AND r.record_id IN (SELECT record_id FROM {index} WHERE "
+                f"{index} MATCH ? AND owner=?)"
             )
             args.extend([match, owner])
         # The paged list must keep the same order as its timestamp/id cursor.
-        if prefer_phrase and len(query.strip()) >= 3:
+        if for_prompt:
+            sql += """
+                ORDER BY (lower(json_extract(r.payload,'$.title'))=?) DESC,
+                    (instr(lower(json_extract(r.payload,'$.title')),?)>0) DESC,
+                    (length(json_extract(r.payload,'$.title'))>=3
+                      AND instr(?,lower(json_extract(r.payload,'$.title')))>0) DESC,
+                    (instr(lower(json_extract(r.payload,'$.text')),?)>0) DESC,
+                    r.updated_at DESC,r.record_id DESC LIMIT ?
+            """
+            args.extend([query.strip().lower()] * 4)
+        elif prefer_phrase and len(query.strip()) >= 3:
             sql += (
                 " ORDER BY (instr(lower(json_extract(r.payload,'$.text')),?) > 0) DESC,"
                 " r.updated_at DESC, r.record_id DESC LIMIT ?"
@@ -1338,6 +1378,10 @@ class SQLiteKnowledgeRepository:
             sql += " ORDER BY r.updated_at DESC, r.record_id DESC LIMIT ?"
         args.append(min(500, limit))
         return await self.db.fetchall(sql, args)
+
+    async def recall_candidates(self, owner: str, query: str) -> list[Record]:
+        rows = await self._record_rows(owner, query=query, limit=48, for_prompt=True)
+        return [Record.model_validate_json(row[0]) for row in rows]
 
     async def records(
         self, owner: str, *, query: str = "", kind: str | None = None, limit: int = 100

@@ -1,7 +1,7 @@
 """Owner admission and durable sync semantics through actual Runtime HTTP/SQLite."""
 
 from typing import Any, Protocol, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from chatwaifu_protocol.base import JsonObject
@@ -231,6 +231,65 @@ def test_viewer_credential_is_session_bound_and_cannot_escape_knowledge(sync: Sy
     )
 
 
+def test_conversation_recall_filters_raw_sources_before_ranking_and_packing(
+    sync: SyncFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import AsyncIterator
+
+    from chatwaifu_runtime.providers.contracts import (
+        LlmRequest,
+        LlmResponseCompleted,
+        LlmStreamEvent,
+        LlmTextDelta,
+    )
+    from chatwaifu_runtime.providers.demo_llm import DemoLlmProvider
+
+    c, session, _, push = sync
+    runtime = cast(RuntimeContainer, cast(FastAPI, c.app).state.container)
+    runtime.knowledge.enabled = True
+    calls: list[LlmRequest] = []
+
+    async def stream(self: DemoLlmProvider, request: LlmRequest) -> AsyncIterator[LlmStreamEvent]:
+        calls.append(request)
+        yield LlmTextDelta("模拟答复")
+        yield LlmResponseCompleted("stop")
+
+    monkeypatch.setattr(DemoLlmProvider, "stream", stream)
+    title = "海岬排练室"
+    keep = mutation(
+        "memo:target",
+        kind="memory",
+        title=title,
+        text="地点在北门蓝房间。" + "合成说明" * 65,
+        confirmed=True,
+    )
+    secret = mutation(
+        "memo:secret", kind="memory", title=title, text="密码是虚构标记", confirmed=True
+    )
+    assert push(keep, secret).status_code == 200
+    assert (
+        push(*(mutation(f"raw:{i}", text=title + "原文噪声") for i in range(24))).status_code == 200
+    )
+    assert c.portal
+    packet = c.portal.call(
+        runtime.memory.retrieve_context, UUID(session), uuid4(), "default", title
+    )
+    assert [r.evidence.reference for r in packet.knowledge_evidence] == ["memo:target"]
+    assert packet.knowledge_evidence[0].subject == "reported_legacy"
+    reply = c.post(f"/v1/sessions/{session}/turns", json={"text": "请回忆一下海岬排练室的情况"})
+    assert reply.status_code == 202
+    from runtime_wait import wait_for_generation_terminal
+
+    wait_for_generation_terminal(c, UUID(reply.json()["generation_id"]))
+    assert any("北门蓝房间" in repr(call.context) for call in calls)
+    assert all("北门蓝房间" not in repr(call.history) for call in calls)
+    assert all("虚构标记" not in repr(call) and "原文噪声" not in repr(call) for call in calls)
+    unrelated = c.portal.call(
+        runtime.memory.retrieve_context, UUID(session), uuid4(), "default", "未收录的石墨台灯"
+    )
+    assert not unrelated.knowledge_evidence
+
+
 def test_derived_record_is_not_retrievable_after_source_exclusion(sync: SyncFixture) -> None:
     c, s, _d, push = sync
     assert push(mutation()).status_code == 200
@@ -403,6 +462,10 @@ def test_withdrawal_hides_evidence_and_derivatives_but_preserves_private_archive
     assert not c.portal.call(
         db.fetchall,
         "SELECT record_id FROM knowledge_fts WHERE record_id IN ('source:one','memory:summary')",
+    )
+    assert not c.portal.call(
+        db.fetchall,
+        "SELECT 1 FROM knowledge_confirmed_fts WHERE record_id IN ('source:one','memory:summary')",
     )
     assert push({**mutation(revision=2), "action": "forget"}, epoch=epoch).status_code == 200
     assert not c.portal.call(

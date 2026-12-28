@@ -110,6 +110,7 @@ from chatwaifu_runtime.index_orchestration.service import IndexRebuildService
 from chatwaifu_runtime.information.service import PersonalInformationService
 from chatwaifu_runtime.knowledge.contracts import Citation, QueryRequest
 from chatwaifu_runtime.knowledge.memory_graph import KnowledgeMemoryGraph
+from chatwaifu_runtime.knowledge.recall import excerpt, rank_confirmed
 from chatwaifu_runtime.knowledge.retrieval import KnowledgeRetrieval
 from chatwaifu_runtime.knowledge.service import KnowledgeService
 from chatwaifu_runtime.knowledge.skill import KnowledgeSearchSkill
@@ -1535,58 +1536,27 @@ class RuntimeContainer:
     async def _knowledge_context(
         self, session_id: UUID, query: str, budget: int
     ) -> list[KnowledgeExcerpt]:
-        if not self.knowledge.enabled or budget <= 0:
+        if (
+            not self.knowledge.enabled
+            or self.knowledge.local_only
+            or not query.strip()
+            or budget <= 0
+        ):
             return []
         owner = await self.knowledge.owner(session_id)
-        rows = await self.knowledge.repository.records(owner, query=query, limit=12)
+        query = query.strip()[:500]
+        rows = await self.knowledge.repository.recall_candidates(owner, query)
         result: list[KnowledgeExcerpt] = []
-        for record in rows:
-            if (
-                not record.confirmed
-                or record.kind == "source"
-                or record.origin.get("source_type") == "formal_memory"
+        for record in rank_confirmed(query, rows):
+            item = excerpt(record, budget)
+            if item is None or not await self.knowledge.repository.eligible(
+                owner, Citation(record_id=record.record_id, revision=record.revision)
             ):
                 continue
-            text = (
-                json.dumps(
-                    {
-                        "summary": record.title,
-                        "evidence_or_assertion": record.text,
-                        "acceptance": record.origin.get("acceptance", "human"),
-                        "source_type": record.origin.get("source_type", "legacy_import"),
-                    },
-                    ensure_ascii=False,
-                )
-                if record.kind == "memory"
-                else record.text or record.title
-            )
-            if record.kind in {"todo", "event"}:
-                text = json.dumps(
-                    {
-                        "description": text,
-                        "state": record.state,
-                        "timezone": record.timezone,
-                        "starts_at": record.starts_at,
-                        "ends_at": record.ends_at,
-                        "due_at": record.due_at,
-                    },
-                    ensure_ascii=False,
-                )
-            cost = max(1, len(text))
-            if cost > budget or len(text) > 2400:
-                continue
-            budget -= cost
-            result.append(
-                KnowledgeExcerpt(
-                    evidence=EvidenceRef(
-                        kind="knowledge", reference=record.record_id, revision=record.revision
-                    ),
-                    text=text[:2400],
-                    confirmed=record.confirmed,
-                    subject=str(record.origin.get("subject_policy") or "reported_legacy"),
-                    occurred_at=record.occurred_at,
-                )
-            )
+            result.append(item)
+            budget -= len(item.text)
+            if budget <= 0:
+                break
         return result
 
     def _task_context_current(self, task: AgentTask) -> None:

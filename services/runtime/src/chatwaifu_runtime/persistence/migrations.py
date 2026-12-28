@@ -1669,6 +1669,14 @@ MIGRATIONS = (
             reason TEXT NOT NULL,
             retry_at INTEGER
         );
+        -- A common two-character term must not materialize every matching
+        -- message in the archive just to rank a few confirmed records.
+        CREATE VIRTUAL TABLE knowledge_confirmed_fts
+            USING fts5(owner UNINDEXED,record_id UNINDEXED,text);
+        INSERT INTO knowledge_confirmed_fts(owner,record_id,text)
+            SELECT f.owner,f.record_id,f.text FROM knowledge_fts f
+            JOIN knowledge_records r ON f.owner=r.owner AND f.record_id=r.record_id
+            WHERE r.deleted=0 AND r.confirmed=1 AND r.kind!='source';
         CREATE INDEX knowledge_sources_by_room_time
             ON knowledge_records(owner,room_id,json_extract(payload,'$.occurred_at') DESC,record_id)
             WHERE kind='source' AND deleted=0;

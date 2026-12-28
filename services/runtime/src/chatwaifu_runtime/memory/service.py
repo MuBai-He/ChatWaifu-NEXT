@@ -727,12 +727,17 @@ class MemoryService:
             epoch = self.knowledge_epoch
             try:
                 async with asyncio.timeout(2):
-                    evidence = await self.knowledge_recall(
-                        session_id, query, max(0, token_budget // 3)
-                    )
+                    # Retrieval is budgeted in characters. The prompt compiler
+                    # independently accounts for the full serialized envelope.
+                    remaining = max(0, token_budget - packet.token_budget_used)
+                    evidence = await self.knowledge_recall(session_id, query, remaining)
+                if epoch != self.knowledge_epoch:
+                    evidence = []
                 packet = packet.model_copy(
                     update={
-                        "knowledge_evidence": evidence if epoch == self.knowledge_epoch else [],
+                        "knowledge_evidence": evidence,
+                        "token_budget_used": packet.token_budget_used
+                        + sum(len(item.text) for item in evidence),
                         "knowledge_epoch": epoch,
                     }
                 )

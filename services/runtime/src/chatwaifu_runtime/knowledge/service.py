@@ -47,6 +47,7 @@ class KnowledgeRepository(Protocol):
     async def records(
         self, owner: str, *, query: str = "", kind: str | None = None, limit: int = 100
     ) -> list[Record]: ...
+    async def recall_candidates(self, owner: str, query: str) -> list[Record]: ...
     async def records_page(
         self,
         owner: str,
