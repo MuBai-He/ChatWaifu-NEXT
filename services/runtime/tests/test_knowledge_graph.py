@@ -133,6 +133,10 @@ async def test_corrected_source_fences_old_result(graph: GraphFixture) -> None:
     assert job
     await sources.push("local", body(message(revision=1, text="改周五")))
     assert not await repository.publish(job, projection())
+    # The older episode is fenced immediately but owns its room until cleanup finishes.
+    assert not await repository.renew(job)
+    assert await repository.claim() is None
+    await repository.fail(job, cancelled=True)
     newer = await repository.claim()
     assert newer
     assert await repository.publish(newer, projection(rev=2))
@@ -474,3 +478,216 @@ async def test_explicit_unlimited_history_bypasses_daily_cap(graph: GraphFixture
     assert await jobs.claim() is None
     jobs.history_limit = 0
     assert await jobs.claim() is not None
+
+
+async def test_room_leases_expiry_and_shared_provider_backoff(graph: GraphFixture) -> None:
+    import asyncio
+
+    sources, jobs = graph
+    different = message("other")
+    different.record.room_id = "room:other"
+    await sources.push("local", body(message(), message("two"), different))
+    a, b = await asyncio.gather(jobs.claim(), jobs.claim())
+    assert a and b
+    assert Record.model_validate(a["record"]).room_id != Record.model_validate(b["record"]).room_id
+    assert await jobs.claim() is None
+    await jobs.db.execute("UPDATE knowledge_jobs SET lease_until=0 WHERE job_id=?", (a["job_id"],))
+    assert not await jobs.renew(a)
+    assert not await jobs.publish(a, Projection())
+    fresh = await jobs.claim()
+    assert fresh and fresh["lease"] != a["lease"]
+    await jobs.fail(fresh, error_code="provider_http_429")
+    await jobs.fail(b, cancelled=True)
+    row = await jobs.db.fetchone(
+        "SELECT state,attempts,next_attempt FROM knowledge_jobs WHERE job_id=?", (fresh["job_id"],)
+    )
+    assert row and row[0] == "pending" and row[1] == 0 and row[2] > 0
+    assert await jobs.claim() is None  # Includes the other, now idle room.
+    await jobs.db.execute(
+        "INSERT INTO knowledge_jobs (job_id,owner,record_id,revision,policy_epoch,"
+        "action,state,historical,created_at) "
+        "VALUES ('cleanup','local','source:one',1,0,'remove','pending',0,0)"
+    )
+    cleanup = await jobs.claim()
+    assert cleanup and cleanup["action"] == "remove"
+    assert await jobs.complete_removal(cleanup)
+
+
+async def test_rebuild_drops_old_evidence_after_source_correction(graph: GraphFixture) -> None:
+    sources, jobs = graph
+    await sources.push("local", body(message()))
+    job = await jobs.claim()
+    assert job and await jobs.publish(job, projection())
+    assert len([page async for page in jobs.rebuild_pages()]) == 1
+    await sources.push("local", body(message(revision=1, text="更正")))
+    assert not [page async for page in jobs.rebuild_pages()]
+    assert not (await jobs.graph("local"))["edges"]
+
+
+async def test_retry_only_releases_a_bounded_batch_with_removal_priority(
+    graph: GraphFixture,
+) -> None:
+    _, jobs = graph
+    await jobs.db.execute(
+        """WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50)
+        INSERT INTO knowledge_jobs (job_id,owner,record_id,revision,policy_epoch,
+        action,state,historical,created_at)
+        SELECT 'job:'||i,'local','source:'||i,1,0,
+        CASE WHEN i=1 THEN 'remove' ELSE 'index' END,'failed',0,i FROM n"""
+    )
+    await jobs.retry_failed("local")
+    pending = await jobs.db.fetchall("SELECT action FROM knowledge_jobs WHERE state='pending'")
+    assert len(pending) == 20
+    assert sum(row[0] == "remove" for row in pending) == 1
+
+
+async def test_local_only_and_legacy_parallel_worker_do_not_touch_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools.knowledge_worker import run
+
+    config, env = tmp_path / "test.toml", tmp_path / "test.env"
+    db = tmp_path / "never.db"
+    monkeypatch.delenv("CW2_KNOWLEDGE_CONCURRENCY", raising=False)
+    env.write_text("CW2_KNOWLEDGE_CONCURRENCY=8\n")
+    content = f"""[storage]
+database_path = "{db}"
+[knowledge]
+enabled = true
+neo4j_password = "fixture"
+"""
+    config.write_text(content + "local_only = true\n")
+    await run(config, env, concurrency=2)
+    await run(config, env, rebuild_index=True, reuse_vectors=True)
+    config.write_text(content)
+    await run(config, env)
+    assert not db.exists()
+
+
+async def test_graph_cache_reuses_only_same_owner_room_space_and_valid_data() -> None:
+    pytest.importorskip("graphiti_core")
+    from chatwaifu_runtime.knowledge.adapters.graphiti_index import RuntimeEmbedder, group_id
+
+    class Embeddings:
+        model = "a"
+        calls = 0
+        change_route = False
+
+        def embedding_fingerprint(self) -> str:
+            return self.model
+
+        async def embed(self, inputs: Sequence[str]) -> list[list[float]]:
+            self.calls += 1
+            if self.change_route:
+                self.model = "c"
+            return [[1.0, 0.0] if self.model == "a" else [0.0, 1.0] for _ in inputs]
+
+    models = Embeddings()
+    embedder = RuntimeEmbedder(cast(Any, models))
+    room = group_id("local", "room")
+    for model in ("a", "b", "a"):
+        models.model = model
+        with embedder.scope(room, model):
+            expected = [1.0, 0.0] if model == "a" else [0.0, 1.0]
+            assert await embedder.create("fact") == expected
+    assert models.calls == 2
+    with embedder.scope(group_id("other", "room"), "a"):
+        await embedder.create("fact")
+    assert models.calls == 3
+    embedder.clear()
+    with embedder.scope(room, "a"):
+        embedder.remember(room, "a", "fact", [0.0, 0.0], rebuild=True)
+        await embedder.create("fact")
+        models.change_route = True
+        with pytest.raises(ValueError, match="embedding_route_changed"):
+            await embedder.create("changed")
+        models.change_route = False
+        models.model = "a"
+        await embedder.create("changed")
+    assert models.calls == 6
+
+
+@pytest.mark.parametrize(
+    ("code", "outage"),
+    [
+        ("http_400", False),
+        ("http_401", True),
+        ("http_403", True),
+        ("http_429", True),
+        ("http_502", True),
+        ("quota_exhausted", True),
+        ("route_paused", True),
+        ("timeout", True),
+    ],
+)
+async def test_graph_provider_error_classification(
+    graph: GraphFixture, code: str, outage: bool
+) -> None:
+    from chatwaifu_runtime.knowledge.indexer import KnowledgeIndexer
+    from chatwaifu_runtime.persistence.sqlite_knowledge import now_ms
+    from chatwaifu_runtime.providers.failures import ModelRouteFailure
+    from chatwaifu_runtime.providers.metering import model_trace
+
+    sources, jobs = graph
+    await sources.push("local", body(message()))
+
+    class Rejected:
+        async def index(self, owner: str, record: Record) -> Projection:
+            trace = model_trace.get()
+            assert trace and trace.owner == owner and trace.job_id
+            raise ModelRouteFailure(code, retry_seconds=600)
+
+    before = now_ms()
+    worker = KnowledgeIndexer(jobs, cast(Any, Rejected()))
+    assert await worker.run_once()
+    row = await jobs.db.fetchone(
+        "SELECT state,error_code,next_attempt,attempts FROM knowledge_jobs"
+    )
+    assert row and row[1] == "provider_" + code
+    if outage:
+        assert row[0] == "pending" and row[2] >= before + 600000 and row[3] == 0
+    else:
+        assert row[0] == "failed" and row[3] == 1
+
+
+async def test_graph_rebuild_reuses_only_a_verified_compatible_bank(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("graphiti_core")
+    from types import SimpleNamespace
+
+    from chatwaifu_runtime.knowledge.adapters import graphiti_index
+
+    expected_room = graphiti_index.group_id("local", "one")
+    fingerprint = "b"
+    queries: list[str] = []
+
+    async def query(sql: str, **kwargs: Any) -> tuple[list[dict[str, Any]], None, None]:
+        queries.append(sql)
+        if "CW2KnowledgeIndex" in sql:
+            return ([{"fingerprint": "a"}] if kwargs["fp"] == "a" else []), None, None
+        assert kwargs["groups"] == [expected_room]
+        if "Entity" in sql and not kwargs["after"]:
+            return (
+                [{"room": expected_room, "id": "node", "text": "a\nb", "vector": [1.0]}],
+                None,
+                None,
+            )
+        return [], None, None
+
+    fake = SimpleNamespace(driver=SimpleNamespace(execute_query=query))
+
+    def fake_graph(*args: object, **kwargs: object) -> SimpleNamespace:
+        return fake
+
+    monkeypatch.setattr(graphiti_index, "Graphiti", fake_graph)
+    models = SimpleNamespace(embedding_fingerprint=lambda: fingerprint)
+    index = graphiti_index.GraphitiIndex("", "", "", cast(Any, models))
+    with pytest.raises(ValueError, match="knowledge_reuse_model_mismatch"):
+        await index.prepare_reuse({"local": ["one"]})
+    assert len(queries) == 1
+    fingerprint = "a"
+    await index.prepare_reuse({"local": ["one"]})
+    with index.embedder.scope(expected_room, "a"):
+        assert await index.embedder.create("a b") == [1.0]
+    assert all("DELETE" not in sql for sql in queries)

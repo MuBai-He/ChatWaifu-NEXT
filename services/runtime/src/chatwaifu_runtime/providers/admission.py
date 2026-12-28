@@ -12,7 +12,10 @@ work_class: ContextVar[Literal["interactive", "background", "historical"]] = Con
 
 
 class ModelAdmission:
-    def __init__(self) -> None:
+    def __init__(self, *, background_slots: int = 3) -> None:
+        if not 1 <= background_slots <= 3:
+            raise ValueError("invalid background slot count")
+        self._background_slots = background_slots
         self._condition = asyncio.Condition()
         self._routes: dict[str, list[int]] = {}
 
@@ -29,8 +32,8 @@ class ModelAdmission:
             try:
                 await self._condition.wait_for(
                     lambda: (
-                        counts[0] < 4
-                        and (not background or counts[1] < 3)
+                        counts[0] < self._background_slots + 1
+                        and (not background or counts[1] < self._background_slots)
                         and (not historical or counts[2] < 1)
                         and (not background or counts[3] == 0)
                     )

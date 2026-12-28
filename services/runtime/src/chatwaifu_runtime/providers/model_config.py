@@ -9,7 +9,7 @@ import os
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Literal, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -18,6 +18,7 @@ from chatwaifu_protocol.character import ModelContextBudget, NonsecretModelRoute
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from chatwaifu_runtime.config.settings import Settings
+from chatwaifu_runtime.embedding_vectors import parse_embedding_vector
 from chatwaifu_runtime.persistence.database import Database
 from chatwaifu_runtime.photo_memory.ports import (
     EmbeddingDescriptor,
@@ -434,6 +435,7 @@ class ModelConfigurationService:
                 semantic_capability=True,
                 enabled=True,
                 opaque_fingerprint=f"oai_{digest}",
+                route_revision=config.updated_at.isoformat(),
             )
         raw = f"{config.provider}:{config.model}"
         digest = hashlib.sha256(raw.encode()).hexdigest()[:16]
@@ -467,8 +469,16 @@ class ModelConfigurationService:
             return [_hash_embedding(text) for text in text_inputs]
         if config.provider != "openai_compatible":
             raise RuntimeError(f"unsupported embedding provider: {config.provider}")
-        async with ModelMeter(self.usage_observer, "embedding", config.model) as meter:
-            return await self._embed_remote(text_inputs, config, meter)
+        if not text_inputs:
+            return []
+        async with self.admission.enter(config.base_url + "/" + config.model):
+            if self.get("embedding") != config:
+                raise RuntimeError("embedding_route_changed")
+            async with ModelMeter(self.usage_observer, "embedding", config.model) as meter:
+                vectors = await self._embed_remote(text_inputs, config, meter)
+            if self.get("embedding") != config:
+                raise RuntimeError("embedding_route_changed")
+            return vectors
 
     async def _embed_remote(
         self, text_inputs: Sequence[str], config: ModelRoleConfig, meter: ModelMeter
@@ -493,38 +503,34 @@ class ModelConfigurationService:
             value = cast(dict[str, object], payload).get("data")
             if isinstance(value, list):
                 raw_data = cast(list[object], value)
-        data = [cast(dict[str, object], item) for item in raw_data if isinstance(item, dict)]
-        ordered = sorted(data, key=lambda item: int(cast(Any, item.get("index", 0))))
-        vectors = [item.get("embedding") for item in ordered]
-        if len(vectors) != len(text_inputs):
+        if len(raw_data) != len(text_inputs):
             raise RuntimeError(
                 f"embedding provider returned invalid vector count: "
-                f"expected {len(text_inputs)}, got {len(vectors)}"
+                f"expected {len(text_inputs)}, got {len(raw_data)}"
             )
-
-        parsed_vectors: list[list[float]] = []
-        for raw_vec in vectors:
+        # Never infer input position from response order or coerce an index.
+        parsed_vectors: dict[int, list[float]] = {}
+        dimension: int | None = None
+        for item in raw_data:
+            if not isinstance(item, dict):
+                raise RuntimeError("embedding provider returned invalid entry")
+            entry = cast(dict[str, object], item)
+            index = entry.get("index")
+            if (
+                type(index) is not int
+                or not 0 <= index < len(text_inputs)
+                or index in parsed_vectors
+            ):
+                raise RuntimeError("embedding provider returned invalid index")
+            raw_vec = entry.get("embedding")
             if not isinstance(raw_vec, list):
                 raise RuntimeError("embedding provider returned non-list vector")
-            vector = cast(list[object], raw_vec)
-            if len(vector) == 0 or len(vector) > 8192:
-                raise RuntimeError(f"embedding vector has invalid dimension: {len(vector)}")
-            parsed: list[float] = []
-            for val in vector:
-                if isinstance(val, bool) or not isinstance(val, (int, float)):
-                    raise RuntimeError("embedding vector contains non-numeric value")
-                fval = float(val)
-                if not math.isfinite(fval):
-                    raise RuntimeError("embedding vector contains non-finite value")
-                parsed.append(fval)
-            try:
-                norm = math.hypot(*parsed)
-            except OverflowError as err:
-                raise RuntimeError("embedding vector norm overflowed float") from err
-            if not math.isfinite(norm) or norm <= 1e-12:
-                raise RuntimeError("embedding vector norm is near-zero or non-finite")
-            parsed_vectors.append(parsed)
-        return parsed_vectors
+            parsed = parse_embedding_vector(cast(list[object], raw_vec), dimension)
+            if parsed is None:
+                raise RuntimeError("embedding provider returned invalid vector or dimension")
+            dimension = len(parsed)
+            parsed_vectors[index] = parsed
+        return [parsed_vectors[i] for i in range(len(text_inputs))]
 
     def embedding_fingerprint(self) -> str:
         return self.describe().opaque_fingerprint

@@ -5,16 +5,19 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import math
 import os
+from array import array
 from collections import OrderedDict
-from collections.abc import Iterable, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, cast
 from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import BaseModel, Field, ValidationError
 
+from chatwaifu_runtime.embedding_vectors import cosine_similarity, validate_embedding_vector
 from chatwaifu_runtime.knowledge.contracts import (
     Citation,
     Invalidation,
@@ -92,11 +95,50 @@ class RuntimeEmbedder(EmbedderClient):
     def __init__(self, models: Models) -> None:
         self.models = models
         self._lock = asyncio.Lock()
-        self._cache: OrderedDict[str, list[float]] = OrderedDict()
-        self._fingerprint: str | None = None
+        self._scope: ContextVar[tuple[str, str] | None] = ContextVar(
+            "knowledge_embedding_scope", default=None
+        )
+        self._cache: OrderedDict[tuple[str, str, bytes], array[float]] = OrderedDict()
+        self._bytes = 0
+        self._generation = 0
+        self.rebuilding = False
+
+    @contextmanager
+    def scope(self, group: str, fingerprint: str) -> Generator[None]:
+        # Graphiti passes only text to its embedder. Carry provenance across its child tasks.
+        token = self._scope.set((group, fingerprint))
+        try:
+            yield
+        finally:
+            self._scope.reset(token)
 
     def clear(self) -> None:
+        self._generation += 1
         self._cache.clear()
+        self._bytes = 0
+
+    def clear_group(self, group: str) -> None:
+        # Removal owns a single leased room. Other rooms may still be encoding.
+        for key in [k for k in self._cache if k[0] == group]:
+            vector = self._cache.pop(key)
+            self._bytes -= len(vector) * vector.itemsize
+
+    def remember(
+        self, group: str, fingerprint: str, text: str, vector: list[float], *, rebuild: bool = False
+    ) -> None:
+        if fingerprint != self.models.embedding_fingerprint():
+            raise ValueError("embedding_route_changed")
+        if not text or not validate_embedding_vector(vector):
+            return
+        key = (group, fingerprint, hashlib.sha256(text.encode()).digest())
+        if key in self._cache:
+            return
+        packed = array("d", vector)
+        self._cache[key] = packed
+        self._bytes += len(packed) * packed.itemsize
+        while len(self._cache) > (100_000 if rebuild else 2048) or self._bytes > 128 * 1024 * 1024:
+            _, old = self._cache.popitem(last=False)
+            self._bytes -= len(old) * old.itemsize
 
     async def create(
         self, input_data: str | list[str] | Iterable[int] | Iterable[Iterable[int]]
@@ -112,47 +154,44 @@ class RuntimeEmbedder(EmbedderClient):
     async def create_batch(self, input_data_list: list[str]) -> list[list[float]]:
         if not input_data_list:
             return []
+        fingerprint = self.models.embedding_fingerprint()
+        generation = self._generation
+        scope = self._scope.get()
+
+        def check_route() -> None:
+            if (
+                generation != self._generation
+                or fingerprint != self.models.embedding_fingerprint()
+                or (scope and scope[1] != fingerprint)
+            ):
+                raise ValueError("embedding_route_changed")
+
         async with self._lock:
-            fingerprint = self.models.embedding_fingerprint()
-            if fingerprint != self._fingerprint:
-                self.clear()
-                self._fingerprint = fingerprint
-            keys = [hashlib.sha256(text.encode()).hexdigest() for text in input_data_list]
-            missing = dict(
-                (key, text)
-                for key, text in zip(keys, input_data_list, strict=True)
-                if key not in self._cache
-            )
-            values = list(missing.values())
-            if values:
-                vectors: list[list[float]] = []
-                for attempt in range(4):
-                    try:
-                        vectors = await self.models.embed(values)
-                        break
-                    except Exception as error:
-                        response = getattr(error, "response", None)
-                        if getattr(response, "status_code", None) not in (429, 503) or attempt == 3:
-                            raise
-                        header = getattr(response, "headers", {}).get("retry-after", "")
-                        try:
-                            delay = min(180.0, max(1.0, float(header)))
-                        except ValueError:
-                            delay = min(120.0, 20.0 * 2**attempt)
-                        # Deliberate rate-limit backoff; cancellation propagates immediately.
-                        await asyncio.sleep(delay)
-                if len(vectors) != len(values) or any(
-                    not row or not all(math.isfinite(x) for x in row) for row in vectors
+            check_route()
+            # No persistent query cache. Documents are keyed by group, space and exact model input.
+            found: dict[str, list[float]] = {}
+            if scope:
+                for text in input_data_list:
+                    key = (*scope, hashlib.sha256(text.encode()).digest())
+                    if key in self._cache:
+                        found[text] = self._cache[key].tolist()
+                        self._cache.move_to_end(key)
+            missing = list(dict.fromkeys(text for text in input_data_list if text not in found))
+            if missing:
+                # The leased worker owns shared outage backoff, not individual embedding batches.
+                vectors = await self.models.embed(missing)
+                check_route()
+                if len(vectors) != len(missing) or any(
+                    not validate_embedding_vector(row) for row in vectors
                 ):
                     raise ValueError("knowledge_embedding_invalid")
-                for key, vector in zip(missing, vectors, strict=True):
-                    self._cache[key] = vector
-            result = [self._cache[key] for key in keys]
-            for key in keys:
-                self._cache.move_to_end(key)
-            while len(self._cache) > 2048:
-                self._cache.popitem(last=False)
-            return result
+                found.update(zip(missing, vectors, strict=True))
+            if len({len(row) for row in found.values()}) != 1:
+                raise ValueError("knowledge_embedding_dimension_changed")
+            if scope:
+                for text in missing:
+                    self.remember(*scope, text, found[text], rebuild=self.rebuilding)
+            return [found[text] for text in input_data_list]
 
 
 class RuntimeRanker(CrossEncoderClient):
@@ -168,9 +207,7 @@ class RuntimeRanker(CrossEncoderClient):
         for text, vector in zip(passages, vectors[1:], strict=True):
             if len(q) != len(vector):
                 raise ValueError("knowledge_embedding_dimension_changed")
-            score = sum(a * b for a, b in zip(q, vector, strict=True)) / max(
-                1e-12, math.hypot(*q) * math.hypot(*vector)
-            )
+            score = cosine_similarity(q, vector)
             scores.append((text, score))
         return sorted(scores, key=lambda row: row[1], reverse=True)
 
@@ -234,7 +271,7 @@ def group_id(owner: str, room: str) -> str:
     return "kg_" + hashlib.sha256((owner + "\0" + room).encode()).hexdigest()
 
 
-def episode_id(owner: str, record: Record) -> str:
+def episode_id(owner: str, record: Record | Citation) -> str:
     return str(
         uuid5(
             NAMESPACE_URL,
@@ -243,16 +280,33 @@ def episode_id(owner: str, record: Record) -> str:
     )
 
 
+def episode_reference(owner: str, room: str, episode: EpisodicNode) -> Citation:
+    source_id, revision = episode.name.rsplit(":", 1)
+    citation = Citation(record_id=source_id, revision=int(revision))
+    if episode.group_id != group_id(owner, room) or episode.uuid != episode_id(owner, citation):
+        raise ValueError("knowledge_invalid_episode_reference")
+    return citation
+
+
 def scoped_id(owner: str, identity: str) -> str:
     return "entity:" + hashlib.sha256((owner + "\0" + identity).encode()).hexdigest()
 
 
 class GraphitiIndex:
-    def __init__(self, uri: str, user: str, password: str, models: Models) -> None:
+    def __init__(
+        self,
+        uri: str,
+        user: str,
+        password: str,
+        models: Models,
+        *,
+        source_allowed: Callable[[str, Citation], Awaitable[bool]] | None = None,
+    ) -> None:
         embedder = RuntimeEmbedder(models)
         self.embedder = embedder
         self._models = models
-        self._verified_fingerprint: str | None = None
+        self._source_allowed = source_allowed
+        self._reuse_fingerprint: str | None = None
         self.graph = Graphiti(
             uri,
             user,
@@ -264,7 +318,7 @@ class GraphitiIndex:
             max_coroutines=2,
         )
 
-    async def verify_vector_space(self) -> None:
+    async def verify_vector_space(self) -> str:
         fingerprint = self._models.embedding_fingerprint()
         rows, _, _ = await cast(Any, self.graph.driver).execute_query(
             "MERGE (m:CW2KnowledgeIndex {key:'embedding'}) "
@@ -272,9 +326,14 @@ class GraphitiIndex:
             "AS fingerprint, coalesce(m.rebuilding,false) AS rebuilding",
             fingerprint=fingerprint,
         )
-        if not rows or rows[0]["fingerprint"] != fingerprint or rows[0]["rebuilding"]:
+        if (
+            len(rows) != 1
+            or rows[0]["fingerprint"] != fingerprint
+            or rows[0]["rebuilding"]
+            or self._models.embedding_fingerprint() != fingerprint
+        ):
             raise ValueError("knowledge_embedding_changed_rebuild_required")
-        self._verified_fingerprint = fingerprint
+        return fingerprint
 
     async def start(self) -> None:
         await self.verify_vector_space()
@@ -282,10 +341,19 @@ class GraphitiIndex:
         await cast(Any, self.graph.driver).execute_query("CALL db.awaitIndexes(30)")
 
     async def close(self) -> None:
+        self.embedder.clear()
         await self.graph.close()
 
     async def index(self, owner: str, record: Record) -> Projection:
-        await self.verify_vector_space()
+        fingerprint = await self.verify_vector_space()
+        with self.embedder.scope(group_id(owner, record.room_id), fingerprint):
+            projection = await self._index(owner, record)
+        if fingerprint != self._models.embedding_fingerprint():
+            await self.remove(owner, record)
+            raise ValueError("embedding_route_changed")
+        return projection
+
+    async def _index(self, owner: str, record: Record) -> Projection:
         speaker = record.sender_id or ("owner:local" if record.sent_by_owner else None)
         body = json.dumps(
             {
@@ -316,6 +384,16 @@ class GraphitiIndex:
             group_ids=[group_id(owner, record.room_id)],
             source=EpisodeType.json,
         )
+        prior_ids: list[str] = []
+        for previous_episode in previous:
+            if previous_episode.uuid == uid or self._source_allowed is None:
+                continue
+            try:
+                prior = episode_reference(owner, record.room_id, previous_episode)
+            except ValueError:
+                continue
+            if prior.record_id != record.record_id and await self._source_allowed(owner, prior):
+                prior_ids.append(previous_episode.uuid)
         try:
             await EpisodicNode.get_by_uuid(self.graph.driver, uid)
         except NodeNotFoundError:
@@ -340,7 +418,7 @@ class GraphitiIndex:
             source=EpisodeType.json,
             group_id=group_id(owner, record.room_id),
             uuid=uid,
-            previous_episode_uuids=[item.uuid for item in previous if item.uuid != uid],
+            previous_episode_uuids=prior_ids,
             entity_types=ENTITY_TYPES,
             custom_extraction_instructions="Preserve Chinese names and statements. "
             "Do not infer completion or "
@@ -415,22 +493,11 @@ class GraphitiIndex:
                     if episode is None:
                         episode = await EpisodicNode.get_by_uuid(self.graph.driver, previous_id)
                         episode_cache[previous_id] = episode
-                    source_id, revision_text = episode.name.rsplit(":", 1)
-                    revision = int(revision_text)
-                    expected = str(
-                        uuid5(
-                            NAMESPACE_URL,
-                            "cw2:knowledge:" + owner + ":" + source_id + ":" + revision_text,
-                        )
-                    )
-                    if (
-                        episode.group_id != group_id(owner, record.room_id)
-                        or previous_id != expected
-                    ):
+                    citation = episode_reference(owner, record.room_id, episode)
+                    if citation.record_id == record.record_id or episode.uuid != previous_id:
                         valid_evidence = False
                         break
-                    if source_id != record.record_id:
-                        evidence.append(Citation(record_id=source_id, revision=revision))
+                    evidence.append(citation)
                 except (NodeNotFoundError, ValueError):
                     valid_evidence = False
                     break
@@ -494,7 +561,7 @@ class GraphitiIndex:
         )
 
     async def remove(self, owner: str, record: Record) -> None:
-        self.embedder.clear()
+        self.embedder.clear_group(group_id(owner, record.room_id))
         try:
             await self.graph.remove_episode(episode_id(owner, record))
         except NodeNotFoundError:
@@ -503,22 +570,66 @@ class GraphitiIndex:
     async def search(
         self, owner: str, question: str, rooms: list[str], limit: int = 30
     ) -> list[str]:
-        await self.verify_vector_space()
         if not rooms:
             return []
+        fingerprint = await self.verify_vector_space()
         edges = await self.graph.search(
             question,
             group_ids=[group_id(owner, room) for room in rooms],
             num_results=min(limit, 50),
         )
+        if await self.verify_vector_space() != fingerprint:
+            raise ValueError("embedding_route_changed")
         return [edge.uuid for edge in edges]
+
+    async def prepare_reuse(self, groups: dict[str, list[str]]) -> None:
+        """Seed only an explicitly selected, complete, same-model graph before clearing it."""
+        query = cast(Any, self.graph.driver).execute_query
+        fingerprint = self._models.embedding_fingerprint()
+        rows, _, _ = await query(
+            "MATCH (m:CW2KnowledgeIndex {key:'embedding'}) "
+            "WHERE m.fingerprint=$fp AND NOT coalesce(m.rebuilding,false) RETURN m.fingerprint",
+            fp=fingerprint,
+        )
+        if len(rows) != 1:
+            raise ValueError("knowledge_reuse_model_mismatch")
+        self.embedder.clear()
+        ids = [group_id(owner, room) for owner, rooms in groups.items() for room in rooms]
+        for pattern, field in (("(n:Entity)", "name"), ("()-[n:RELATES_TO]->()", "fact")):
+            cursor = ""
+            while True:
+                page, _, _ = await query(
+                    f"MATCH {pattern} WHERE n.group_id IN $groups AND n.uuid > $after "
+                    f"AND n.{field}_embedding IS NOT NULL "
+                    f"RETURN n.uuid AS id, n.group_id AS room, n.{field} AS text, "
+                    f"n.{field}_embedding AS vector ORDER BY id LIMIT 128",
+                    groups=ids,
+                    after=cursor,
+                )
+                if not page:
+                    break
+                for row in page:
+                    self.embedder.remember(
+                        row["room"],
+                        fingerprint,
+                        row["text"].replace("\n", " "),
+                        row["vector"],
+                        rebuild=True,
+                    )
+                cursor = page[-1]["id"]
+        self._reuse_fingerprint = fingerprint
 
     async def begin_rebuild(self, groups: dict[str, list[str]]) -> None:
         self._rebuild_fingerprint = self._models.embedding_fingerprint()
+        if self._reuse_fingerprint is None:
+            self.embedder.clear()
+        elif self._reuse_fingerprint != self._rebuild_fingerprint:
+            raise ValueError("knowledge_reuse_model_mismatch")
+        self._reuse_fingerprint = None
+        self.embedder.rebuilding = True
         await cast(Any, self.graph.driver).execute_query(
             "MERGE (m:CW2KnowledgeIndex {key:'embedding'}) SET m.rebuilding=true"
         )
-        self.embedder.clear()
         for owner, rooms in groups.items():
             for room in rooms:
                 while True:
@@ -534,13 +645,18 @@ class GraphitiIndex:
     async def restore(
         self, owner: str, nodes: list[Node], edges: list[Relation], records: list[Record]
     ) -> dict[str, str]:
-        # Restore is a bounded canonical page: embed its names/facts together, avoiding RPM bursts.
-        await self.embedder.create_batch(
-            [node.label.replace("\n", " ") for node in nodes]
-            + [edge.description.replace("\n", " ") for edge in edges]
-        )
         by_record = {(r.record_id, r.revision): r for r in records}
         by_node = {n.node_id: n for n in nodes}
+        batches: dict[str, list[str]] = {}
+        for edge in edges:
+            first = edge.source_refs[0]
+            room = by_record[(first.record_id, first.revision)].room_id
+            batches.setdefault(group_id(owner, room), []).extend(
+                [by_node[edge.source].label, by_node[edge.target].label, edge.description]
+            )
+        for group, texts in batches.items():
+            with self.embedder.scope(group, self._rebuild_fingerprint):
+                await self.embedder.create_batch([text.replace("\n", " ") for text in texts])
         aliases: dict[str, str] = {}
         now = datetime.now(UTC)
         saved: set[str] = set()
@@ -575,7 +691,8 @@ class GraphitiIndex:
                         if node.stable_identity
                         else {},
                     )
-                    await entity.generate_name_embedding(self.embedder)
+                    with self.embedder.scope(group, self._rebuild_fingerprint):
+                        await entity.generate_name_embedding(self.embedder)
                     await entity.save(self.graph.driver)
                     saved.add(uid)
                 for record in evidence:
@@ -597,7 +714,8 @@ class GraphitiIndex:
                 if edge.valid_to is not None
                 else None,
             )
-            await restored.generate_embedding(self.embedder)
+            with self.embedder.scope(group, self._rebuild_fingerprint):
+                await restored.generate_embedding(self.embedder)
             await restored.save(self.graph.driver)
             aliases[identifier] = edge.relation_id
         for record in records:
@@ -643,6 +761,8 @@ class GraphitiIndex:
         return aliases
 
     async def finish_rebuild(self) -> None:
+        self.embedder.clear()
+        self.embedder.rebuilding = False
         if self._models.embedding_fingerprint() != self._rebuild_fingerprint:
             raise ValueError("knowledge_embedding_changed_during_rebuild")
         await cast(Any, self.graph.driver).execute_query(

@@ -1,6 +1,7 @@
 """Ordered SQLite migrations for the local Runtime."""
 
 from chatwaifu_runtime.persistence.agent_delivery_migration import AGENT_DELIVERY_MIGRATION_SQL
+from chatwaifu_runtime.persistence.embedding_migration import EMBEDDING_CACHE_MIGRATION
 from chatwaifu_runtime.persistence.harness_migration import (
     CALENDAR_PUSH_MIGRATION,
     HARNESS_METRICS_MIGRATION,
@@ -1652,4 +1653,5 @@ MIGRATIONS = (
         """,
     ),
     (54, MEMORY_PROJECTION_MIGRATION),
+    (55, EMBEDDING_CACHE_MIGRATION),
 )

@@ -47,7 +47,7 @@ from chatwaifu_protocol.memory import (
     MemoryRecordDraft,
     MemorySource,
 )
-from chatwaifu_runtime.config.settings import StorageConfig
+from chatwaifu_runtime.config.settings import LlmConfig, Settings, StorageConfig
 from chatwaifu_runtime.memory.policy import MemoryPolicy
 from chatwaifu_runtime.memory.ports import (
     NullSemanticMemoryIndex,
@@ -57,6 +57,8 @@ from chatwaifu_runtime.memory.retrieval import MemoryRetriever
 from chatwaifu_runtime.persistence.database import Database
 from chatwaifu_runtime.persistence.event_store import EventStore
 from chatwaifu_runtime.persistence.sqlite_memory_repository import SQLiteMemoryRepository
+from chatwaifu_runtime.persistence.sqlite_semantic_memory import SQLiteSemanticMemoryIndex
+from chatwaifu_runtime.providers.model_config import ModelConfigurationService
 
 logger = logging.getLogger("evaluate_memory_retrieval")
 
@@ -121,6 +123,7 @@ class SuiteEvaluationResult:
     overall_query_miss_rate: float
     queries_with_false_retrieval: int
     queries_with_misses: int
+    local_hash: bool = False
 
 
 def compute_metrics(retrieved: set[str], expected: set[str]) -> MetricScores:
@@ -208,8 +211,23 @@ def aggregate_query_metrics(metrics_list: list[MetricScores]) -> MetricScores:
 class MemoryRetrievalEvaluator:
     """Evaluates memory retrieval scenarios against an isolated temporary Runtime database."""
 
-    def __init__(self, fixtures_path: Path = DEFAULT_FIXTURES_PATH) -> None:
+    def __init__(
+        self, fixtures_path: Path = DEFAULT_FIXTURES_PATH, *, local_hash: bool = False
+    ) -> None:
         self._fixtures_path = fixtures_path
+        self._local_hash = local_hash
+
+    async def _index(
+        self, database: Database, temp_dir: Path
+    ) -> SQLiteSemanticMemoryIndex | NullSemanticMemoryIndex:
+        if not self._local_hash:
+            return NullSemanticMemoryIndex()
+        settings = Settings(config_dir=temp_dir / "config", data_dir=temp_dir, llm=LlmConfig())
+        models = ModelConfigurationService(database, settings)
+        await models.start()
+        if models.get("embedding").provider != "local_hash":
+            raise ValueError("evaluation requires the offline local_hash route")
+        return SQLiteSemanticMemoryIndex(database, models)
 
     def load_fixture_data(self) -> dict[str, Any]:
         with open(self._fixtures_path, encoding="utf-8") as file:
@@ -320,6 +338,7 @@ class MemoryRetrievalEvaluator:
 
         return SuiteEvaluationResult(
             timestamp_iso=datetime.now(UTC).isoformat(),
+            local_hash=self._local_hash,
             total_scenarios=len(scenario_results),
             evaluable_scenarios=len(evaluable_scenarios),
             non_evaluable_scenarios=len(scenario_results) - len(evaluable_scenarios),
@@ -368,6 +387,7 @@ class MemoryRetrievalEvaluator:
             event_store = EventStore(database)
             repository = SQLiteMemoryRepository(database)
             policy = MemoryPolicy()
+            index = await self._index(database, temp_dir)
 
             # 2. Seed events
             event_id_map: dict[str, UUID] = {}
@@ -549,11 +569,14 @@ class MemoryRetrievalEvaluator:
                 await repository.create_record(
                     record, sources, supersede_target=supersedes_id if state == "active" else None
                 )
+                if record.state == "active":
+                    await index.upsert(record)
                 if rec_dict.get("after_seed") == "tombstone":
                     tombstone_after_seed.append(mem_id)
 
             for memory_id in tombstone_after_seed:
                 await repository.tombstone(memory_id, now)
+                await index.delete(memory_id)
 
             # 4. Seed proposals (if any)
             raw_proposals = cast(list[dict[str, Any]], scenario_dict.get("proposals", []))
@@ -593,12 +616,23 @@ class MemoryRetrievalEvaluator:
                 database = Database(db_path, storage_config)
                 await database.open()
                 repository = SQLiteMemoryRepository(database)
+                index = await self._index(database, temp_dir)
+
+            if self._local_hash:
+                # Hash vectors exercise persistence and deletion. Runtime does not rank them.
+                eligible = await database.fetchall(
+                    "SELECT memory_id FROM memory_records WHERE state='active' "
+                    "AND sensitivity!='sensitive'"
+                )
+                stored = await database.fetchall("SELECT memory_id FROM memory_embeddings")
+                if {row[0] for row in eligible} != {row[0] for row in stored}:
+                    raise ValueError("offline projection disagrees with canonical eligibility")
 
             # 6. Execute queries
             retriever = MemoryRetriever(
                 repository=repository,
                 policy=policy,
-                semantic_index=NullSemanticMemoryIndex(),
+                semantic_index=index,
                 temporal_graph=NullTemporalMemoryGraph(),
             )
             namespaces = ["character/default/user/local", "user/local/global"]
@@ -628,6 +662,8 @@ class MemoryRetrievalEvaluator:
                     + packet.relationship_context
                 )
                 retrieved_ids = {item.memory_id for item in all_excerpts}
+                if len(retrieved_ids) != len(all_excerpts):
+                    raise ValueError(f"duplicate memory in retrieval packet for {qid}")
                 unknown_ids = retrieved_ids - id_to_record_key.keys()
                 if unknown_ids:
                     raise ValueError(f"retriever returned unseeded memory in {qid}")
@@ -711,6 +747,12 @@ def format_markdown_report(result: SuiteEvaluationResult) -> str:
         "",
         f"- Date: {result.timestamp_iso}",
         (
+            "- SQLite local hash projection enabled. Ranking remains lexical. "
+            "This control measures no semantic model."
+            if result.local_hash
+            else "- SQLite vector projection disabled."
+        ),
+        (
             f"- Total Scenarios: {result.total_scenarios} "
             f"({eval_count} evaluable, {non_eval_count} boundary)"
         ),
@@ -787,7 +829,7 @@ def format_markdown_report(result: SuiteEvaluationResult) -> str:
         for query in budget_scenario.queries:
             if query.expected_keys:
                 lines.append(
-                    f"- `{query.query_id}` ({query.token_budget} budget): "
+                    f"- `{query.query_id}` ({query.token_budget} retrieval characters): "
                     f"TP={query.metrics.tp}, FP={query.metrics.fp}, FN={query.metrics.fn}; "
                     f"miss rate {query.metrics.miss_rate * 100:.2f}%."
                 )
@@ -796,14 +838,8 @@ def format_markdown_report(result: SuiteEvaluationResult) -> str:
             "",
             "## 4. Policy, Deletion, and Privacy Exclusions",
             "",
-            (
-                "- **Sensitive fact**: MemoryPolicy filters PrivacyLevel.SENSITIVE "
-                "at retrieval (FP=0)."
-            ),
-            "- **Pending implicit fact**: Unconfirmed proposals stay in memory_proposals (FP=0).",
-            "- **Stale/superseded fact**: Superseded records are purged from FTS5 index (FP=0).",
-            "- **Forget/tombstone**: Tombstoned records trigger FTS deletion (FP=0).",
-            "- **Restart**: Preserves active facts and excludes superseded/tombstoned identically.",
+            "Compare retrieved keys with expected keys below. A false positive may be an "
+            "unrelated active record. The exclusion check separately rejects forbidden keys.",
             "",
             "## 5. Per-Scenario Query Breakdown",
             "",
@@ -860,6 +896,11 @@ def format_json_report(result: SuiteEvaluationResult) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate memory retrieval quantitative metrics.")
     parser.add_argument(
+        "--local-hash",
+        action="store_true",
+        help="Check offline hash projection and lexical fallback. No semantic scoring.",
+    )
+    parser.add_argument(
         "--fixtures-path",
         type=Path,
         default=DEFAULT_FIXTURES_PATH,
@@ -896,7 +937,9 @@ def main() -> int:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
-    evaluator = MemoryRetrievalEvaluator(fixtures_path=args.fixtures_path)
+    evaluator = MemoryRetrievalEvaluator(
+        fixtures_path=args.fixtures_path, local_hash=args.local_hash
+    )
     result = asyncio.run(evaluator.evaluate_suite(verbose=args.verbose))
 
     markdown_report = format_markdown_report(result)
@@ -925,6 +968,11 @@ def main() -> int:
                 or record.get("state", "active") != "active"
                 or record.get("after_seed") == "tombstone"
             }
+            forbidden.update(
+                str(record["supersedes_key"])
+                for record in fixture.get("records", [])
+                if record.get("supersedes_key") and record.get("state", "active") == "active"
+            )
             for query in scenario.queries:
                 if forbidden.intersection(query.retrieved_keys):
                     logger.error("Check failed: excluded memory retrieved in %s", query.query_id)

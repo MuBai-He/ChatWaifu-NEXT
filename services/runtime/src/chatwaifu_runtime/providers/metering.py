@@ -25,6 +25,7 @@ class ModelTrace:
     work_item_id: str | None = None
     observation_id: UUID | None = None
     observation_ids: tuple[UUID, ...] = ()
+    job_id: str | None = None
 
 
 model_trace: ContextVar[ModelTrace | None] = ContextVar("model_cost_trace", default=None)
