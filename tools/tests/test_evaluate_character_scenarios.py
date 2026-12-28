@@ -233,6 +233,7 @@ async def test_empty_model_answer_is_incomplete_with_reported_usage_retained(
             "completion_tokens": 8,
             "total_tokens": 7719,
             "reasoning_tokens": None,
+            "cached_prompt_tokens": None,
         }
     else:
         assert failures[0]["raw_reply"] == " \n"
