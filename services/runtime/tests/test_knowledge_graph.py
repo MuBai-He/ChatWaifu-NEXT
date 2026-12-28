@@ -1,6 +1,7 @@
 """Actual database checks of graph publication and policy/lease/review invariants."""
 
 from collections.abc import AsyncIterator, Sequence
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
@@ -565,7 +566,8 @@ neo4j_password = "fixture"
 
 
 async def test_graph_cache_reuses_only_same_owner_room_space_and_valid_data() -> None:
-    pytest.importorskip("graphiti_core")
+    if find_spec("graphiti_core") is None:
+        pytest.skip("optional knowledge extra unavailable")
     from chatwaifu_runtime.knowledge.adapters.graphiti_index import RuntimeEmbedder, group_id
 
     class Embeddings:
@@ -653,7 +655,8 @@ async def test_graph_provider_error_classification(
 async def test_graph_rebuild_reuses_only_a_verified_compatible_bank(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pytest.importorskip("graphiti_core")
+    if find_spec("graphiti_core") is None:
+        pytest.skip("optional knowledge extra unavailable")
     from types import SimpleNamespace
 
     from chatwaifu_runtime.knowledge.adapters import graphiti_index

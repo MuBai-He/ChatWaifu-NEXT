@@ -31,15 +31,26 @@ from chatwaifu_runtime.memory.extractor import contains_sensitive_text
 
 os.environ["GRAPHITI_TELEMETRY_ENABLED"] = "false"
 
-from graphiti_core import Graphiti
-from graphiti_core.cross_encoder.client import CrossEncoderClient
-from graphiti_core.edges import EntityEdge, EpisodicEdge
-from graphiti_core.embedder.client import EmbedderClient
-from graphiti_core.errors import NodeNotFoundError
-from graphiti_core.llm_client.client import LLMClient
-from graphiti_core.llm_client.config import LLMConfig, ModelSize
-from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
-from graphiti_core.prompts.models import Message
+# The SDK calls load_dotenv() during module import. In a nested checkout it
+# can import credentials and model overrides from a different installation.
+# Runtime has already loaded its explicit files via dotenv_values().
+_previous_dotenv = os.environ.get("PYTHON_DOTENV_DISABLED")
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+try:
+    from graphiti_core import Graphiti
+    from graphiti_core.cross_encoder.client import CrossEncoderClient
+    from graphiti_core.edges import EntityEdge, EpisodicEdge
+    from graphiti_core.embedder.client import EmbedderClient
+    from graphiti_core.errors import NodeNotFoundError
+    from graphiti_core.llm_client.client import LLMClient
+    from graphiti_core.llm_client.config import LLMConfig, ModelSize
+    from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
+    from graphiti_core.prompts.models import Message
+finally:
+    if _previous_dotenv is None:
+        os.environ.pop("PYTHON_DOTENV_DISABLED", None)
+    else:
+        os.environ["PYTHON_DOTENV_DISABLED"] = _previous_dotenv
 
 
 class Models(Protocol):
