@@ -167,6 +167,38 @@ test("map source drawer and mobile layout preserve evidence as text", async ({
   });
 });
 
+test("index retry reports the actual batch and respects a local-only refresh", async ({
+  page,
+}) => {
+  await fixture(page);
+  let retried = false;
+  await page.route("**/v1/knowledge/status?*", (route) =>
+    route.fulfill({
+      json: {
+        records: 2,
+        policy_epoch: 0,
+        devices: [],
+        index: { pending: 3, leased: 1, failed: 48 },
+        index_retry_limit: 20,
+        local_only: retried,
+      },
+    }),
+  );
+  await page.route("**/v1/knowledge/index/retry?*", (route) => {
+    expect(route.request().postDataJSON()).toEqual({ session_id: session });
+    retried = true;
+    return route.fulfill({ json: { queued: true, queued_count: 8 } });
+  });
+  await page.getByText("同步与处理状态").click();
+  const panel = page.locator(".km-sync");
+  await panel.getByRole("button", { name: "刷新" }).click();
+  await expect(panel).toContainText("待索引 3");
+  await panel.getByRole("button", { name: "重试最多 20 项" }).click();
+  await expect(page.getByRole("status")).toContainText("已重新排队 8 项");
+  await expect(panel).toContainText("图索引暂停");
+  await expect(panel.getByRole("button", { name: /重试/ })).toHaveCount(0);
+});
+
 test("web edit sends the original revision and typed record, then shows phone synchronization state", async ({
   page,
 }) => {

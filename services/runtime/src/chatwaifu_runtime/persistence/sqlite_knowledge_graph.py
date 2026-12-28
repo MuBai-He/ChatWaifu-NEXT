@@ -37,6 +37,8 @@ from chatwaifu_runtime.persistence.sqlite_knowledge import (
 
 
 class SQLiteKnowledgeGraph:
+    retry_limit = 20
+
     def __init__(
         self,
         db: Database,
@@ -867,15 +869,15 @@ class SQLiteKnowledgeGraph:
                 (owner,),
             )
 
-    async def retry_failed(self, owner: str) -> None:
-        await self.db.execute(
+    async def retry_failed(self, owner: str) -> int:
+        return await self.db.execute(
             (
                 # Recover a bounded sample, prioritizing cleanup over new model calls.
                 "UPDATE knowledge_jobs SET state='pending',attempts=0,next_attempt=0 "
                 "WHERE job_id IN (SELECT job_id FROM knowledge_jobs WHERE owner=? "
-                "AND state='failed' ORDER BY action='remove' DESC,created_at DESC LIMIT 20)"
+                "AND state='failed' ORDER BY action='remove' DESC,created_at DESC,job_id LIMIT ?)"
             ),
-            (owner,),
+            (owner, self.retry_limit),
         )
 
     async def rebuild_revision(self) -> str:

@@ -165,6 +165,8 @@ async def status(request: Request, response: Response, session_id: UUID) -> Json
     try:
         result = await app.repository.status(await app.owner(session_id))
         result["enabled"] = app.enabled
+        result["local_only"] = app.local_only
+        result["index_retry_limit"] = request.app.state.container.knowledge_graph.retry_limit
         config = request.app.state.container.settings.knowledge
         result["history_daily_limit"] = config.history_daily_limit
         result["history_enabled"] = config.history_enabled
@@ -463,10 +465,11 @@ class RetryRequest(Contract):
 async def retry_index(request: Request, response: Response, body: RetryRequest) -> JsonObject:
     app = service(request, response)
     try:
-        await request.app.state.container.knowledge_graph.retry_failed(
-            await app.owner(body.session_id)
-        )
-        return {"queued": True}
+        owner = await app.owner(body.session_id)
+        if app.local_only:
+            raise HTTPException(403, "knowledge_local_only")
+        count = await request.app.state.container.knowledge_graph.retry_failed(owner)
+        return {"queued": count > 0, "queued_count": count}
     except KnowledgeAccessError:
         raise HTTPException(403, "private_owner_required") from None
 

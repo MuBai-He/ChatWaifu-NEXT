@@ -535,7 +535,7 @@ async def test_retry_only_releases_a_bounded_batch_with_removal_priority(
         SELECT 'job:'||i,'local','source:'||i,1,0,
         CASE WHEN i=1 THEN 'remove' ELSE 'index' END,'failed',0,i FROM n"""
     )
-    await jobs.retry_failed("local")
+    assert await jobs.retry_failed("local") == 20
     pending = await jobs.db.fetchall("SELECT action FROM knowledge_jobs WHERE state='pending'")
     assert len(pending) == 20
     assert sum(row[0] == "remove" for row in pending) == 1

@@ -72,6 +72,8 @@ export const recordSchema = z.object({
 export type KnowledgeRecord = z.infer<typeof recordSchema>;
 export const statusSchema = z.object({
   indexed_records: z.number().optional(),
+  local_only: z.boolean().optional(),
+  index_retry_limit: z.number().int().positive().optional(),
   records: z.number(),
   policy_epoch: z.number(),
   index: z.record(z.string(), z.number()),

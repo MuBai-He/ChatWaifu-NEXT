@@ -507,38 +507,63 @@ export function KnowledgePage({
         </header>
         <details className="km-sync">
           <summary>
-            同步与处理状态{status?.index.failed ? " · 需要重试" : ""}
+            同步与处理状态
+            {status?.local_only
+              ? " · 仅本地检索，图索引暂停"
+              : status?.index.failed
+                ? " · 索引需要重试"
+                : ""}
           </summary>
           <div className="km-status">
             <span>
               已同步 <strong>{status?.records ?? "—"}</strong> 条
             </span>
             <span>
-              索引完成{" "}
+              图索引完成{" "}
               <strong>
                 {status?.indexed_records ?? status?.index.done ?? 0}
               </strong>
             </span>
             <span>
-              处理中{" "}
-              <strong>
-                {(status?.index.pending ?? 0) + (status?.index.leased ?? 0)}
-              </strong>
+              待索引 <strong>{status?.index.pending ?? 0}</strong>
+            </span>
+            <span>
+              处理中 <strong>{status?.index.leased ?? 0}</strong>
             </span>
             {!!status?.index.failed && (
+              <span>
+                索引失败 <strong>{status.index.failed}</strong>
+              </span>
+            )}
+            {!!status?.index.failed && !status.local_only && (
               <button
-                disabled={busy}
+                disabled={busy || !client}
                 onClick={() =>
                   void run(async () => {
                     if (!client) return;
-                    await client.request("/index/retry", ok, {
-                      session_id: client.session,
-                    });
+                    const result = await client.request(
+                      "/index/retry",
+                      z.object({
+                        queued_count: z.number().int().nonnegative().optional(),
+                      }),
+                      { session_id: client.session },
+                    );
                     await refresh();
+                    if (
+                      !client.signal.aborted &&
+                      result.queued_count !== undefined
+                    )
+                      setNotice(
+                        result.queued_count
+                          ? `已重新排队 ${result.queued_count} 项，优先处理移除任务。`
+                          : "没有需要重试的索引任务。",
+                      );
                   })
                 }
               >
-                重试失败批次 ({status.index.failed})
+                {status.index_retry_limit
+                  ? `重试最多 ${Math.min(status.index.failed, status.index_retry_limit)} 项`
+                  : "重试失败任务"}
               </button>
             )}
             <button

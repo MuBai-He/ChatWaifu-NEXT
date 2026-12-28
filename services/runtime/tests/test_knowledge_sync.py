@@ -125,6 +125,9 @@ def test_local_only_keeps_phone_archive_searchable_without_model_calls(
             },
         )
         assert handoff.status_code == 403
+        status = c.get("/v1/knowledge/status", params={"session_id": sid}).json()
+        assert status["local_only"] and status["index_retry_limit"] == 20
+        assert c.post("/v1/knowledge/index/retry", json={"session_id": sid}).status_code == 403
         result = c.post("/v1/knowledge/query", json={"session_id": sid, "question": "提交报告"})
         assert result.status_code == 200, result.text
         data = result.json()
