@@ -10,7 +10,7 @@ from uuid import UUID
 from chatwaifu_protocol.base import PrivacyLevel
 from chatwaifu_protocol.memory import MemoryRecordDraft
 
-from chatwaifu_runtime.memory.extractor import ExtractedMemoryCandidate
+from chatwaifu_runtime.memory.extractor import ExtractedMemoryCandidate, contains_sensitive_text
 from chatwaifu_runtime.memory.repository import PrecedingAssistantEvidence
 
 _EXPLICIT_SHARED_JOKE_MARKERS = (
@@ -107,12 +107,6 @@ _QUESTION_SHARED_JOKE_PATTERNS = (
     ),
 )
 
-_SENSITIVE = re.compile(
-    r"密码|口令|身份证|银行卡|住址|手机号|phone number|\b1[3-9]\d{9}\b|"
-    r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}",
-    re.IGNORECASE,
-)
-
 _MAX_CONTEXT_CHARS = 240
 
 _QUOTED_CUE_PATTERNS = (
@@ -193,8 +187,7 @@ def is_cue_grounded(cue: str, user_text: str, assistant_text: str) -> bool:
 
 def is_sensitive_content(*texts: str) -> bool:
     """Check if any text matches sensitive information patterns."""
-    combined = " ".join(texts)
-    return _SENSITIVE.search(combined) is not None
+    return any(contains_sensitive_text(text) for text in texts)
 
 
 def is_shared_joke_draft(draft: MemoryRecordDraft) -> bool:

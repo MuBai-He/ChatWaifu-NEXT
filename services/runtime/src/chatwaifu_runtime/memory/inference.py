@@ -5,25 +5,39 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
+from typing import Literal
 
 from chatwaifu_protocol.base import PrivacyLevel
 from chatwaifu_protocol.memory import MemoryRecord, MemoryRecordDraft
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from chatwaifu_runtime.memory.extractor import ExtractedMemoryCandidate
+from chatwaifu_runtime.memory.extractor import ExtractedMemoryCandidate, contains_sensitive_text
+from chatwaifu_runtime.memory.policy import MemoryPolicy
+from chatwaifu_runtime.providers.failures import model_failure_code
 from chatwaifu_runtime.providers.model_config import ModelConfigurationService
 
-_SENSITIVE = re.compile(
-    r"密码|口令|身份证|银行卡|住址|手机号|phone number|\b1[3-9]\d{9}\b|"
-    r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}",
-    re.IGNORECASE,
-)
+
+class InvalidMemoryResponse(ValueError):
+    """No facts is a valid result only with an explicit, valid memories array."""
+
+
+def extraction_failure_code(error: BaseException) -> str:
+    if isinstance(error, InvalidMemoryResponse):
+        return "invalid_response"
+    return model_failure_code(error)
 
 
 class _InferredMemory(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    kind: str
+    kind: Literal[
+        "semantic.fact",
+        "semantic.preference",
+        "episodic.shared_event",
+        "procedural.preference",
+        "relationship.signal",
+        "prospective.commitment",
+    ]
     subject_id: str | None = "user"
     predicate: str | None = None
     value: object = None
@@ -37,9 +51,7 @@ class _InferredMemory(BaseModel):
 class _InferenceEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    memories: list[_InferredMemory] = Field(
-        default_factory=lambda: list[_InferredMemory](), max_length=8
-    )
+    memories: list[_InferredMemory] = Field(max_length=8)
 
 
 class LlmMemoryCandidateExtractor:
@@ -59,8 +71,8 @@ class LlmMemoryCandidateExtractor:
         if (
             not config.enabled
             or config.provider == "disabled"
-            or _SENSITIVE.search(text)
-            or (preceding_assistant_text and _SENSITIVE.search(preceding_assistant_text))
+            or contains_sensitive_text(text)
+            or (preceding_assistant_text and contains_sensitive_text(preceding_assistant_text))
         ):
             return []
         related_payload = [
@@ -72,6 +84,7 @@ class LlmMemoryCandidateExtractor:
                 "text": item.text,
             }
             for item in related[:12]
+            if MemoryPolicy.allow_context(item)
         ]
         user_payload: dict[str, object] = {
             "new_user_text": text,
@@ -104,12 +117,10 @@ class LlmMemoryCandidateExtractor:
             ),
             user=json.dumps(user_payload, ensure_ascii=False),
         )
-        if not response:
-            return []
         try:
             parsed = _InferenceEnvelope.model_validate_json(_json_body(response))
-        except (ValidationError, ValueError, json.JSONDecodeError):
-            return []
+        except ValueError:
+            raise InvalidMemoryResponse("invalid memory response") from None
         candidates: list[ExtractedMemoryCandidate] = []
         for item in parsed.memories:
             try:
@@ -124,15 +135,18 @@ class LlmMemoryCandidateExtractor:
                         "observed_at": observed_at,
                         "confidence": item.confidence,
                         "importance": item.importance,
-                        "sensitivity": item.sensitivity,
+                        "sensitivity": PrivacyLevel.SENSITIVE
+                        if contains_sensitive_text(item.model_dump_json())
+                        else item.sensitivity,
                     }
                 )
             except ValidationError:
-                continue
+                raise InvalidMemoryResponse("invalid memory draft") from None
             candidates.append(
                 ExtractedMemoryCandidate(
                     draft=draft,
                     explicit=False,
+                    requires_review=True,
                     rationale=f"model-assisted extraction: {item.rationale}",
                 )
             )
@@ -144,8 +158,4 @@ def _json_body(value: str) -> str:
     if stripped.startswith("```"):
         stripped = re.sub(r"^```(?:json)?\s*", "", stripped, flags=re.IGNORECASE)
         stripped = re.sub(r"\s*```$", "", stripped)
-    start = stripped.find("{")
-    end = stripped.rfind("}")
-    if start < 0 or end < start:
-        raise ValueError("model response does not contain a JSON object")
-    return stripped[start : end + 1]
+    return stripped

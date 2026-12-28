@@ -74,7 +74,26 @@ class PrecedingAssistantEvidence:
     channel_attribution: MemoryChannelAttribution | None = None
 
 
+type ProjectionOutcome = Literal["completed", "no_facts", "failed", "skipped"]
+
+
 class MemoryRepository(Protocol):
+    async def record_scope_reset(
+        self, character_id: str, reset_at: datetime, user_scope: str = "local"
+    ) -> None: ...
+
+    async def enqueue_projection(
+        self, source_event_id: UUID, session_id: UUID, turn_id: UUID, *, deferred: bool
+    ) -> bool: ...
+
+    async def recover_projections(self) -> bool: ...
+
+    async def claim_projection(self) -> UUID | None: ...
+
+    async def finish_projection(
+        self, source_event_id: UUID, outcome: ProjectionOutcome, error_code: str | None = None
+    ) -> None: ...
+
     async def session_scope(self, session_id: UUID) -> tuple[str, str]: ...
 
     async def event_exists(self, event_id: UUID) -> bool: ...
@@ -129,7 +148,9 @@ class MemoryRepository(Protocol):
         self, memory_id: UUID, pinned: bool, changed_at: datetime
     ) -> MemoryRecord | None: ...
 
-    async def save_proposal(self, proposal: MemoryProposal) -> None: ...
+    async def save_proposal(
+        self, proposal: MemoryProposal, *, corroborating_source: MemorySource | None = None
+    ) -> None: ...
 
     async def get_proposal(self, proposal_id: UUID) -> MemoryProposal | None: ...
 

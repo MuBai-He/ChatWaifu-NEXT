@@ -7,6 +7,7 @@ from chatwaifu_runtime.persistence.harness_migration import (
     HARNESS_MIGRATION,
 )
 from chatwaifu_runtime.persistence.knowledge_migration import KNOWLEDGE_MIGRATION
+from chatwaifu_runtime.persistence.memory_projection_migration import MEMORY_PROJECTION_MIGRATION
 
 _BASE_MIGRATIONS: tuple[tuple[int, str], ...] = (
     (
@@ -1650,4 +1651,5 @@ MIGRATIONS = (
         );
         """,
     ),
+    (54, MEMORY_PROJECTION_MIGRATION),
 )

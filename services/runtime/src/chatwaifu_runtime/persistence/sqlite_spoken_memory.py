@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
-from datetime import UTC, datetime
-from typing import cast
+from datetime import datetime
 from uuid import UUID
 
 from chatwaifu_runtime.memory.ports import SpokenMemoryFact, SpokenMemoryRepository
@@ -37,6 +35,27 @@ def _row_to_fact(r: dict[str, object]) -> SpokenMemoryFact:
     )
 
 
+_INSERT_SPOKEN = """
+    INSERT OR IGNORE INTO spoken_memory_facts(
+        source_event_id, session_id, turn_id, spoken_text, state, created_at
+    )
+    SELECT e.event_id, e.session_id,
+           COALESCE(json_extract(e.envelope_json, '$.turn_id'),
+                    json_extract(e.payload_json, '$.turn_id')),
+           json_extract(e.payload_json, '$.spoken_text'), 'pending', e.occurred_at
+    FROM events e JOIN sessions s ON s.session_id=e.session_id
+    WHERE e.event_type='assistant.spoken_text_committed'
+      AND json_type(e.payload_json, '$.spoken_text')='text'
+      AND trim(json_extract(e.payload_json, '$.spoken_text'))!=''
+      AND NOT EXISTS (
+        SELECT 1 FROM memory_scope_resets r WHERE e.occurred_at<=r.reset_at
+        AND (r.character_id='__all__'
+            OR (r.character_id=s.character_id AND r.user_scope=s.user_scope))
+      )
+      AND NOT EXISTS (SELECT 1 FROM spoken_memory_facts f WHERE f.source_event_id=e.event_id)
+"""
+
+
 class SQLiteSpokenMemoryRepository(SpokenMemoryRepository):
     """Stores per-consumer pending/completed facts for spoken memory observation."""
 
@@ -52,19 +71,15 @@ class SQLiteSpokenMemoryRepository(SpokenMemoryRepository):
         spoken_text: str,
         created_at: datetime | None = None,
     ) -> bool:
-        ts = (created_at or datetime.now(UTC)).isoformat()
+        # EventHub only wakes this consumer. Never reintroduce an old payload
+        # after a reset, even if an earlier notification arrives late.
         async with self._database.transaction() as connection:
-            cursor = await connection.execute(
-                """
-                INSERT OR IGNORE INTO spoken_memory_facts(
-                    source_event_id, session_id, turn_id, spoken_text, state, created_at
-                ) VALUES (?, ?, ?, ?, 'pending', ?)
-                """,
-                (str(source_event_id), str(session_id), str(turn_id), spoken_text, ts),
-            )
-            inserted = cursor.rowcount > 0
-            await cursor.close()
-            return inserted
+            async with connection.execute(
+                _INSERT_SPOKEN + " AND e.event_id=? AND e.session_id=? "
+                "AND json_extract(e.envelope_json, '$.turn_id')=?",
+                (str(source_event_id), str(session_id), str(turn_id)),
+            ) as cursor:
+                return cursor.rowcount > 0
 
     async def get_fact(self, source_event_id: UUID) -> SpokenMemoryFact | None:
         row = await self._database.fetchone(
@@ -89,7 +104,7 @@ class SQLiteSpokenMemoryRepository(SpokenMemoryRepository):
             await connection.execute(
                 """
                 UPDATE spoken_memory_facts
-                SET state = 'completed', completed_at = ?
+                SET state = 'completed', completed_at = ?, next_retry_at = NULL, last_error = NULL
                 WHERE source_event_id = ?
                 """,
                 (completed_at.isoformat(), str(source_event_id)),
@@ -162,7 +177,7 @@ class SQLiteSpokenMemoryRepository(SpokenMemoryRepository):
             await connection.execute(
                 """
                 UPDATE spoken_memory_facts
-                SET state = 'failed', retry_count = ?, last_error = ?
+                SET state = 'failed', retry_count = ?, last_error = ?, next_retry_at = NULL
                 WHERE source_event_id = ?
                 """,
                 (retry_count, error_message, str(source_event_id)),
@@ -208,71 +223,11 @@ class SQLiteSpokenMemoryRepository(SpokenMemoryRepository):
 
         Bounded batch read directly from events table respecting memory scope reset fences.
         """
-        rows = await self._database.fetchall(
-            """
-            SELECT e.event_id, e.session_id, e.occurred_at, e.envelope_json, e.payload_json
-            FROM events e
-            JOIN sessions s ON s.session_id = e.session_id
-            LEFT JOIN memory_scope_resets r
-                ON r.character_id = s.character_id AND r.user_scope = s.user_scope
-            LEFT JOIN memory_scope_resets r_all ON r_all.character_id = '__all__'
-            WHERE e.event_type = 'assistant.spoken_text_committed'
-              AND (r.reset_at IS NULL OR e.occurred_at > r.reset_at)
-              AND (r_all.reset_at IS NULL OR e.occurred_at > r_all.reset_at)
-              AND NOT EXISTS (
-                  SELECT 1 FROM spoken_memory_facts f
-                  WHERE f.source_event_id = e.event_id
-              )
-            ORDER BY e.sequence ASC
-            LIMIT ?
-            """,
-            (max(1, limit),),
-        )
-        count = 0
         async with self._database.transaction() as connection:
-            for r in rows:
-                event_id = UUID(str(r["event_id"]))
-                session_id = UUID(str(r["session_id"]))
-                occurred_at = str(r["occurred_at"])
-                payload_raw = r["payload_json"]
-                envelope_raw = r["envelope_json"]
-                payload: dict[str, object] = (
-                    cast(dict[str, object], json.loads(str(payload_raw))) if payload_raw else {}
-                )
-                envelope: dict[str, object] = (
-                    cast(dict[str, object], json.loads(str(envelope_raw))) if envelope_raw else {}
-                )
-                raw_spoken = payload.get("spoken_text")
-                spoken_text = str(raw_spoken).strip() if isinstance(raw_spoken, str) else ""
-                turn_id_raw = envelope.get("turn_id") or payload.get("turn_id")
-                if not spoken_text or not isinstance(turn_id_raw, (str, UUID)):
-                    continue
-                turn_id = UUID(str(turn_id_raw))
-                cursor = await connection.execute(
-                    """
-                    INSERT OR IGNORE INTO spoken_memory_facts(
-                        source_event_id, session_id, turn_id, spoken_text, state, created_at
-                    ) VALUES (?, ?, ?, ?, 'pending', ?)
-                    """,
-                    (str(event_id), str(session_id), str(turn_id), spoken_text, occurred_at),
-                )
-                if cursor.rowcount > 0:
-                    count += 1
-                await cursor.close()
-        return count
-
-    async def record_scope_reset(
-        self, character_id: str, reset_at: datetime, user_scope: str = "local"
-    ) -> None:
-        async with self._database.transaction() as connection:
-            await connection.execute(
-                """
-                INSERT INTO memory_scope_resets(character_id, user_scope, reset_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(character_id, user_scope) DO UPDATE SET reset_at = excluded.reset_at
-                """,
-                (character_id, user_scope, reset_at.isoformat()),
-            )
+            async with connection.execute(
+                _INSERT_SPOKEN + " ORDER BY e.sequence ASC LIMIT ?", (max(1, limit),)
+            ) as cursor:
+                return max(0, cursor.rowcount)
 
     async def clear_scope_facts(self, character_id: str, user_scope: str = "local") -> int:
         async with self._database.transaction() as connection:
@@ -281,7 +236,6 @@ class SQLiteSpokenMemoryRepository(SpokenMemoryRepository):
                 DELETE FROM spoken_memory_facts
                 WHERE session_id IN (SELECT session_id FROM sessions
                     WHERE character_id = ? AND user_scope = ?)
-                  AND state != 'completed'
                 """,
                 (character_id, user_scope),
             )
@@ -291,9 +245,7 @@ class SQLiteSpokenMemoryRepository(SpokenMemoryRepository):
 
     async def clear_all_facts(self) -> int:
         async with self._database.transaction() as connection:
-            cursor = await connection.execute(
-                "DELETE FROM spoken_memory_facts WHERE state != 'completed'"
-            )
+            cursor = await connection.execute("DELETE FROM spoken_memory_facts")
             deleted = cursor.rowcount
             await cursor.close()
             return max(0, deleted)

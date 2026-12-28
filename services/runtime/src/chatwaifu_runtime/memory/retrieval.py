@@ -13,8 +13,13 @@ from chatwaifu_protocol.memory import (
     MemoryRetrievalSource,
 )
 
+from chatwaifu_runtime.memory.extractor import contains_sensitive_text
 from chatwaifu_runtime.memory.policy import MemoryPolicy
-from chatwaifu_runtime.memory.ports import SemanticMemoryIndex, TemporalMemoryGraph
+from chatwaifu_runtime.memory.ports import (
+    ScoredMemoryReference,
+    SemanticMemoryIndex,
+    TemporalMemoryGraph,
+)
 from chatwaifu_runtime.memory.repository import MemoryRepository
 from chatwaifu_runtime.memory.subjects import subject_text
 
@@ -65,6 +70,24 @@ class MemoryRetriever:
         token_budget: int = 700,
         limit: int = 12,
     ) -> MemoryContextPacket:
+        if not namespaces or limit <= 0 or token_budget <= 0:
+            return MemoryContextPacket(token_budget_used=0)
+        semantic: list[ScoredMemoryReference] = []
+        temporal: list[ScoredMemoryReference] = []
+        if not contains_sensitive_text(query):
+            try:
+                semantic = await self._semantic_index.search(query, namespaces, limit)
+            except Exception:
+                semantic = []
+            try:
+                temporal = await self._temporal_graph.search(
+                    query, namespaces, datetime.now(UTC), limit
+                )
+            except Exception:
+                temporal = []
+
+        # A correction or deletion can commit while an index is answering. Read
+        # canonical facts only after those lookups, including pinned and FTS hits.
         candidates: dict[UUID, _Candidate] = {}
         for record in await self._repository.list_pinned(namespaces, limit=8):
             candidates[record.memory_id] = _Candidate(record, {"pinned"}, pinned=True)
@@ -73,20 +96,10 @@ class MemoryRetriever:
             item.sources.add("fts")
             item.lexical = max(item.lexical, hit.lexical_score)
 
-        try:
-            semantic = await self._semantic_index.search(query, namespaces, limit)
-        except Exception:
-            semantic = []
-        try:
-            temporal = await self._temporal_graph.search(
-                query, namespaces, datetime.now(UTC), limit
-            )
-        except Exception:
-            temporal = []
         missing_ids = [
             reference.memory_id
             for reference in (*semantic, *temporal)
-            if reference.memory_id not in candidates
+            if reference.memory_id not in candidates and reference.score > 0
         ]
         for record in await self._repository.get_many(missing_ids):
             if record.namespace in namespaces and record.state == "active":
@@ -110,7 +123,7 @@ class MemoryRetriever:
         budget_used = 0
         for item in ranked:
             record = item.record
-            if record.state != "active" or not self._policy.allow_retrieval(record.sensitivity):
+            if record.namespace not in namespaces or not self._policy.allow_context(record):
                 continue
             estimated_tokens = max(1, len(subject_text(record.subject_id, record.text)))
             if budget_used + estimated_tokens > token_budget:
@@ -158,7 +171,9 @@ class MemoryRetriever:
         return MemoryContextPacket(
             pinned_facts=[excerpt for record, excerpt in excerpts if record.pinned],
             recent_episodes=[
-                excerpt for record, excerpt in excerpts if record.kind == "episodic.shared_event"
+                excerpt
+                for record, excerpt in excerpts
+                if not record.pinned and record.kind == "episodic.shared_event"
             ],
             relevant_memories=[
                 excerpt
@@ -172,10 +187,14 @@ class MemoryRetriever:
                 }
             ],
             open_commitments=[
-                excerpt for record, excerpt in excerpts if record.kind == "prospective.commitment"
+                excerpt
+                for record, excerpt in excerpts
+                if not record.pinned and record.kind == "prospective.commitment"
             ],
             relationship_context=[
-                excerpt for record, excerpt in excerpts if record.kind == "relationship.signal"
+                excerpt
+                for record, excerpt in excerpts
+                if not record.pinned and record.kind == "relationship.signal"
             ],
             provenance_ids=list(
                 dict.fromkeys(
