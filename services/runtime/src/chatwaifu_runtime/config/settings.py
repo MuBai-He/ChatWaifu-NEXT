@@ -359,6 +359,8 @@ class KnowledgeConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     enabled: bool = False
     local_only: bool = False
+    # Returning personal excerpts over a messenger is distinct from viewing them locally.
+    allow_owner_channel_lookup: bool = False
     neo4j_uri: str = "bolt://127.0.0.1:17688"
     neo4j_user: str = "neo4j"
     neo4j_password: SecretStr | None = None

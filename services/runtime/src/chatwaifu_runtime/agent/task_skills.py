@@ -9,6 +9,7 @@ from chatwaifu_protocol.base import JsonObject
 
 from chatwaifu_runtime.agent.tasks import AgentTaskService
 from chatwaifu_runtime.external_channels.qq_capabilities import QQSceneCapabilities
+from chatwaifu_runtime.runtime_skills.errors import SkillExecutionError
 from chatwaifu_runtime.runtime_skills.execution_context import (
     authorized_generation,
     authorized_task,
@@ -43,6 +44,8 @@ class TaskSkills:
 
     async def status(self, session_id: str, arguments: JsonObject) -> JsonObject:
         task = await self.tasks.get(UUID(str(arguments["task_id"])), UUID(session_id))
+        if not self.tasks.model_export_allowed(task):
+            raise SkillExecutionError("knowledge_local_only", "请在本地事项页查看进度。")
         return {"task": task.model_dump(mode="json")}
 
     async def defer(self, session_id: str, arguments: JsonObject) -> JsonObject:

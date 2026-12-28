@@ -55,12 +55,15 @@ class WeixinCitationStore(Protocol):
 
 
 class WeixinKnowledge:
-    def __init__(self, knowledge: KnowledgeService, citations: WeixinCitationStore) -> None:
+    def __init__(
+        self, knowledge: KnowledgeService, citations: WeixinCitationStore, *, enabled: bool = False
+    ) -> None:
         self.knowledge = knowledge
         self.citations = citations
+        self.enabled = enabled
 
     async def delivery_allowed(self, generation_id: UUID) -> bool:
-        if not self.knowledge.enabled:
+        if not self.enabled or not self.knowledge.enabled:
             return not await self.citations.weixin_reply_citations(generation_id)
         return await self.citations.weixin_reply_allowed(generation_id)
 
@@ -72,7 +75,14 @@ class WeixinKnowledge:
         text: str,
         history: tuple[ConversationHistoryEntry, ...],
     ) -> ChannelKnowledgeReply | None:
-        if not self.knowledge.enabled or _SUPPRESS.search(text):
+        if (
+            not self.enabled
+            or not self.knowledge.enabled
+            or _SUPPRESS.search(text)
+            or origin.provider_id != "weixin_ilink"
+            or origin.principal_scope != "local"
+            or origin.chat_type != "direct"
+        ):
             return None
         owner = await self.knowledge.owner(session_id)
         terms = _terms(re.sub(r"^(?:帮我)?(?:查查?|找找?|搜搜?|翻翻?)(?:一下)?", "", text))

@@ -70,6 +70,7 @@ class AgentTaskService:
         *,
         model_factory: Callable[[], LlmProvider] | None = None,
         context_builder: Callable[[AgentTask], Awaitable[tuple[str, str]]] | None = None,
+        knowledge_local_only: bool = False,
     ) -> None:
         self.repository = repository
         self.sessions = sessions
@@ -78,6 +79,7 @@ class AgentTaskService:
         self.llm = llm
         self.model_factory = model_factory
         self.context_builder = context_builder
+        self.knowledge_local_only = knowledge_local_only
         self.context_release: Callable[[UUID], None] | None = None
         self.context_fence: Callable[[AgentTask], None] | None = None
         self._context_tasks: dict[UUID, AgentTask] = {}
@@ -116,12 +118,28 @@ class AgentTaskService:
         self.completion_observer: Callable[[AgentTask], Awaitable[None]] | None = None
         self.result_publisher: Callable[[AgentTask], Awaitable[UUID | None]] | None = None
 
+    def model_export_allowed(self, task: AgentTask) -> bool:
+        # A stored continuation, prior tool result or task goal may already contain
+        # protected evidence. Checking only fresh tool calls cannot protect a restart.
+        grant = task.authorization
+        return not self.knowledge_local_only or not (
+            task.work_item_id
+            or grant.intent_id
+            or grant.source_room_ids
+            or any(ref.kind == "knowledge" for ref in grant.evidence_refs)
+            or {"knowledge.search", "agent.assist", "work.match"}.intersection(
+                grant.allowed_skill_ids
+            )
+        )
+
     async def start(self) -> None:
         self._closing = False
         cursor = None
         while True:
             page = await self.repository.page(None, cursor)
             for task in page.items:
+                if not self.model_export_allowed(task):
+                    continue
                 if task.state is AgentTaskState.CANCELLED:
                     await self.recover_uncertain(task.task_id, audit_only=True)
                     continue
@@ -583,6 +601,8 @@ class AgentTaskService:
     async def _consume_event(self, event: AgentEvent) -> None:
         assert event.task_id is not None
         task = await self.repository.get(event.task_id)
+        if task is not None and not self.model_export_allowed(task):
+            return
         if (
             task is not None
             and event.expires_at > datetime.now(UTC)
@@ -789,7 +809,11 @@ class AgentTaskService:
     async def _publish_result(self, task: AgentTask) -> None:
         if self.completion_observer is not None:
             await self.completion_observer(task)
-        if self.result_publisher is not None and task.channel_binding is not None:
+        if (
+            self.result_publisher is not None
+            and task.channel_binding is not None
+            and self.model_export_allowed(task)
+        ):
             try:
                 delivery_id = await self.result_publisher(task)
             except (PermissionError, ValueError):

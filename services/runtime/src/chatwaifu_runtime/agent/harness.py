@@ -498,6 +498,8 @@ class AgentHarnessService:
             )
 
     async def validate_task(self, task: AgentTask) -> None:
+        if not self.tasks.model_export_allowed(task):
+            raise PermissionError("knowledge_local_only")
         grant = task.authorization
         mode = "unattended" if grant.intent_id is not None else "explicit_task"
         enabled = {item.skill_id: item for item in self.tasks.skills.list() if item.enabled}
@@ -1882,6 +1884,8 @@ class AgentHarnessService:
             )
 
     async def _continue_waiters(self, source: Record) -> None:
+        if self.knowledge.local_only:
+            return
         cursor = None
         while True:
             page = await self.tasks.repository.page("local", cursor)
@@ -2267,6 +2271,8 @@ class AgentHarnessService:
     async def _dispatch(
         self, work: WorkItem, source: Record, session: UUID, *, only_intent: UUID | None = None
     ) -> AgentTask | None:
+        if self.knowledge.local_only:
+            return None
         previous = model_trace.get()
         trace = ModelTrace(
             work.owner,
@@ -3124,6 +3130,8 @@ class AgentHarnessService:
         return proposal
 
     async def _continue_work_commands(self) -> None:
+        if self.knowledge.local_only:
+            return
         for work in await self.repository.pending_commands("local"):
             try:
                 if not await self.eligible(work.owner, work.evidence):
@@ -3263,6 +3271,8 @@ class AgentHarnessService:
             )
 
     async def reconcile_schedules(self) -> None:
+        if self.knowledge.local_only:
+            return
         now = datetime.now(UTC)
         for intent in await self.repository.intents("local"):
             schedule = intent.schedule

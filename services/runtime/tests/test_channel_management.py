@@ -2220,7 +2220,9 @@ async def test_weixin_archive_questions_and_current_source_delivery(
     from chatwaifu_runtime.config.settings import KnowledgeConfig
     from chatwaifu_runtime.knowledge.contracts import Citation, PushRequest
 
-    settings = runtime_settings.model_copy(update={"knowledge": KnowledgeConfig(enabled=True)})
+    settings = runtime_settings.model_copy(
+        update={"knowledge": KnowledgeConfig(enabled=True, allow_owner_channel_lookup=True)}
+    )
     container = RuntimeContainer(settings)
     credentials = InMemoryChannelCredentialStore()
     transport = _FakeWeixin()

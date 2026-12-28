@@ -293,7 +293,7 @@ class ModelConfigurationService:
         config: ModelRoleConfig | None = None,
     ) -> str:
         effective = config if config is not None else self.get(role)
-        if not effective.enabled or effective.provider == "disabled":
+        if not self._background_enabled(effective):
             return ""
         async with ModelMeter(
             self.usage_observer, role, effective.model, synthetic=effective.provider == "demo"
@@ -395,9 +395,20 @@ class ModelConfigurationService:
             raise RuntimeError(f"{role} model returned invalid content")
         return content
 
+    def _background_enabled(self, config: ModelRoleConfig) -> bool:
+        # The local inbox switch also fences background projections initiated by
+        # chat, summaries, pictures and rebuilds, even with a saved remote route.
+        return (
+            config.enabled
+            and config.provider != "disabled"
+            and (
+                not self._settings.knowledge.local_only or config.provider in {"local_hash", "demo"}
+            )
+        )
+
     def describe(self) -> EmbeddingDescriptor:
         config = self.get("embedding")
-        if not config.enabled or config.provider == "disabled":
+        if not self._background_enabled(config):
             return EmbeddingDescriptor(
                 supported_modalities=frozenset(),
                 vector_space_id="disabled",
@@ -450,7 +461,7 @@ class ModelConfigurationService:
                 text_inputs.append(inp)
 
         config = self.get("embedding")
-        if not config.enabled or config.provider == "disabled":
+        if not self._background_enabled(config):
             return []
         if config.provider == "local_hash":
             return [_hash_embedding(text) for text in text_inputs]

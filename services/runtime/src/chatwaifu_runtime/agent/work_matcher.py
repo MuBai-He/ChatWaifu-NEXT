@@ -34,6 +34,8 @@ class WorkMatcher:
         self.harness, self.integration = harness, integration
 
     async def __call__(self, session_id: str, arguments: JsonObject) -> JsonObject:
+        if self.harness.knowledge.local_only:
+            raise SkillExecutionError("knowledge_local_only", "本地模式下不关联外部日历。")
         binding_saved = False
         try:
             args = MatchArguments.model_validate(arguments)

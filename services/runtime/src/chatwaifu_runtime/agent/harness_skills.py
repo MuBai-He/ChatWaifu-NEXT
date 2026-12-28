@@ -28,6 +28,10 @@ class HarnessSkills:
 
     async def query(self, session_id: str, arguments: JsonObject) -> JsonObject:
         owner = await self.harness.owner(UUID(session_id))
+        # Native screens read the owner API directly. A tool result is model input,
+        # even when the caller was granted a one-off read permission.
+        if self.harness.knowledge.local_only:
+            return {"available": False, "reason": "knowledge_local_only"}
         resources = (
             await self.harness.resources(UUID(session_id))
             if self.harness.resources is not None
@@ -61,6 +65,8 @@ class HarnessSkills:
         )
 
     async def manage(self, session_id: str, arguments: JsonObject) -> JsonObject:
+        if self.harness.knowledge.local_only:
+            raise SkillExecutionError("knowledge_local_only", "请在本地事项页核对和管理。")
         if authorized_task.get() is not None:
             raise SkillExecutionError("delegation_owner_required", "持续委托需由主人直接交办。")
         try:

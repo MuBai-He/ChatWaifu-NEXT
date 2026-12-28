@@ -64,6 +64,9 @@ def mutation(key: str = "source:one", revision: int = 0, **updates: Any) -> dict
 def test_local_only_keeps_phone_archive_searchable_without_model_calls(
     runtime_settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from chatwaifu_runtime.agent.harness_skills import HarnessSkills
+    from chatwaifu_runtime.runtime_skills.errors import SkillExecutionError
+
     knowledge = runtime_settings.knowledge.model_copy(update={"enabled": True, "local_only": True})
     app = create_app(runtime_settings.model_copy(update={"knowledge": knowledge}))
     runtime = app.state.container
@@ -138,7 +141,52 @@ def test_local_only_keeps_phone_archive_searchable_without_model_calls(
             "local",
             ("派生", "生笔", "笔记"),
         )
+        # A grant to read an assistant tool is not permission for the next
+        # model round to see inbox data (also present in sync conflict reviews).
+        tools = HarnessSkills(runtime.harness, runtime.harness_review)
+        tools.review_query = runtime.harness_review.list
+        monkeypatch.setattr(runtime.harness, "resources", forbidden)
+        assert c.portal.call(tools.query, sid, {}) == {
+            "available": False,
+            "reason": "knowledge_local_only",
+        }
+        with pytest.raises(SkillExecutionError, match="本地"):
+            c.portal.call(tools.manage, sid, {"action": "review"})
         assert calls == []
+
+
+def test_local_only_fences_saved_background_routes(
+    runtime_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chatwaifu_runtime.providers.model_config import ModelRole, ModelRoleConfig
+
+    knowledge = runtime_settings.knowledge.model_copy(update={"enabled": True, "local_only": True})
+    app = create_app(runtime_settings.model_copy(update={"knowledge": knowledge}))
+    service = app.state.container
+    with TestClient(app) as c:
+        assert c.portal is not None
+        models = service.model_configurations
+        saved = models.get
+
+        def remote(role: ModelRole) -> ModelRoleConfig:
+            return saved(role).model_copy(
+                update={
+                    "enabled": True,
+                    "provider": "openai_compatible",
+                    "base_url": "https://fixture.invalid/v1",
+                }
+            )
+
+        async def unexpected(*args: object, **kwargs: object) -> None:
+            pytest.fail("background provider invoked while local-only")
+
+        monkeypatch.setattr(models, "get", remote)
+        monkeypatch.setattr(models, "_embed_remote", unexpected)
+        monkeypatch.setattr(models, "_complete", unexpected)
+        assert c.portal.call(models.embed, ["marker"]) == []
+        assert not models.describe().semantic_capability
+        assert c.portal.call(models.complete, "memory_extraction", "extract", "marker") == ""
+        assert c.portal.call(models.complete, "memory_summary", "summarize", "marker") == ""
 
 
 def test_viewer_credential_is_session_bound_and_cannot_escape_knowledge(sync: SyncFixture) -> None:

@@ -434,6 +434,7 @@ class RuntimeContainer:
             self.providers.llm,
             model_factory=self._agent_model,
             context_builder=self._agent_task_context,
+            knowledge_local_only=settings.knowledge.local_only,
         )
         recovery = AgendaActionRecovery(self.personal_assistant)
         self.agent_tasks.operation_metadata = recovery.prepare
@@ -558,7 +559,11 @@ class RuntimeContainer:
             sticker_catalog=self.sticker_catalog,
             sticker_library=self.sticker_library,
             photo_observer=self.photo_observer,
-            weixin_knowledge=WeixinKnowledge(self.knowledge, knowledge_repository),
+            weixin_knowledge=WeixinKnowledge(
+                self.knowledge,
+                knowledge_repository,
+                enabled=settings.knowledge.allow_owner_channel_lookup,
+            ),
         )
         self.channel_proactive = ChannelProactiveService(
             self.channel_proactive_repository,
@@ -1588,6 +1593,8 @@ class RuntimeContainer:
             raise TaskContextChanged("knowledge_context_changed")
 
     async def _agent_task_context(self, task: AgentTask) -> tuple[str, str]:
+        if not self.agent_tasks.model_export_allowed(task):
+            raise PermissionError("knowledge_local_only")
         session = await self.sessions.get_session(task.session_id)
         if session is None:
             raise KeyError("task session no longer available")
