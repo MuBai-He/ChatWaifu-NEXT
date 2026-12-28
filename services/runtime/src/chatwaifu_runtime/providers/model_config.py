@@ -237,10 +237,15 @@ class ModelConfigurationService:
                 }
             )
             configs[config.role] = config
-        route = configs["memory_extraction"]
-        paused = await self._database.fetchone(
-            "SELECT reason,retry_at FROM model_route_pauses WHERE role=? AND route_revision=?",
-            (route.role, route.updated_at.isoformat()),
+        # An embedding-only client can reload before any default roles are seeded.
+        route = configs.get("memory_extraction")
+        paused = (
+            await self._database.fetchone(
+                "SELECT reason,retry_at FROM model_route_pauses WHERE role=? AND route_revision=?",
+                (route.role, route.updated_at.isoformat()),
+            )
+            if route
+            else None
         )
         self._configs = configs
         self._extraction_pause = RoutePause(str(paused[0]), paused[1]) if paused else None
