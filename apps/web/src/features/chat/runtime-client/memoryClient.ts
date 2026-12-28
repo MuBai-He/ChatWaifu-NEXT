@@ -8,13 +8,14 @@ import {
 } from "@chatwaifu/protocol";
 import { z } from "zod";
 
-import type { MemoryItem } from "../types";
 import { mutationReceiptSchema, requestRuntime, runtimeParser } from "./http";
 
-const memoryRecordsResponse = runtimeParser((input: unknown): MemoryItem[] => {
-  const payload = z.object({ items: z.array(z.unknown()) }).parse(input);
-  return payload.items.map((item) => parseMemoryRecord(item) as MemoryItem);
-});
+const memoryRecordsResponse = runtimeParser(
+  (input: unknown): MemoryRecord[] => {
+    const payload = z.object({ items: z.array(z.unknown()) }).parse(input);
+    return payload.items.map(parseMemoryRecord);
+  },
+);
 const memoryProposalsResponse = runtimeParser(
   (input: unknown): MemoryProposal[] => {
     const payload = z.object({ items: z.array(z.unknown()) }).parse(input);
@@ -28,26 +29,12 @@ const memorySourcesResponse = runtimeParser(
   },
 );
 
-export async function getMemory(
-  sessionId?: string | null,
-  signal?: AbortSignal,
-): Promise<MemoryItem[]> {
-  return requestRuntime(
-    `/v1/memory${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ""}`,
-    runtimeParser((input) => {
-      const payload = z.object({ items: z.array(z.unknown()) }).parse(input);
-      return payload.items.map((item) => parseMemoryRecord(item) as MemoryItem);
-    }),
-    { signal },
-  );
-}
-
 export async function getMemoryRecords(filters?: {
   sessionId?: string | null;
   includeTombstoned?: boolean;
   kind?: string;
   sensitivity?: string;
-}): Promise<MemoryItem[]> {
+}): Promise<MemoryRecord[]> {
   const query = new URLSearchParams();
   if (filters?.sessionId) query.set("session_id", filters.sessionId);
   if (filters?.includeTombstoned) query.set("include_tombstoned", "true");

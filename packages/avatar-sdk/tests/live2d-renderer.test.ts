@@ -198,27 +198,36 @@ describe("Live2DAvatarRenderer adapter", () => {
     renderer.dispose();
   });
 
-  it("releases a bridge that finishes loading after the renderer is disposed", async () => {
-    const bridge = new StubBridge();
-    let finishLoading: (value: OfficialCubismBridge) => void = () => undefined;
-    const loading = new Promise<OfficialCubismBridge>((resolve) => {
-      finishLoading = resolve;
-    });
-    const loader = new (class extends Live2DModelLoader {
-      override async load(): Promise<OfficialCubismBridge> {
-        return loading;
+  it.each(["dispose", "reload"])(
+    "releases only the late bridge after %s",
+    async (action) => {
+      const bridge = new StubBridge();
+      const replacement = new StubBridge();
+      let finishLoading!: (value: OfficialCubismBridge) => void;
+      const loading = new Promise<OfficialCubismBridge>((resolve) => {
+        finishLoading = resolve;
+      });
+      const loader = new StubLoader(replacement);
+      vi.spyOn(loader, "load").mockReturnValueOnce(loading);
+      const renderer = new Live2DAvatarRenderer(stubCanvas(), {
+        modelLoader: loader,
+      });
+
+      const pending = renderer.load(LIVE2D_LAB_MANIFEST);
+      if (action === "dispose") renderer.dispose();
+      else {
+        await renderer.unload();
+        await renderer.load(LIVE2D_LAB_MANIFEST);
       }
-    })();
-    const renderer = new Live2DAvatarRenderer(stubCanvas(), {
-      modelLoader: loader,
-    });
+      finishLoading(bridge);
 
-    const pending = renderer.load(LIVE2D_LAB_MANIFEST);
-    renderer.dispose();
-    finishLoading(bridge);
-
-    await expect(pending).rejects.toThrow("disposed during model loading");
-    expect(bridge.disposed).toBe(true);
-    expect(renderer.diagnostics().status).toBe("disposed");
-  });
+      await expect(pending).rejects.toThrow(/during model loading/);
+      expect(bridge.disposed).toBe(true);
+      expect(replacement.disposed).toBe(false);
+      expect(renderer.diagnostics().status).toBe(
+        action === "dispose" ? "disposed" : "ready",
+      );
+      renderer.dispose();
+    },
+  );
 });

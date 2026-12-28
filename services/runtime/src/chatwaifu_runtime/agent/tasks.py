@@ -624,7 +624,11 @@ class AgentTaskService:
         await self.repository.settle_event(event.event_id)
 
     def _schedule_wake(self, task: AgentTask) -> None:
-        if self._closing or task.wake_at is None or task.task_id in self._wakes:
+        if self._closing or task.wake_at is None or task.state is not AgentTaskState.WAITING_EVENT:
+            return
+        # An expiring timer may hand off to its own successor during receive().
+        existing = self._wakes.get(task.task_id)
+        if existing is not None and existing is not asyncio.current_task():
             return
         self._wakes[task.task_id] = asyncio.create_task(self._wake(task))
 
@@ -656,7 +660,8 @@ class AgentTaskService:
                 blocked_reason="task_authorization_expired",
             )
         finally:
-            self._wakes.pop(task.task_id, None)
+            if self._wakes.get(task.task_id) is asyncio.current_task():
+                self._wakes.pop(task.task_id, None)
 
     async def authorize(
         self,

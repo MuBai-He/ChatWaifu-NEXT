@@ -851,6 +851,8 @@ class SQLiteExternalChannelRepository(ExternalChannelRepository):
                 )
                 existing = await cursor.fetchone()
                 await cursor.close()
+                if existing is None:
+                    raise KeyError(f"unknown channel turn {channel_turn_id}")
                 return CompleteTurnResult(turn=_turn_record(existing), persisted_events=())
             existing_delivery = row["delivery_id"]
             if existing_delivery is None:
@@ -1743,7 +1745,7 @@ class SQLiteExternalChannelRepository(ExternalChannelRepository):
                     if pexpiry is not None and pexpiry > claimed_at and please_id != claim.lease_id:
                         return None
 
-            target_part: object | None = None
+            target_part: aiosqlite.Row | None = None
             for prow in part_rows:
                 pstatus = ChannelDeliveryPartStatus(str(prow["status"]))
                 if pstatus in {
@@ -1764,26 +1766,26 @@ class SQLiteExternalChannelRepository(ExternalChannelRepository):
             if target_part is None:
                 return None
 
-            target_part_id = UUID(str(target_part["part_id"]))  # type: ignore[index]
+            target_part_id = UUID(str(target_part["part_id"]))
             if claim.part_id is not None and claim.part_id != target_part_id:
                 return None
 
-            not_before_at = _datetime(target_part["not_before_at"])  # type: ignore[index]
+            not_before_at = _datetime(target_part["not_before_at"])
             if not_before_at is not None and not_before_at > claimed_at:
                 return None
 
-            target_status = ChannelDeliveryPartStatus(str(target_part["status"]))  # type: ignore[index]
+            target_status = ChannelDeliveryPartStatus(str(target_part["status"]))
             target_lease_id = (
-                UUID(str(target_part["lease_id"])) if target_part["lease_id"] is not None else None  # type: ignore[index]
+                UUID(str(target_part["lease_id"])) if target_part["lease_id"] is not None else None
             )
-            target_expiry = _datetime(target_part["lease_expires_at"])  # type: ignore[index]
+            target_expiry = _datetime(target_part["lease_expires_at"])
 
             same_lease = target_lease_id == claim.lease_id
             if target_status is ChannelDeliveryPartStatus.SENDING and not same_lease:
                 if target_expiry is not None and target_expiry > claimed_at:
                     return None
 
-            attempt = int(target_part["attempt"])  # type: ignore[index]
+            attempt = int(target_part["attempt"])
             if target_status is ChannelDeliveryPartStatus.PENDING or not same_lease:
                 attempt += 1
 
@@ -3160,11 +3162,8 @@ _TURN_SELECT = """
 """
 
 
-def _connection_record(row: object) -> ChannelConnectionRecord:
-    item = row  # aiosqlite.Row; kept structural to avoid adapter leakage in the port
-    raw_allowed: object = json.loads(
-        str(item["allowed_sender_keys_json"])  # type: ignore[index]
-    )
+def _connection_record(item: aiosqlite.Row) -> ChannelConnectionRecord:
+    raw_allowed: object = json.loads(str(item["allowed_sender_keys_json"]))
     if not isinstance(raw_allowed, list):
         raise ValueError("persisted allowed_sender_keys_json is invalid")
     allowed_objects = cast(list[object], raw_allowed)
@@ -3172,34 +3171,32 @@ def _connection_record(row: object) -> ChannelConnectionRecord:
         raise ValueError("persisted allowed_sender_keys_json is invalid")
     allowed = cast(list[str], allowed_objects)
     presentation_policy: ChannelPresentationPolicy | None = None
-    if hasattr(item, "keys") and "presentation_policy_json" in item.keys():  # type: ignore[attr-defined]
-        raw_policy = item["presentation_policy_json"]  # pyright: ignore[reportIndexIssue,reportUnknownVariableType]
+    if "presentation_policy_json" in item.keys():
+        raw_policy = item["presentation_policy_json"]
         if isinstance(raw_policy, str):
             presentation_policy = ChannelPresentationPolicy.model_validate_json(raw_policy)
     configuration = ChannelConnectionConfiguration(
-        connection_id=UUID(str(item["connection_id"])),  # type: ignore[index]
-        provider_id=str(item["provider_id"]),  # type: ignore[index]
-        name=str(item["name"]),  # type: ignore[index]
-        character_id=str(item["character_id"]),  # type: ignore[index]
-        principal_scope=str(item["principal_scope"]),  # type: ignore[index]
-        account_key=(
-            str(item["account_key"]) if item["account_key"] is not None else None  # type: ignore[index]
-        ),
+        connection_id=UUID(str(item["connection_id"])),
+        provider_id=str(item["provider_id"]),
+        name=str(item["name"]),
+        character_id=str(item["character_id"]),
+        principal_scope=str(item["principal_scope"]),
+        account_key=(str(item["account_key"]) if item["account_key"] is not None else None),
         allowed_sender_keys=allowed,
-        enabled=bool(item["enabled"]),  # type: ignore[index]
-        timeout_seconds=float(item["timeout_seconds"]),  # type: ignore[index]
+        enabled=bool(item["enabled"]),
+        timeout_seconds=float(item["timeout_seconds"]),
         presentation_policy=presentation_policy,
     )
     return ChannelConnectionRecord(
         configuration=configuration,
-        status=ChannelConnectionStatus(str(item["status"])),  # type: ignore[index]
-        access_token_hash=str(item["access_token_hash"]),  # type: ignore[index]
-        last_error=_error_from_json(item["last_error_json"]),  # type: ignore[index]
-        last_seen_at=_datetime(item["last_seen_at"]),  # type: ignore[index]
-        revision=int(item["revision"]),  # type: ignore[index]
-        created_at=_required_datetime(item["created_at"]),  # type: ignore[index]
-        updated_at=_required_datetime(item["updated_at"]),  # type: ignore[index]
-        deleted_at=_datetime(item["deleted_at"]),  # type: ignore[index]
+        status=ChannelConnectionStatus(str(item["status"])),
+        access_token_hash=str(item["access_token_hash"]),
+        last_error=_error_from_json(item["last_error_json"]),
+        last_seen_at=_datetime(item["last_seen_at"]),
+        revision=int(item["revision"]),
+        created_at=_required_datetime(item["created_at"]),
+        updated_at=_required_datetime(item["updated_at"]),
+        deleted_at=_datetime(item["deleted_at"]),
     )
 
 
@@ -3217,17 +3214,16 @@ def _private_binding_predicate(columns: set[str]) -> str:
     return result
 
 
-def _binding_record(row: object) -> ChannelBindingRecord:
-    item = cast(aiosqlite.Row, row)
+def _binding_record(item: aiosqlite.Row) -> ChannelBindingRecord:
     columns = frozenset(item.keys())
     return ChannelBindingRecord(
-        binding_id=UUID(str(item["binding_id"])),  # type: ignore[index]
-        connection_id=UUID(str(item["connection_id"])),  # type: ignore[index]
-        conversation_key=str(item["conversation_key"]),  # type: ignore[index]
-        sender_key=str(item["sender_key"]),  # type: ignore[index]
-        session_id=UUID(str(item["session_id"])),  # type: ignore[index]
-        created_at=_required_datetime(item["created_at"]),  # type: ignore[index]
-        updated_at=_required_datetime(item["updated_at"]),  # type: ignore[index]
+        binding_id=UUID(str(item["binding_id"])),
+        connection_id=UUID(str(item["connection_id"])),
+        conversation_key=str(item["conversation_key"]),
+        sender_key=str(item["sender_key"]),
+        session_id=UUID(str(item["session_id"])),
+        created_at=_required_datetime(item["created_at"]),
+        updated_at=_required_datetime(item["updated_at"]),
         chat_type=ChannelChatType(str(item["chat_type"]))
         if "chat_type" in columns
         else ChannelChatType.DIRECT,
@@ -3249,11 +3245,10 @@ def _binding_record(row: object) -> ChannelBindingRecord:
     )
 
 
-def _turn_record(row: object) -> ChannelTurnRecord:
-    item = cast(aiosqlite.Row, row)
+def _turn_record(item: aiosqlite.Row) -> ChannelTurnRecord:
     columns = frozenset(item.keys())
     return ChannelTurnRecord(
-        channel_turn_id=UUID(str(item["channel_turn_id"])),  # type: ignore[index]
+        channel_turn_id=UUID(str(item["channel_turn_id"])),
         group_route_id=UUID(str(item["group_route_id"]))
         if "group_route_id" in columns and item["group_route_id"] is not None
         else None,
@@ -3263,48 +3258,38 @@ def _turn_record(row: object) -> ChannelTurnRecord:
         group_lineage_version=int(item["group_lineage_version"])
         if "group_lineage_version" in columns
         else 0,
-        connection_id=UUID(str(item["connection_id"])),  # type: ignore[index]
-        binding_id=UUID(str(item["binding_id"])),  # type: ignore[index]
-        external_message_id=str(item["external_message_id"]),  # type: ignore[index]
-        content_sha256=str(item["content_sha256"]),  # type: ignore[index]
-        account_key=(
-            str(item["account_key"]) if item["account_key"] is not None else None  # type: ignore[index]
-        ),
-        conversation_key=str(item["conversation_key"]),  # type: ignore[index]
-        chat_type=ChannelChatType(str(item["chat_type"])),  # type: ignore[index]
+        connection_id=UUID(str(item["connection_id"])),
+        binding_id=UUID(str(item["binding_id"])),
+        external_message_id=str(item["external_message_id"]),
+        content_sha256=str(item["content_sha256"]),
+        account_key=(str(item["account_key"]) if item["account_key"] is not None else None),
+        conversation_key=str(item["conversation_key"]),
+        chat_type=ChannelChatType(str(item["chat_type"])),
         conversation_label=(
-            str(item["conversation_label"])  # type: ignore[index]
-            if item["conversation_label"] is not None  # type: ignore[index]
-            else None
+            str(item["conversation_label"]) if item["conversation_label"] is not None else None
         ),
-        sender_key=str(item["sender_key"]),  # type: ignore[index]
+        sender_key=str(item["sender_key"]),
         sender_display_name=(
-            str(item["sender_display_name"])  # type: ignore[index]
-            if item["sender_display_name"] is not None  # type: ignore[index]
-            else None
+            str(item["sender_display_name"]) if item["sender_display_name"] is not None else None
         ),
-        principal_scope=str(item["principal_scope"]),  # type: ignore[index]
-        session_id=UUID(str(item["session_id"])),  # type: ignore[index]
-        turn_id=UUID(str(item["turn_id"])),  # type: ignore[index]
-        generation_id=UUID(str(item["generation_id"])),  # type: ignore[index]
-        status=ChannelTurnStatus(str(item["status"])),  # type: ignore[index]
-        reply_text=(
-            str(item["reply_text"]) if item["reply_text"] is not None else None  # type: ignore[index]
-        ),
-        error=_error_from_json(item["error_json"]),  # type: ignore[index]
-        delivery_id=(
-            UUID(str(item["delivery_id"])) if item["delivery_id"] is not None else None  # type: ignore[index]
-        ),
+        principal_scope=str(item["principal_scope"]),
+        session_id=UUID(str(item["session_id"])),
+        turn_id=UUID(str(item["turn_id"])),
+        generation_id=UUID(str(item["generation_id"])),
+        status=ChannelTurnStatus(str(item["status"])),
+        reply_text=(str(item["reply_text"]) if item["reply_text"] is not None else None),
+        error=_error_from_json(item["error_json"]),
+        delivery_id=(UUID(str(item["delivery_id"])) if item["delivery_id"] is not None else None),
         delivery_status=(
-            ChannelDeliveryStatus(str(item["delivery_status"]))  # type: ignore[index]
-            if item["delivery_status"] is not None  # type: ignore[index]
+            ChannelDeliveryStatus(str(item["delivery_status"]))
+            if item["delivery_status"] is not None
             else None
         ),
-        revision=int(item["revision"]),  # type: ignore[index]
-        accepted_at=_required_datetime(item["accepted_at"]),  # type: ignore[index]
-        created_at=_required_datetime(item["created_at"]),  # type: ignore[index]
-        updated_at=_required_datetime(item["updated_at"]),  # type: ignore[index]
-        completed_at=_datetime(item["completed_at"]),  # type: ignore[index]
+        revision=int(item["revision"]),
+        accepted_at=_required_datetime(item["accepted_at"]),
+        created_at=_required_datetime(item["created_at"]),
+        updated_at=_required_datetime(item["updated_at"]),
+        completed_at=_datetime(item["completed_at"]),
         input_kind=(
             ChannelMessageKind(str(item["input_kind"]))
             if "input_kind" in item.keys()
@@ -3313,83 +3298,77 @@ def _turn_record(row: object) -> ChannelTurnRecord:
     )
 
 
-def _delivery_part_record(row: object) -> ChannelDeliveryPartRecord:
-    item = cast(aiosqlite.Row, row)
-    payload_raw = json.loads(str(item["payload_json"]))  # type: ignore[index]
+def _delivery_part_record(item: aiosqlite.Row) -> ChannelDeliveryPartRecord:
+    payload_raw = json.loads(str(item["payload_json"]))
     payload = _PART_PAYLOAD_ADAPTER.validate_python(payload_raw)
     return ChannelDeliveryPartRecord(
-        part_id=UUID(str(item["part_id"])),  # type: ignore[index]
-        delivery_id=UUID(str(item["delivery_id"])),  # type: ignore[index]
-        ordinal=int(item["ordinal"]),  # type: ignore[index]
-        kind=ChannelDeliveryPartKind(str(item["kind"])),  # type: ignore[index]
+        part_id=UUID(str(item["part_id"])),
+        delivery_id=UUID(str(item["delivery_id"])),
+        ordinal=int(item["ordinal"]),
+        kind=ChannelDeliveryPartKind(str(item["kind"])),
         payload=payload,
-        required=bool(item["required"]),  # type: ignore[index]
-        status=ChannelDeliveryPartStatus(str(item["status"])),  # type: ignore[index]
-        delay_after_ms=int(item["delay_after_ms"]),  # type: ignore[index]
-        not_before_at=_datetime(item["not_before_at"]),  # type: ignore[index]
-        attempt=int(item["attempt"]),  # type: ignore[index]
-        lease_id=UUID(str(item["lease_id"])) if item["lease_id"] is not None else None,  # type: ignore[index]
-        lease_expires_at=_datetime(item["lease_expires_at"]),  # type: ignore[index]
-        provider_client_id=str(item["provider_client_id"]),  # type: ignore[index]
+        required=bool(item["required"]),
+        status=ChannelDeliveryPartStatus(str(item["status"])),
+        delay_after_ms=int(item["delay_after_ms"]),
+        not_before_at=_datetime(item["not_before_at"]),
+        attempt=int(item["attempt"]),
+        lease_id=UUID(str(item["lease_id"])) if item["lease_id"] is not None else None,
+        lease_expires_at=_datetime(item["lease_expires_at"]),
+        provider_client_id=str(item["provider_client_id"]),
         provider_message_id=str(item["provider_message_id"])
         if item["provider_message_id"] is not None
-        else None,  # type: ignore[index]
-        last_error=_error_from_json(item["last_error_json"]),  # type: ignore[index]
-        created_at=_required_datetime(item["created_at"]),  # type: ignore[index]
-        updated_at=_required_datetime(item["updated_at"]),  # type: ignore[index]
-        delivered_at=_datetime(item["delivered_at"]),  # type: ignore[index]
+        else None,
+        last_error=_error_from_json(item["last_error_json"]),
+        created_at=_required_datetime(item["created_at"]),
+        updated_at=_required_datetime(item["updated_at"]),
+        delivered_at=_datetime(item["delivered_at"]),
     )
 
 
 def _delivery_record(
-    row: object,
+    item: aiosqlite.Row,
     *,
     part_count: int | None = None,
     delivered_part_count: int | None = None,
 ) -> ChannelDeliveryRecord:
-    item = cast(aiosqlite.Row, row)
-    plan_version = 1
-    cancel_requested_at = None
-    try:
-        if "plan_version" in item.keys() and item["plan_version"] is not None:  # type: ignore[attr-defined]
-            plan_version = int(item["plan_version"])  # type: ignore[index]
-        if "cancel_requested_at" in item.keys():  # type: ignore[attr-defined]
-            cancel_requested_at = _datetime(item["cancel_requested_at"])  # type: ignore[index]
-    except (AttributeError, KeyError):
-        pass
+    columns = frozenset(item.keys())
+    plan_version = (
+        int(item["plan_version"])
+        if "plan_version" in columns and item["plan_version"] is not None
+        else 1
+    )
+    cancel_requested_at = (
+        _datetime(item["cancel_requested_at"]) if "cancel_requested_at" in columns else None
+    )
 
     resolved_part_count = part_count if part_count is not None else 1
     resolved_delivered_part_count = (
         delivered_part_count
         if delivered_part_count is not None
-        else (1 if str(item["status"]) == "delivered" else 0)  # type: ignore[index]
+        else (1 if str(item["status"]) == "delivered" else 0)
     )
 
     return ChannelDeliveryRecord(
-        delivery_id=UUID(str(item["delivery_id"])),  # type: ignore[index]
+        delivery_id=UUID(str(item["delivery_id"])),
         channel_turn_id=UUID(str(item["channel_turn_id"])) if item["channel_turn_id"] else None,
         outbound_intent_id=UUID(str(item["outbound_intent_id"]))
         if item["outbound_intent_id"]
         else None,
         task_delivery_id=UUID(str(item["task_delivery_id"]))
-        if "task_delivery_id" in item.keys() and item["task_delivery_id"]
+        if "task_delivery_id" in columns and item["task_delivery_id"]
         else None,
-        connection_id=UUID(str(item["connection_id"])),  # type: ignore[index]
-        status=ChannelDeliveryStatus(str(item["status"])),  # type: ignore[index]
-        attempt=int(item["attempt"]),  # type: ignore[index]
-        lease_id=(
-            UUID(str(item["lease_id"])) if item["lease_id"] is not None else None  # type: ignore[index]
-        ),
-        lease_expires_at=_datetime(item["lease_expires_at"]),  # type: ignore[index]
+        connection_id=UUID(str(item["connection_id"])),
+        status=ChannelDeliveryStatus(str(item["status"])),
+        attempt=int(item["attempt"]),
+        lease_id=(UUID(str(item["lease_id"])) if item["lease_id"] is not None else None),
+        lease_expires_at=_datetime(item["lease_expires_at"]),
         provider_message_id=(
-            str(item["provider_message_id"])  # type: ignore[index]
-            if item["provider_message_id"] is not None  # type: ignore[index]
-            else None
+            str(item["provider_message_id"]) if item["provider_message_id"] is not None else None
         ),
-        last_error=_error_from_json(item["last_error_json"]),  # type: ignore[index]
-        created_at=_required_datetime(item["created_at"]),  # type: ignore[index]
-        updated_at=_required_datetime(item["updated_at"]),  # type: ignore[index]
-        delivered_at=_datetime(item["delivered_at"]),  # type: ignore[index]
+        last_error=_error_from_json(item["last_error_json"]),
+        created_at=_required_datetime(item["created_at"]),
+        updated_at=_required_datetime(item["updated_at"]),
+        delivered_at=_datetime(item["delivered_at"]),
         plan_version=plan_version,
         part_count=resolved_part_count,
         delivered_part_count=resolved_delivered_part_count,

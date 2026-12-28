@@ -14,6 +14,7 @@ SCOPE_KEYS: tuple[str, ...] = (
     "python_dependencies",
     "javascript_dependencies",
     "neural_worker",
+    "windows_host",
 )
 CONTROL_PATHS = {
     "tools/ci/change_scope.py",
@@ -47,6 +48,13 @@ def scope_for_paths(paths: Sequence[str]) -> dict[str, bool]:
             ".npmrc",
         } or raw_path.startswith("patches/"):
             result["javascript_dependencies"] = True
+        if raw_path.startswith("crates/windows-appcontainer-host/") or raw_path in {
+            ".github/workflows/ci-rust.yml",
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+        }:
+            result["windows_host"] = True
         if raw_path == ".github/workflows/ci-python.yml" or raw_path.startswith(
             (
                 "workers/tts-neural/",

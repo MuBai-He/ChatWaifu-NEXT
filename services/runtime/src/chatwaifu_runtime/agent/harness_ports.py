@@ -1,5 +1,6 @@
 """Persistence interfaces used by the shared Agent application boundary."""
 
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 from uuid import UUID
@@ -22,6 +23,15 @@ class HarnessMetricsRepository(Protocol):
     async def snapshot(self, owner: str, work_item_id: str | None = None) -> JsonObject: ...
     async def alert_changes(self, owner: str) -> list[tuple[str, bool, int]]: ...
     async def acknowledge_alert(self, owner: str, key: str, version: int) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityWrite:
+    kind: str
+    state: str
+    summary: str
+    dedup_key: str | None = None
+    details: JsonObject | None = None
 
 
 class HarnessRepository(Protocol):
@@ -111,7 +121,14 @@ class HarnessRepository(Protocol):
         self, owner: str, limit: int = 100, offset: int = 0, room: str | None = None
     ) -> list[WorkItem]: ...
     async def work_item(self, identifier: str) -> WorkItem | None: ...
-    async def save_work(self, item: WorkItem, expected: int) -> bool: ...
+    async def save_work(
+        self,
+        item: WorkItem,
+        expected: int,
+        *,
+        activity: ActivityWrite | None = None,
+        target_update: WorkItem | None = None,
+    ) -> bool: ...
     async def reserve_dispatch(self, intent: UUID, work: WorkItem) -> UUID: ...
     async def activity(
         self, owner: str, after: int = 0, before: int | None = None

@@ -422,6 +422,13 @@ _CURRENT_APPLICABILITY_QUERY = re.compile(
 )
 
 
+_POWER_BANK_EVIDENCE = (
+    ("3C 标识", ("3c", "ccc", "强制性产品认证")),
+    ("召回型号或批次", ("召回",)),
+    ("额定能量", ("额定能量", "wh")),
+)
+
+
 def _source_quality_requirements(user_text: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
     """Return narrow, high-risk evidence fields for a current power-bank query."""
     # A request to describe a named document is not a request for a complete
@@ -442,11 +449,7 @@ def _source_quality_requirements(user_text: str) -> tuple[tuple[str, tuple[str, 
         and re.search(r"充电宝|移动电源", user_text, re.IGNORECASE)
     ):
         return ()
-    return (
-        ("3C 标识", ("3c", "ccc", "强制性产品认证")),
-        ("召回型号或批次", ("召回",)),
-        ("额定能量", ("额定能量", "wh")),
-    )
+    return _POWER_BANK_EVIDENCE
 
 
 def _source_quality_missing(
@@ -486,16 +489,10 @@ def _source_quality_candidate_urls(
     projections: Mapping[str, ProjectedAgentTool],
     missing: tuple[str, ...],
 ) -> tuple[str, ...]:
-    read_urls = {
-        str(call.arguments.get("url"))
-        for exchange in exchanges
-        for call in exchange.calls
-        if getattr(projections.get(call.name), "skill_id", None) == "web.read"
-        and isinstance(call.arguments.get("url"), str)
-    }
+    read_urls = set(_source_read_urls(exchanges, projections))
     requirements = tuple(
         (label, tuple(pattern.casefold() for pattern in values))
-        for label, values in _source_quality_requirements("当前充电宝规定")
+        for label, values in _POWER_BANK_EVIDENCE
         if label in missing
     )
     threshold_only = missing == ("额定能量",)
@@ -594,7 +591,9 @@ def _source_quality_correction(
     return (
         "\n<runtime_source_evidence_correction>\n"
         f"The read source did not contain the required evidence field(s): {fields}. "
-        "Do not answer from memory. Call the exact web.read function "
+        "If the available URLs do not cover a missing field and search is available, "
+        "make a separate web.search call for that field within the remaining budget, "
+        "preserving the user's domain restrictions. Call the exact web.read function "
         f"{tool_name!r} with a relevant discovered HTTPS URL. Read an unread original, "
         "or use a different focus to read a needed section of an already-read document "
         "when its previous excerpt was incomplete. Do not repeat identical arguments. "

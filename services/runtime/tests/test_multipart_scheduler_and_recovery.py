@@ -7,7 +7,6 @@ and Tail Cancellation (Phase 17.1A).
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -17,7 +16,6 @@ import aiosqlite
 import pytest
 from chatwaifu_protocol.channels import (
     ChannelChatType,
-    ChannelConnectionConfiguration,
     ChannelDeliveryAcknowledgement,
     ChannelDeliveryClaimRequest,
     ChannelDeliveryPartAcknowledgement,
@@ -40,11 +38,7 @@ from chatwaifu_runtime.config.settings import Settings, StorageConfig
 from chatwaifu_runtime.eventing.hub import EventHub
 from chatwaifu_runtime.eventing.publisher import EventPublisher
 from chatwaifu_runtime.external_channels.adapters.weixin_ilink.models import (
-    WeixinAuthorizationPoll,
-    WeixinAuthorizationStart,
-    WeixinAuthorizationState,
     WeixinCredentials,
-    WeixinInboundImage,
     WeixinInboundText,
     WeixinPendingContext,
     WeixinUpdates,
@@ -76,48 +70,11 @@ from chatwaifu_runtime.persistence.sqlite_external_channels import (
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
-
-class _ThreePartsPlanFactory:
-    def create_parts(
-        self,
-        reply_text: str,
-        policy: ChannelPresentationPolicy | None = None,
-    ) -> tuple[ChannelDeliveryPartDraft, ...]:
-        return (
-            ChannelDeliveryPartDraft(
-                ordinal=0,
-                kind=ChannelDeliveryPartKind.TEXT,
-                payload=ChannelTextDeliveryPartPayload(
-                    kind=ChannelDeliveryPartKind.TEXT,
-                    text=f"[Part 1/3] {reply_text}",
-                ),
-                required=True,
-                delay_after_ms=0,
-                not_before_at=None,
-            ),
-            ChannelDeliveryPartDraft(
-                ordinal=1,
-                kind=ChannelDeliveryPartKind.TEXT,
-                payload=ChannelTextDeliveryPartPayload(
-                    kind=ChannelDeliveryPartKind.TEXT,
-                    text="[Part 2/3] Second bubble",
-                ),
-                required=True,
-                delay_after_ms=0,
-                not_before_at=None,
-            ),
-            ChannelDeliveryPartDraft(
-                ordinal=2,
-                kind=ChannelDeliveryPartKind.TEXT,
-                payload=ChannelTextDeliveryPartPayload(
-                    kind=ChannelDeliveryPartKind.TEXT,
-                    text="[Part 3/3] Third bubble",
-                ),
-                required=True,
-                delay_after_ms=0,
-                not_before_at=None,
-            ),
-        )
+from services.runtime.tests.multipart_support import (
+    FakeWeixin,
+    ThreePartsPlanFactory,
+    weixin_configuration,
+)
 
 
 class _RecordingExecutor(DeliveryPartExecutor):
@@ -173,114 +130,6 @@ class _FailingEventStore(EventStore):
         return await super().append_in_transaction(connection, event)
 
 
-class _FakeWeixin:
-    def __init__(self) -> None:
-        self.updates: asyncio.Queue[WeixinUpdates] = asyncio.Queue()
-        self.sent_messages: list[dict[str, str]] = []
-        self.sent = asyncio.Event()
-
-    async def close(self) -> None:
-        pass
-
-    async def start_authorization(self) -> WeixinAuthorizationStart:
-        return WeixinAuthorizationStart(qrcode="opaque-qr", qr_code_content="qr-content")
-
-    async def poll_authorization(
-        self,
-        *,
-        qrcode: str,
-        poll_base_url: str,
-        verification_code: str | None = None,
-    ) -> WeixinAuthorizationPoll:
-        del qrcode, poll_base_url, verification_code
-        return WeixinAuthorizationPoll(state=WeixinAuthorizationState.CONFIRMED)
-
-    async def notify_start(self, credentials: WeixinCredentials) -> None:
-        del credentials
-
-    async def notify_stop(self, credentials: WeixinCredentials) -> None:
-        del credentials
-
-    async def get_updates(self, credentials: WeixinCredentials, cursor: str) -> WeixinUpdates:
-        del credentials, cursor
-        return await self.updates.get()
-
-    async def get_typing_ticket(
-        self, credentials: WeixinCredentials, *, recipient_user_id: str, context_token: str
-    ) -> str | None:
-        return None
-
-    async def send_typing(
-        self,
-        credentials: WeixinCredentials,
-        *,
-        recipient_user_id: str,
-        typing_ticket: str,
-        active: bool,
-    ) -> None:
-        pass
-
-    async def send_text(
-        self,
-        credentials: WeixinCredentials,
-        *,
-        recipient_user_id: str,
-        context_token: str,
-        client_id: str,
-        text: str,
-    ) -> str:
-        del credentials
-        self.sent_messages.append(
-            {
-                "recipient_user_id": recipient_user_id,
-                "context_token": context_token,
-                "client_id": client_id,
-                "text": text,
-            }
-        )
-        self.sent.set()
-        return f"prov-msg-{client_id}"
-
-    async def send_image(
-        self,
-        credentials: WeixinCredentials,
-        *,
-        recipient_user_id: str,
-        context_token: str,
-        client_id: str,
-        image_bytes: bytes,
-        mime_type: str,
-    ) -> str | None:
-        del credentials, recipient_user_id, context_token, image_bytes, mime_type
-        return f"prov-img-{client_id}"
-
-    async def download_image(
-        self,
-        image: WeixinInboundImage,
-    ) -> tuple[bytes, str]:
-        del image
-        return b"", "image/png"
-
-    async def download_images(
-        self,
-        images: Sequence[WeixinInboundImage],
-    ) -> Sequence[tuple[bytes, str]]:
-        return [await self.download_image(img) for img in images]
-
-
-def _configuration(connection_id: UUID) -> ChannelConnectionConfiguration:
-    return ChannelConnectionConfiguration(
-        connection_id=connection_id,
-        provider_id="weixin_ilink",
-        name="我的微信",
-        character_id="default",
-        principal_scope="local",
-        account_key="bot-owner",
-        allowed_sender_keys=["sender-user-1"],
-        enabled=True,
-    )
-
-
 def _message(connection_id: UUID, external_message_id: str = "msg-1") -> ChannelInboundTextMessage:
     return ChannelInboundTextMessage(
         connection_id=connection_id,
@@ -313,7 +162,7 @@ async def _setup_test_environment(
     binding_id = uuid4()
 
     await repo.create_connection(
-        _configuration(connection_id),
+        weixin_configuration(connection_id),
         access_token_hash="hash-123",
         created_at=now,
     )
@@ -652,7 +501,7 @@ async def test_legacy_whole_delivery_api_single_and_multipart(runtime_settings: 
     await container.start()
     try:
         connection_id = uuid4()
-        configuration = _configuration(connection_id).model_copy(
+        configuration = weixin_configuration(connection_id).model_copy(
             update={
                 "presentation_policy": ChannelPresentationPolicy(
                     profile=ChannelPresentationProfile.SINGLE_TEXT
@@ -713,7 +562,7 @@ async def test_legacy_whole_delivery_api_single_and_multipart(runtime_settings: 
         assert plan1.parts[0].status is ChannelDeliveryPartStatus.DELIVERED
 
         # Case 2: Multipart plan (3 parts factory)
-        container.external_channels.delivery_plan_factory = _ThreePartsPlanFactory()
+        container.external_channels.delivery_plan_factory = ThreePartsPlanFactory()
         receipt2 = await container.external_channels.ingest(
             _message(connection_id, external_message_id="legacy-multi-msg"),
             access_token=access_token,
@@ -811,7 +660,7 @@ async def test_event_failure_transactional_rollback(tmp_path: Path) -> None:
         binding_id = uuid4()
 
         await repo.create_connection(
-            _configuration(connection_id),
+            weixin_configuration(connection_id),
             access_token_hash="hash-123",
             created_at=now,
         )
@@ -926,7 +775,7 @@ async def test_early_cursor_advance_before_delivery_completion(
     """
     container = RuntimeContainer(runtime_settings)
     store = InMemoryChannelCredentialStore()
-    transport = _FakeWeixin()
+    transport = FakeWeixin()
     management = ChannelManagementService(
         container.external_channels,
         container.external_channel_repository,
@@ -943,7 +792,7 @@ async def test_early_cursor_advance_before_delivery_completion(
         connection_id = uuid4()
         access_token = "g" * 43
         created = await container.external_channels.create_connection(
-            _configuration(connection_id), access_token=access_token
+            weixin_configuration(connection_id), access_token=access_token
         )
         credentials = WeixinCredentials(
             bot_token="ilink-token",
@@ -1050,11 +899,13 @@ async def test_new_message_tail_cancellation_on_same_binding(
     the uncompleted tail of any previous active delivery plan.
     """
     container = RuntimeContainer(runtime_settings)
-    container.external_channels.delivery_plan_factory = _ThreePartsPlanFactory()
+    container.external_channels.delivery_plan_factory = ThreePartsPlanFactory()
     await container.start()
     try:
         connection_id = uuid4()
-        created = await container.external_channels.create_connection(_configuration(connection_id))
+        created = await container.external_channels.create_connection(
+            weixin_configuration(connection_id)
+        )
         access_token = created.access_token
 
         # Message 1
@@ -1147,7 +998,7 @@ async def test_repeated_ack_does_not_duplicate_domain_events(runtime_settings: S
     await container.start()
     try:
         connection_id = uuid4()
-        configuration = _configuration(connection_id).model_copy(
+        configuration = weixin_configuration(connection_id).model_copy(
             update={
                 "presentation_policy": ChannelPresentationPolicy(
                     profile=ChannelPresentationProfile.SINGLE_TEXT
@@ -1276,7 +1127,7 @@ async def test_repeated_ack_does_not_duplicate_domain_events(runtime_settings: S
         assert len(received_events) == bus_count_after_first_ack
 
         # 2. Multipart plan repeated ACK
-        container.external_channels.delivery_plan_factory = _ThreePartsPlanFactory()
+        container.external_channels.delivery_plan_factory = ThreePartsPlanFactory()
         receipt2 = await container.external_channels.ingest(
             _message(connection_id, external_message_id="msg-multi-ack"),
             access_token=access_token,
@@ -1362,7 +1213,9 @@ async def test_part_acknowledgement_rejects_cancelled_status_and_preserves_state
     await container.start()
     try:
         connection_id = uuid4()
-        created = await container.external_channels.create_connection(_configuration(connection_id))
+        created = await container.external_channels.create_connection(
+            weixin_configuration(connection_id)
+        )
         access_token = created.access_token
 
         receipt = await container.external_channels.ingest(
@@ -1478,7 +1331,7 @@ async def test_legacy_whole_delivery_cancelled_delegates_to_cancel_without_error
     await container.start()
     try:
         connection_id = uuid4()
-        configuration = _configuration(connection_id).model_copy(
+        configuration = weixin_configuration(connection_id).model_copy(
             update={
                 "presentation_policy": ChannelPresentationPolicy(
                     profile=ChannelPresentationProfile.SINGLE_TEXT
@@ -1705,11 +1558,13 @@ async def test_next_delivery_wakeup_at_avoids_busy_loop_on_blocked_subsequent_pa
     lease expiry or the lowest-ordinal pending part, and never wake up on blocked subsequent parts.
     """
     container = RuntimeContainer(runtime_settings)
-    container.external_channels.delivery_plan_factory = _ThreePartsPlanFactory()
+    container.external_channels.delivery_plan_factory = ThreePartsPlanFactory()
     await container.start()
     try:
         connection_id = uuid4()
-        created = await container.external_channels.create_connection(_configuration(connection_id))
+        created = await container.external_channels.create_connection(
+            weixin_configuration(connection_id)
+        )
         receipt = await container.external_channels.ingest(
             _message(connection_id, external_message_id="wakeup-busyloop-msg"),
             access_token=created.access_token,

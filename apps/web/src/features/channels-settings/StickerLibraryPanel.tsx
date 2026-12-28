@@ -10,6 +10,14 @@ import {
 } from "../chat/runtimeClient";
 import type { StickerGroupScope } from "../chat/runtime-client/stickerLibraryClient";
 import { StickerUsagePanel } from "./StickerUsagePanel";
+import {
+  getErrorMessage,
+  isAbortError,
+  isConflictError,
+  PreviewDownloadPool,
+  useMediaPreview,
+} from "./mediaLibrary";
+import { formatDate } from "./photoDateUtils";
 import { SettingsToggle } from "../settings/SettingsPrimitives";
 
 const EXPRESSION_LABELS: Record<LearnedSticker["expression"], string> = {
@@ -28,77 +36,7 @@ interface StickerLibraryPanelProps {
   groupScope?: StickerGroupScope;
 }
 
-// Bounded concurrent download pool (e.g. at most 6 parallel image downloads)
-type QueueItem = {
-  task: () => Promise<void>;
-  signal?: AbortSignal;
-};
-
-class AsyncConcurrencyPool {
-  private active = 0;
-  private queue: QueueItem[] = [];
-
-  constructor(private readonly maxConcurrency: number = 6) {}
-
-  enqueue(task: () => Promise<void>, signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted) {
-      return Promise.reject(asError(signal.reason));
-    }
-
-    return new Promise<void>((resolve, reject) => {
-      let executed = false;
-      const wrappedTask = async () => {
-        if (signal?.aborted) {
-          reject(asError(signal.reason));
-          return;
-        }
-        executed = true;
-        try {
-          await task();
-          resolve();
-        } catch (err: unknown) {
-          reject(asError(err));
-        } finally {
-          signal?.removeEventListener("abort", onAbort);
-        }
-      };
-
-      const item: QueueItem = { task: wrappedTask, signal };
-      const onAbort = () => {
-        const index = this.queue.indexOf(item);
-        if (index !== -1) {
-          this.queue.splice(index, 1);
-        }
-        if (!executed) {
-          reject(asError(signal?.reason));
-        }
-      };
-
-      if (signal) {
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
-
-      this.queue.push(item);
-      this.pump();
-    });
-  }
-
-  private pump() {
-    while (this.active < this.maxConcurrency && this.queue.length > 0) {
-      const item = this.queue.shift();
-      if (!item) break;
-      if (item.signal?.aborted) continue;
-
-      this.active++;
-      void item.task().finally(() => {
-        this.active--;
-        this.pump();
-      });
-    }
-  }
-}
-
-const previewDownloadPool = new AsyncConcurrencyPool(6);
+const previewDownloadPool = new PreviewDownloadPool();
 
 export function StickerLibraryPanel(props: StickerLibraryPanelProps) {
   return (
@@ -389,101 +327,19 @@ function StickerTile({
   disabled,
   onDelete,
 }: StickerTileProps) {
-  const [imageState, setImageState] = useState<{
-    stickerId: string;
-    url: string | null;
-    loading: boolean;
-    error: boolean;
-  }>({
-    stickerId: sticker.sticker_id,
-    url: null,
-    loading: true,
-    error: false,
-  });
-  const currentUrlRef = useRef<string | null>(null);
-  const [isVisible, setIsVisible] = useState(false);
-  const containerRef = useRef<HTMLDivElement | null>(null);
-
-  const currentLoading =
-    imageState.stickerId === sticker.sticker_id ? imageState.loading : true;
-  const currentError =
-    imageState.stickerId === sticker.sticker_id ? imageState.error : false;
-  const currentUrl =
-    imageState.stickerId === sticker.sticker_id ? imageState.url : null;
-
-  // Lazy thumbnail trigger: activate download only when near/in viewport
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el || typeof IntersectionObserver === "undefined") {
-      setIsVisible(true);
-      return;
-    }
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            setIsVisible(true);
-            observer.disconnect();
-            break;
-          }
-        }
-      },
-      { rootMargin: "100px" },
-    );
-
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
-
-  useEffect(() => {
-    if (!isVisible) return;
-
-    const controller = new AbortController();
-
-    void previewDownloadPool
-      .enqueue(async () => {
-        const url = await fetchStickerImageUrl(sticker.sticker_id, {
-          characterId,
-          groupScope,
-          signal: controller.signal,
-          timeoutMs: 8_000,
-        });
-
-        if (!controller.signal.aborted) {
-          if (currentUrlRef.current) {
-            URL.revokeObjectURL(currentUrlRef.current);
-          }
-          currentUrlRef.current = url;
-          setImageState({
-            stickerId: sticker.sticker_id,
-            url,
-            loading: false,
-            error: false,
-          });
-        } else {
-          URL.revokeObjectURL(url);
-        }
-      }, controller.signal)
-      .catch((err: unknown) => {
-        if (!controller.signal.aborted && !isAbortError(err)) {
-          setImageState({
-            stickerId: sticker.sticker_id,
-            url: null,
-            loading: false,
-            error: true,
-          });
-        }
-      });
-
-    return () => {
-      controller.abort();
-      if (currentUrlRef.current) {
-        URL.revokeObjectURL(currentUrlRef.current);
-        currentUrlRef.current = null;
-      }
-    };
-  }, [sticker.sticker_id, characterId, groupScope, isVisible]);
+  const loadPreview = useCallback(
+    (signal: AbortSignal) =>
+      fetchStickerImageUrl(sticker.sticker_id, {
+        characterId,
+        groupScope,
+        signal,
+      }),
+    [characterId, groupScope, sticker.sticker_id],
+  );
+  const { containerRef, url: currentUrl } = useMediaPreview(
+    previewDownloadPool,
+    loadPreview,
+  );
 
   return (
     <div
@@ -493,11 +349,11 @@ function StickerTile({
       data-testid={`sticker-tile-${sticker.sticker_id}`}
     >
       <div className="sticker-library-thumbnail-wrap">
-        {currentLoading ? (
+        {currentUrl === undefined ? (
           <div className="sticker-library-thumbnail-placeholder" role="status">
             加载中…
           </div>
-        ) : currentError || !currentUrl ? (
+        ) : !currentUrl ? (
           <div className="sticker-library-thumbnail-placeholder error">
             图片加载失败
           </div>
@@ -538,40 +394,4 @@ function StickerTile({
       </button>
     </div>
   );
-}
-
-function isAbortError(error: unknown): boolean {
-  return error instanceof DOMException && error.name === "AbortError";
-}
-
-function isConflictError(error: unknown): boolean {
-  if (error instanceof Error) {
-    return (
-      error.message.includes("409") ||
-      error.message.toLowerCase().includes("conflict")
-    );
-  }
-  return false;
-}
-
-function getErrorMessage(error: unknown, fallback: string): string {
-  if (error instanceof TypeError) return fallback;
-  return error instanceof Error ? error.message : fallback;
-}
-
-function formatDate(value: string): string {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return new Intl.DateTimeFormat("zh-CN", {
-    month: "numeric",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(date);
-}
-
-function asError(reason: unknown): Error {
-  return reason instanceof Error
-    ? reason
-    : new DOMException("Aborted", "AbortError");
 }

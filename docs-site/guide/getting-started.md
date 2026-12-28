@@ -26,7 +26,7 @@ GPT-SoVITS 的本地 Python 环境。它们包含机器路径、私有参考音�
 - Python `>=3.12,<3.14` 与 [uv](https://docs.astral.sh/uv/)。
 - Node.js 22 或更新的受支持版本。仓库会通过 `tools/run_pnpm.py` 准备项目固定的 pnpm，通常无需全局安装 pnpm。
 - GNU Make（macOS/Linux 开发命令）。
-- Rust stable 与平台原生构建依赖（仅 Desktop/Tauri）。
+- `make bootstrap` 需要 Rust 和 Cargo 拉取依赖。构建 Desktop/Tauri 还需要平台原生构建依赖。
 - Windows 安装候选需要 NSIS/Tauri 对应工具链；脚本会固定目标为 `x86_64-pc-windows-msvc`。
 
 当前仓库最近一次记录的本地验证环境是 macOS arm64、Python 3.12、Node 26、pnpm 11 与 Rust 1.98；
@@ -45,8 +45,8 @@ cd ChatWaifu-NEXT
 make bootstrap
 ```
 
-`make bootstrap` 会同步 Python workspace、准备固定 NLTK 数据、安装锁定的 pnpm workspace、拉取
-Rust crates 并重新生成跨端协议。它不会下载宁宁模型、声音权重或私有 Live2D 资产。
+`make bootstrap` 会同步 Python workspace、安装锁定的 pnpm workspace、拉取 Rust crates 并重新生成跨端协议。
+Pipecat 1.14.0 使用随依赖安装的 `sentencex` 分句，无需下载 NLTK 数据。此步骤也不会下载宁宁模型、声音权重或私有 Live2D 资产。
 
 ## 全新 checkout 的安全开发启动
 

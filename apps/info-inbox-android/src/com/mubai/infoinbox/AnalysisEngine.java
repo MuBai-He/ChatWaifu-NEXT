@@ -43,7 +43,13 @@ public final class AnalysisEngine {
   }
 
   public static String run(Context context, boolean fullHistory) throws Exception {
-    if (RuntimeProcessing.owns(context)) { KnowledgeJob.enqueueNow(context); return "已交给宁宁后端整理，可在持续协助中查看进度"; }
+    if (RuntimeProcessing.owns(context)) {
+      switch (KnowledgeJob.enqueueNow(context)) {
+        case DISABLED: return "知识库同步已关闭，资料保留在本机";
+        case QUEUED: return "知识库同步已排队，可在持续协助中查看整理进度";
+        default: return "系统未能安排同步，资料已保留，请稍后重试";
+      }
+    }
     intake(context, fullHistory);
     JSONObject result = runBatch(context, fullHistory);
     return result == null
@@ -110,18 +116,15 @@ public final class AnalysisEngine {
     final long epoch = HistoryImport.epoch(context);
     try (MemoryStore memory = new MemoryStore(context)) {
       OrganizerStore store = new OrganizerStore(memory);
-      if (!AnalysisRouting.ready(context))
-        throw new IllegalStateException(
-            AnalysisRouting.standalone(context) ? "请先配置独立接口" : "请先连接宁宁后端");
+      if (!AnalysisRouting.ready(context)) throw new IllegalStateException("请先连接宁宁后端");
       RootGateway root = new RootGateway(context);
       boolean oldest = fullHistory && HistoryImport.oldestFirst(context);
       for (int attempt = 0; attempt < 4; attempt++) {
-        requireHistoryScope(context, fullHistory, epoch);
+        if (fullHistory) HistoryImport.requireCurrent(context, epoch);
         batch =
             store.claim(System.currentTimeMillis(), fullHistory ? 0 : store.intakeFloor(), oldest);
         if (batch == null) return null;
-        if(batch.optInt("priority",2)<2)oldest=false;
-        if (!oldest) break;
+        if (!oldest || batch.getInt("priority") < 2) break;
         JSONArray earlier =
             root.earlierPendingSources(memory, batch.getJSONArray("sources").getJSONObject(0));
         if (earlier.length() == 0) break;
@@ -130,11 +133,12 @@ public final class AnalysisEngine {
         batch = null;
       }
       if (batch == null) return null;
-      store.expandContext(
+      boolean includesHistory = store.expandContext(
           batch,
           root.contextAround(batch.getJSONArray("sources"), memory),
           System.currentTimeMillis(),
           fullHistory ? 0 : store.intakeFloor());
+      boolean needsHistory = fullHistory && includesHistory;
       JSONArray background = store.analysisContext(batch);
       JSONObject response =
           AnalysisRouting.analyze(
@@ -144,10 +148,10 @@ public final class AnalysisEngine {
               store.workItems(false),
               background,
               historyGate(
-                  context, fullHistory && oldest, epoch, new ConversationPolicy(memory).gate(store, batch)));
-      requireHistoryScope(context, fullHistory && oldest, epoch);
+                  context, needsHistory, epoch, new ConversationPolicy(memory).gate(store, batch)));
+      if (needsHistory) HistoryImport.requireCurrent(context, epoch);
       if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-      store.finish(batch, response, System.currentTimeMillis());
+      store.finish(batch, response, System.currentTimeMillis(), needsHistory ? epoch : null);
       try {
         if (fullHistory && HistoryImport.requested(context)) {
           KnowledgeStore knowledge =
@@ -231,18 +235,14 @@ public final class AnalysisEngine {
     }
   }
 
-  private static void requireHistoryScope(Context context, boolean full, long epoch)
-      throws InterruptedException {
-    if (full && (!HistoryImport.requested(context) || epoch != HistoryImport.epoch(context)))
-      throw new InterruptedException();
-  }
-
   private static AnalysisSendGate historyGate(
-      Context context, boolean full, long epoch, AnalysisSendGate delegate) {
-    return write -> {
-      requireHistoryScope(context, full, epoch);
-      if (full && !KnowledgeSync.wifi(context)) throw new InterruptedException();
-      delegate.send(write);
-    };
+      Context context, boolean needsHistory, long epoch, AnalysisSendGate delegate) {
+    if (!needsHistory) return delegate;
+    // A pause can arrive while the conversation gate waits for the send lock.
+    return write -> delegate.send(() -> {
+      HistoryImport.requireCurrent(context, epoch);
+      if (!KnowledgeSync.wifi(context)) throw new InterruptedException();
+      write.run();
+    });
   }
 }

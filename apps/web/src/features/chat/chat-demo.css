@@ -480,18 +480,6 @@
   font: 0.56rem/1.55 var(--mono);
 }
 
-.memory-proposal-badge {
-  display: inline-grid;
-  min-width: 17px;
-  height: 17px;
-  margin-left: 5px;
-  place-items: center;
-  border-radius: 999px;
-  color: white;
-  background: #be185d;
-  font: 0.56rem var(--mono);
-}
-
 .skills-center {
   display: grid;
   width: min(1120px, 100%);
@@ -1760,13 +1748,6 @@
   height: 1px;
   overflow: hidden;
   clip-path: inset(50%);
-}
-
-.vn-system-menu .memory-proposal-badge {
-  position: absolute;
-  top: -5px;
-  right: -5px;
-  margin: 0;
 }
 
 .vn-history-panel,

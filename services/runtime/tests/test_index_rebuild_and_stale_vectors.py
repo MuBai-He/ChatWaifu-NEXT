@@ -4,28 +4,26 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
 from chatwaifu_protocol.memory import MemoryRecord, PrivacyLevel
-from chatwaifu_protocol.photo_memory import SavedPhoto
 from chatwaifu_runtime.config.settings import StorageConfig
 from chatwaifu_runtime.index_orchestration.contracts import (
     DomainRebuildState,
     OverallRebuildState,
 )
 from chatwaifu_runtime.index_orchestration.service import IndexRebuildService
-from chatwaifu_runtime.memory.semantic_index import SQLiteSemanticMemoryIndex
 from chatwaifu_runtime.persistence.database import Database
 from chatwaifu_runtime.persistence.sqlite_memory_repository import SQLiteMemoryRepository
 from chatwaifu_runtime.persistence.sqlite_photo_memory import SQLitePhotoMemoryRepository
 from chatwaifu_runtime.persistence.sqlite_photo_semantic import SQLitePhotoSemanticAdapter
-from chatwaifu_runtime.photo_memory.models import PhotoSaveCandidate
+from chatwaifu_runtime.persistence.sqlite_semantic_memory import SQLiteSemanticMemoryIndex
 from chatwaifu_runtime.photo_memory.ports import (
     DocumentRepresentationKind,
     EmbeddingDescriptor,
@@ -33,147 +31,10 @@ from chatwaifu_runtime.photo_memory.ports import (
     PhotoEmbeddingInput,
 )
 from chatwaifu_runtime.photo_memory.semantic import PhotoSemanticService
-from PIL import Image
 
+from services.runtime.tests.photo_support import seed_photo
 
-def make_test_png() -> bytes:
-    img = Image.new("RGB", (1, 1), (255, 0, 0))
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
-
-
-async def _seed_source_chain(
-    db: Database,
-    scope: str = "local",
-    character_id: str = "ayachi_nene",
-    caption: str = "my photo caption",
-) -> tuple[str, str, str]:
-    conn_id = str(uuid4())
-    gen_id = str(uuid4())
-    session_id = str(uuid4())
-    turn_id = str(uuid4())
-    binding_id = str(uuid4())
-    channel_turn_id = str(uuid4())
-    now = datetime.now(UTC).isoformat()
-    sc_json = json.dumps(
-        {"connection_id": conn_id, "principal_scope": scope, "chat_type": "direct"}
-    )
-
-    async with db.transaction() as conn:
-        await conn.execute(
-            """
-            INSERT INTO channel_connections (
-                connection_id, provider_id, name, character_id, principal_scope,
-                enabled, access_token_hash, created_at, updated_at
-            ) VALUES (?, 'weixin_ilink', 'test-conn', ?, ?, 1, 'hash', ?, ?)
-            """,
-            (conn_id, character_id, scope, now, now),
-        )
-        await conn.execute(
-            """
-            INSERT INTO sessions (
-                session_id, character_id, state,
-                conversation_state, revision, next_sequence,
-                created_at, updated_at
-            ) VALUES (?, ?, 'ready', 'idle', 0, 1, ?, ?)
-            """,
-            (session_id, character_id, now, now),
-        )
-        await conn.execute(
-            """
-            INSERT INTO turns (
-                turn_id, session_id, role, committed_text,
-                created_at, generation_id, source_context_json
-            ) VALUES (?, ?, 'user', 'query', ?, ?, ?)
-            """,
-            (turn_id, session_id, now, gen_id, sc_json),
-        )
-        await conn.execute(
-            """
-            INSERT INTO generations (
-                generation_id, session_id, turn_id, state, backend_kind, started_at
-            ) VALUES (?, ?, ?, 'completed', 'local', ?)
-            """,
-            (gen_id, session_id, turn_id, now),
-        )
-        await conn.execute(
-            """
-            INSERT INTO channel_bindings (
-                binding_id, connection_id, conversation_key,
-                sender_key, session_id, created_at, updated_at
-            ) VALUES (?, ?, 'conv-key', 'sender-key', ?, ?, ?)
-            """,
-            (binding_id, conn_id, session_id, now, now),
-        )
-        await conn.execute(
-            """
-            INSERT INTO channel_turns (
-                channel_turn_id, connection_id, binding_id, external_message_id,
-                content_sha256, conversation_key, sender_key, principal_scope,
-                session_id, turn_id, generation_id, status, accepted_at,
-                created_at, updated_at
-            ) VALUES (
-                ?, ?, ?, 'ext-msg', 'hash', 'conv-key', 'sender-key',
-                ?, ?, ?, ?, 'completed', ?, ?, ?
-            )
-            """,
-            (
-                channel_turn_id,
-                conn_id,
-                binding_id,
-                scope,
-                session_id,
-                turn_id,
-                gen_id,
-                now,
-                now,
-                now,
-            ),
-        )
-    return conn_id, gen_id, session_id
-
-
-async def _seed_photo(
-    db: Database,
-    repo: SQLitePhotoMemoryRepository,
-    scope: str = "local",
-    character_id: str = "ayachi_nene",
-    title: str = "海边落日",
-    description: str = "远处的红色灯塔，前景有两只蓝色小船",
-    keywords: tuple[str, ...] = ("灯塔", "小船", "海边"),
-    caption: str = "今天天气很好",
-    data: bytes | None = None,
-) -> SavedPhoto:
-    if data is None:
-        data = make_test_png()
-    conn_id, gen_id, _ = await _seed_source_chain(
-        db, scope=scope, character_id=character_id, caption=caption
-    )
-    settings = await repo.get_settings(scope, character_id)
-    if not settings.retention_enabled:
-        settings = await repo.update_settings(
-            scope, character_id, retention_enabled=True, expected_revision=settings.revision
-        )
-    saved = await repo.save(
-        scope,
-        character_id,
-        PhotoSaveCandidate(
-            data=data,
-            mime_type="image/png",
-            width=1,
-            height=1,
-            title=title,
-            description=description,
-            confidence=0.95,
-            keywords=keywords,
-            source_connection_id=UUID(conn_id),
-            generation_id=UUID(gen_id),
-        ),
-        expected_revision=settings.revision,
-    )
-    assert saved is not None
-    return saved
+_seed_photo = partial(seed_photo, caption="query", color=(255, 0, 0))
 
 
 async def _seed_memory_record(
@@ -335,8 +196,8 @@ class FakeEmbeddingService:
 
 
 @pytest.mark.asyncio
-async def test_stale_same_dim_text_vectors_participate_in_photo_search(test_db: Database) -> None:
-    """Stale TEXT vectors of the SAME dimension still participate in search as user accepted."""
+async def test_photo_recall_reuses_only_the_same_vector_space(test_db: Database) -> None:
+    """Dimensions alone are insufficient. A compatible space can still be reused."""
     repo = SQLitePhotoMemoryRepository(test_db)
     adapter = SQLitePhotoSemanticAdapter(test_db)
     photo = await _seed_photo(test_db, repo, title="red roof", description="red roof house")
@@ -362,7 +223,8 @@ async def test_stale_same_dim_text_vectors_participate_in_photo_search(test_db: 
     service = PhotoSemanticService(adapter, cast(Any, new_provider))
     service.start()
 
-    # Query uses the new model, but matches the old stored vector
+    assert await service.search("local", "ayachi_nene", "red roof house") == ([], False)
+    new_provider.vector_space_id = "space_old"
     matches, ambiguous = await service.search("local", "ayachi_nene", "red roof house")
     assert len(matches) == 1
     assert matches[0].photo_id == photo.photo_id
@@ -393,7 +255,7 @@ async def test_incompatible_dimensions_skipped_in_photo_search(test_db: Database
 
     # New model produces 4-dim vectors
     new_provider = FakeEmbeddingService(
-        vector_space_id="space_new", dimension=4, fingerprint="fp_new"
+        vector_space_id="space_old", dimension=4, fingerprint="fp_new"
     )
     service = PhotoSemanticService(adapter, cast(Any, new_provider))
     service.start()
@@ -404,8 +266,8 @@ async def test_incompatible_dimensions_skipped_in_photo_search(test_db: Database
 
 
 @pytest.mark.asyncio
-async def test_stale_same_dim_vectors_participate_in_memory_search(test_db: Database) -> None:
-    """Structured memory semantic search allows same-dimensional stale vectors to participate."""
+async def test_memory_recall_reuses_only_the_active_model_fingerprint(test_db: Database) -> None:
+    """An old vector is reusable after switching back, never across incompatible spaces."""
     provider = FakeEmbeddingService(vector_space_id="space_old", dimension=4, fingerprint="fp_old")
     mem_index = SQLiteSemanticMemoryIndex(test_db, cast(Any, provider))
 
@@ -417,7 +279,9 @@ async def test_stale_same_dim_vectors_participate_in_memory_search(test_db: Data
     provider.fingerprint = "fp_new"
     provider.vector_space_id = "space_new"
 
-    # Search with new model must still find the old vector
+    assert await mem_index.search("matcha latte", [rec.namespace], limit=5) == []
+    provider.fingerprint = "fp_old"
+    provider.vector_space_id = "space_old"
     results = await mem_index.search("matcha latte", [rec.namespace], limit=5)
     assert len(results) == 1
     assert results[0].memory_id == rec.memory_id
@@ -434,8 +298,7 @@ async def test_incompatible_dimension_skipped_in_memory_search(test_db: Database
     await mem_index.upsert(rec)
 
     # Switch provider to 5-dim
-    provider.dimension = 5
-    provider.fingerprint = "fp_new"
+    provider.dimension = 5  # The dimension guard also applies within one space.
 
     results = await mem_index.search("cats", [rec.namespace], limit=5)
     assert len(results) == 0

@@ -14,10 +14,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Literal, Protocol, cast
+from typing import Literal, Protocol
 from uuid import UUID, uuid4
 
 from chatwaifu_protocol.base import PrivacyLevel
@@ -28,13 +29,13 @@ from chatwaifu_protocol.events import (
     EgressBlockedPayload,
     EgressReceiptEvent,
     EgressReceiptPayload,
-    EventModel,
 )
 from chatwaifu_protocol.memory import MemoryRecord
 
 from chatwaifu_runtime.characters.service import CharacterProfile
 from chatwaifu_runtime.conversation.models import ConfirmedConversationTurn
 from chatwaifu_runtime.eventing.hub import EventHub
+from chatwaifu_runtime.eventing.publisher import EventPublisher
 from chatwaifu_runtime.persistence.event_store import EventStore
 from chatwaifu_runtime.realtime.cloud.contracts import (
     AuthorizedRealtimeSessionOpenRequest,
@@ -391,7 +392,8 @@ class CloudEgressGateway:
         self._event_hub = event_hub
         self._patch_builder = patch_builder or RealtimeContextPatchBuilder()
         self._grants: dict[UUID, EgressGrant] = {}
-        self.audit_receipts: list[EgressReceiptPayload] = []
+        # Only a diagnostic tail. The event store retains the complete audit.
+        self.audit_receipts: deque[EgressReceiptPayload] = deque(maxlen=128)
 
     def grant_consent(self, grant: EgressGrant) -> None:
         """Record an explicit consent grant for a session."""
@@ -568,42 +570,13 @@ class CloudEgressGateway:
             scope=scope,
             occurred_at=datetime.now(UTC),
         )
-        self.audit_receipts.append(receipt)
-
-        receipt_event = EgressReceiptEvent(
-            event_id=uuid4(),
-            session_id=session_id,
-            occurred_at=datetime.now(UTC),
-            source="cloud_egress_policy",
-            payload=receipt,
-        )
-
-        persisted_receipt = None
-        if self._event_store is not None:
-            try:
-                persisted_receipt = await self._event_store.append(cast(EventModel, receipt_event))
-            except Exception as exc:
-                _LOGGER.error("Failed to durably persist egress receipt; failing closed: %s", exc)
-                raise RuntimeError(f"Egress audit persistence failed: {exc}") from exc
-
-        if self._event_hub is not None:
-            try:
-                payload = cast(dict[str, object], receipt_event.model_dump(mode="json"))
-                await self._event_hub.publish(payload)
-            except Exception as exc:
-                _LOGGER.warning("Failed to publish egress receipt to EventHub: %s", exc)
-            else:
-                if self._event_store is not None and persisted_receipt is not None:
-                    try:
-                        await self._event_store.mark_published(persisted_receipt.event_id)
-                    except Exception as exc:
-                        _LOGGER.warning("Failed to mark egress receipt published: %s", exc)
+        authorization_id = await self._record_receipt(session_id, receipt)
 
         # 5. Open provider session with authorized request
         auth_request = AuthorizedRealtimeSessionOpenRequest(
             intent=intent,
             context_patch=patch,
-            authorization_id=receipt_event.event_id,
+            authorization_id=authorization_id,
             tools=tuple(tools),
         )
         return await backend.open_session(auth_request)
@@ -702,36 +675,7 @@ class CloudEgressGateway:
             scope=scope,
             occurred_at=datetime.now(UTC),
         )
-        self.audit_receipts.append(receipt)
-
-        receipt_event = EgressReceiptEvent(
-            event_id=uuid4(),
-            session_id=session_id,
-            occurred_at=datetime.now(UTC),
-            source="cloud_egress_policy",
-            payload=receipt,
-        )
-
-        persisted_receipt = None
-        if self._event_store is not None:
-            try:
-                persisted_receipt = await self._event_store.append(cast(EventModel, receipt_event))
-            except Exception as exc:
-                _LOGGER.error("Failed to durably persist receipt; failing closed: %s", exc)
-                raise RuntimeError(f"Egress audit persistence failed: {exc}") from exc
-
-        if self._event_hub is not None:
-            try:
-                payload = cast(dict[str, object], receipt_event.model_dump(mode="json"))
-                await self._event_hub.publish(payload)
-            except Exception as exc:
-                _LOGGER.warning("Failed to publish egress receipt to EventHub: %s", exc)
-            else:
-                if self._event_store is not None and persisted_receipt is not None:
-                    try:
-                        await self._event_store.mark_published(persisted_receipt.event_id)
-                    except Exception as exc:
-                        _LOGGER.warning("Failed to mark egress receipt published: %s", exc)
+        await self._record_receipt(session_id, receipt)
 
         try:
             await session.update_context(patch)
@@ -820,6 +764,16 @@ class CloudEgressGateway:
         else:
             decision = "allow"
 
+        if self._event_store is None:
+            reason = "Durable event store is absent; tool result egress cannot be audited"
+            await self._record_blocked(
+                session_id=session_id,
+                backend_id=backend_id,
+                decision="audit_unavailable",
+                reason=reason,
+            )
+            raise RuntimeError(reason)
+
         output_bytes = len(output.encode("utf-8"))
         receipt = EgressReceiptPayload(
             provider_backend_id=backend_id,
@@ -833,49 +787,7 @@ class CloudEgressGateway:
             scope=scope,
             occurred_at=datetime.now(UTC),
         )
-        self.audit_receipts.append(receipt)
-
-        receipt_event = EgressReceiptEvent(
-            event_id=uuid4(),
-            session_id=session_id,
-            occurred_at=datetime.now(UTC),
-            source="cloud_egress_policy",
-            payload=receipt,
-        )
-
-        persisted_receipt = None
-        if self._event_store is None:
-            await self._record_blocked(
-                session_id=session_id,
-                backend_id=backend_id,
-                decision="audit_unavailable",
-                reason="Durable event store is absent; tool result egress cannot be audited",
-            )
-            raise RuntimeError(
-                "Durable event store is absent; tool result egress cannot be audited"
-            )
-
-        try:
-            persisted_receipt = await self._event_store.append(cast(EventModel, receipt_event))
-        except Exception as exc:
-            _LOGGER.error(
-                "Failed to durably persist tool result egress receipt; failing closed: %s",
-                exc,
-            )
-            raise RuntimeError(f"Egress audit persistence failed: {exc}") from exc
-
-        if self._event_hub is not None:
-            try:
-                payload = cast(dict[str, object], receipt_event.model_dump(mode="json"))
-                await self._event_hub.publish(payload)
-            except Exception as exc:
-                _LOGGER.warning("Failed to publish egress receipt to EventHub: %s", exc)
-            else:
-                try:
-                    await self._event_store.mark_published(persisted_receipt.event_id)
-                except Exception as exc:
-                    _LOGGER.warning("Failed to mark egress receipt published: %s", exc)
-
+        await self._record_receipt(session_id, receipt)
         await session.submit_tool_result(call_id, output, generation_id=generation_id)
         return receipt
 
@@ -911,24 +823,42 @@ class CloudEgressGateway:
                 source="cloud_egress_policy",
                 payload=blocked_payload,
             )
-            persisted_blocked = None
+            await self._publish_audit(blocked_event)
+
+    async def _record_receipt(self, session_id: UUID, receipt: EgressReceiptPayload) -> UUID:
+        self.audit_receipts.append(receipt)
+        event = EgressReceiptEvent(
+            event_id=uuid4(),
+            session_id=session_id,
+            occurred_at=datetime.now(UTC),
+            source="cloud_egress_policy",
+            payload=receipt,
+        )
+        await self._publish_audit(event)
+        return event.event_id
+
+    async def _publish_audit(self, event: EgressReceiptEvent | EgressBlockedEvent) -> None:
+        store, hub = self._event_store, self._event_hub
+        persisted = None
+        if store is not None:
             try:
-                persisted_blocked = await self._event_store.append(cast(EventModel, blocked_event))
+                persisted = await store.append(event)
             except Exception as exc:
+                if isinstance(event, EgressReceiptEvent):
+                    _LOGGER.error("Failed to persist egress receipt; failing closed: %s", exc)
+                    raise RuntimeError(f"Egress audit persistence failed: {exc}") from exc
+                # A failed denial audit must not mask the original policy rejection.
                 _LOGGER.warning("Failed to persist egress blocked event: %s", exc)
 
-            if self._event_hub is not None:
-                try:
-                    payload = cast(dict[str, object], blocked_event.model_dump(mode="json"))
-                    await self._event_hub.publish(payload)
-                except Exception as exc:
-                    _LOGGER.warning("Failed to publish egress blocked event to EventHub: %s", exc)
-                else:
-                    if persisted_blocked is not None:
-                        try:
-                            await self._event_store.mark_published(persisted_blocked.event_id)
-                        except Exception as exc:
-                            _LOGGER.warning("Failed to mark blocked event published: %s", exc)
+        if hub is None:
+            return
+        try:
+            if store is not None and persisted is not None:
+                await EventPublisher(store, hub).publish_persisted(persisted)
+            else:
+                await hub.publish(event.model_dump(mode="json"))
+        except Exception as exc:
+            _LOGGER.warning("Failed to publish %s: %s", event.event_type, exc)
 
 
 # Alias for backward compatibility

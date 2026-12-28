@@ -31,26 +31,24 @@ public final class KnowledgeJob extends JobService {
     schedule(context);
     if (!KnowledgeSync.enabled(context)) return;
     JobScheduler jobs = context.getSystemService(JobScheduler.class);
-    if (jobs.getPendingJob(8811) == null)
-      jobs.schedule(
-          new JobInfo.Builder(8811, new ComponentName(context, KnowledgeJob.class))
-              .setMinimumLatency(30000L)
-              .setPersisted(true)
-              .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-              .build());
+    if (jobs.getPendingJob(8811) == null) scheduleOnce(context, 30000L);
   }
 
-  public static void enqueueNow(Context context) {
+  enum Scheduling { DISABLED, QUEUED, FAILED }
+
+  static Scheduling enqueueNow(Context context) {
     schedule(context);
-    if (!KnowledgeSync.enabled(context)) return;
-    context
-        .getSystemService(JobScheduler.class)
-        .schedule(
-            new JobInfo.Builder(8811, new ComponentName(context, KnowledgeJob.class))
-                .setMinimumLatency(0L)
-                .setPersisted(true)
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .build());
+    if (!KnowledgeSync.enabled(context)) return Scheduling.DISABLED;
+    return scheduleOnce(context, 0L) ? Scheduling.QUEUED : Scheduling.FAILED;
+  }
+
+  private static boolean scheduleOnce(Context context, long delay) {
+    return context.getSystemService(JobScheduler.class).schedule(
+        new JobInfo.Builder(8811, new ComponentName(context, KnowledgeJob.class))
+            .setMinimumLatency(delay)
+            .setPersisted(true)
+            .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+            .build()) == JobScheduler.RESULT_SUCCESS;
   }
 
   @Override
@@ -61,8 +59,8 @@ public final class KnowledgeJob extends JobService {
             () -> {
               boolean retry = false;
               try {
-                KnowledgeSync.run(this, HistoryImport.requested(this) && KnowledgeSync.wifi(this));
-                HistoryImport.maybeComplete(this);
+                boolean full = HistoryImport.requested(this) && KnowledgeSync.wifi(this);
+                if (!KnowledgeSync.runCycle(this, full) && full) HistoryImport.maybeComplete(this);
               } catch (Exception error) {
                 if (error instanceof InterruptedException) Thread.currentThread().interrupt();
                 retry = true;

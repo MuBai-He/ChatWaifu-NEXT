@@ -182,3 +182,73 @@ async function readJson(response: Response): Promise<unknown> {
     });
   }
 }
+
+export const LIBRARY_IMAGE_LIMIT = 5 * 1024 * 1024;
+
+/** The caller resolves the scoped path and owns the returned object URL. */
+export async function requestLibraryImage(
+  context: RuntimeRequestContext,
+  path: string,
+  kind: "photo" | "sticker",
+  signal?: AbortSignal,
+  timeoutMs = 8_000,
+): Promise<string> {
+  signal?.throwIfAborted();
+  assertRuntimeRequestContext(context);
+  const label = kind === "photo" ? "照片" : "表情图片";
+  const { baseUrl, token } = context.connection;
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", abort, { once: true });
+  const timeout = new DOMException("Image request timed out", "TimeoutError");
+  const timer = window.setTimeout(() => controller.abort(timeout), timeoutMs);
+  try {
+    const response = await fetch(baseUrl + path, {
+      method: "GET",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    controller.signal.throwIfAborted();
+    assertRuntimeRequestContext(context);
+    if (!response.ok) throw new Error(`获取${label}失败 (${response.status})`);
+    const type = response.headers.get("Content-Type")?.split(";")[0]?.trim();
+    if (kind === "photo" && type !== "image/png" && type !== "image/jpeg")
+      throw new Error(`照片格式错误 (${type || "缺失"})，仅支持 PNG/JPEG`);
+    if (kind === "sticker" && type && type !== "image/png")
+      throw new Error(`表情图片类型错误 (${type})，仅支持 PNG`);
+    const tooLarge = `${label}体积超出上限（最大支持 5MB）`;
+    if (Number(response.headers.get("Content-Length")) > LIBRARY_IMAGE_LIMIT)
+      throw new Error(tooLarge);
+    if (!response.body) throw new Error("响应体为空");
+    const reader = response.body.getReader();
+    const chunks: ArrayBuffer[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        controller.signal.throwIfAborted();
+        if (done) break;
+        total += value.byteLength;
+        if (total > LIBRARY_IMAGE_LIMIT) throw new Error(tooLarge);
+        if (value.byteLength) chunks.push(new Uint8Array(value).buffer);
+      }
+    } catch (error) {
+      void reader.cancel(error).catch(() => undefined);
+      throw error;
+    } finally {
+      reader.releaseLock();
+    }
+    if (!total) throw new Error(`${label}为空`);
+    assertRuntimeRequestContext(context);
+    return URL.createObjectURL(new Blob(chunks, { type: type ?? "" }));
+  } catch (error) {
+    if (controller.signal.reason === timeout)
+      throw new Error(`${label}请求超时`, { cause: error });
+    throw error;
+  } finally {
+    controller.abort();
+    window.clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+  }
+}

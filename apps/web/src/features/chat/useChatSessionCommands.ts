@@ -1,14 +1,13 @@
 import { useCallback, useRef, useState, type RefObject } from "react";
 
 import {
-  getMemory,
   getTtsProviders,
   interrupt,
   resetSession,
   selectTtsProvider,
   submitText,
 } from "./runtimeClient";
-import type { MemoryItem, TtsProviderSnapshot } from "./types";
+import type { TtsProviderSnapshot } from "./types";
 
 interface ChatSessionCommandOptions {
   sessionId: string | null;
@@ -29,7 +28,6 @@ interface ChatSessionCommandOptions {
   setTtsSwitching: (switching: boolean) => void;
   onTtsProviders: (providers: TtsProviderSnapshot[]) => void;
   onTtsSelected: (providerId: string) => void;
-  onMemories: (memories: MemoryItem[]) => void;
   onReset: () => void;
   onInterruptResult: (generationId: string, notice: string) => void;
 }
@@ -58,7 +56,6 @@ export function useChatSessionCommands({
   setTtsSwitching,
   onTtsProviders,
   onTtsSelected,
-  onMemories,
   onReset,
   onInterruptResult,
 }: ChatSessionCommandOptions) {
@@ -209,10 +206,6 @@ export function useChatSessionCommands({
     setResetting,
   ]);
 
-  const refreshMemories = useCallback(async () => {
-    onMemories(await getMemory(sessionId));
-  }, [onMemories, sessionId]);
-
   return {
     send,
     interruptActive,
@@ -220,7 +213,6 @@ export function useChatSessionCommands({
     changeTtsProvider,
     refreshTtsProviders,
     resetAll,
-    refreshMemories,
   };
 }
 

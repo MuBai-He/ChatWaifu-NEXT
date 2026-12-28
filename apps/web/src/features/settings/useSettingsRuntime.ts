@@ -4,7 +4,6 @@ import { isDesktopHost, observeDesktopRuntime } from "../chat/runtimeEndpoint";
 import { bootstrapRuntimeSession } from "../chat/chatSessionBootstrap";
 import {
   getHealth,
-  getMemory,
   getTtsProviders,
   resetSession,
   selectTtsProvider,
@@ -255,10 +254,6 @@ export function useSettingsRuntime({
     }
   }, [avatar, resetting, sessionId]);
 
-  const refreshMemories = useCallback(async () => {
-    if (sessionId) await getMemory(sessionId);
-  }, [sessionId]);
-
   return {
     canvasRef: avatar.canvasRef,
     avatarManifest: avatar.avatarManifest,
@@ -277,7 +272,6 @@ export function useSettingsRuntime({
     changeTtsProvider,
     refreshTtsProviders,
     resetAll,
-    refreshMemories,
   };
 }
 

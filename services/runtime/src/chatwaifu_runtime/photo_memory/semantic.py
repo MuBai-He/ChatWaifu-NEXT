@@ -361,9 +361,13 @@ class PhotoSemanticService:
 
         # Fast pre-check: No extra embedding if no indexed photos exist
         indexed_count = await self._persistence.count_embeddings(
-            scope, character_id, representation
+            scope, character_id, representation, desc_before.vector_space_id
         )
-        if indexed_count == 0:
+        if (
+            not indexed_count
+            or self._route_generation != gen_before
+            or self._embedding.describe() != desc_before
+        ):
             return [], False
 
         query_input = PhotoEmbeddingInput.from_text(query)
@@ -372,7 +376,7 @@ class PhotoSemanticService:
         # Post-await check 1: Model route or generation swap during query embedding
         desc_after = self._embedding.describe()
         gen_after = self._route_generation
-        if gen_before != gen_after or desc_before.vector_space_id != desc_after.vector_space_id:
+        if gen_before != gen_after or desc_before != desc_after:
             logger.warning("model route changed during search query embedding; discarding result")
             return [], False
 
@@ -382,13 +386,12 @@ class PhotoSemanticService:
         query_vec = vectors[0]
         q_dim = len(query_vec)
 
-        stored = await self._persistence.list_embeddings(scope, character_id, representation)
+        stored = await self._persistence.list_embeddings(
+            scope, character_id, representation, desc_after.vector_space_id
+        )
 
         # Post-await check 2: Model swap after fetching stored rows before ranking
-        if (
-            self._route_generation != gen_after
-            or self._embedding.describe().vector_space_id != desc_after.vector_space_id
-        ):
+        if self._route_generation != gen_after or self._embedding.describe() != desc_after:
             logger.warning(
                 "model route changed after fetching stored embeddings; discarding result"
             )

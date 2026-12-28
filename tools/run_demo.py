@@ -139,27 +139,7 @@ def main() -> int:
             # Clear the legacy single-provider override from an older local .env.
             "CHATWAIFU_TTS__PROVIDER": "null",
             "CHATWAIFU_TTS__DEFAULT_PROVIDER": "qwen3_tts_mlx",
-            "CHATWAIFU_TTS__WORKERS": json.dumps(
-                {
-                    provider_id: {
-                        "url": f"http://127.0.0.1:{tts_ports[provider_id]}",
-                        "token": tts_tokens[provider_id],
-                        "display_name": str(profile["display_name"]),
-                        "model": str(profile["model"]),
-                        "languages": ["zh", "ja", "en"],
-                        "supports_voice_cloning": not (
-                            provider_id == "qwen3_tts_mlx" and profile.get("qwen_voice")
-                        ),
-                        "supports_style": False,
-                        "supports_speed": False,
-                        "supports_pitch": False,
-                        # Worker protocol v1 still returns a complete WAV.
-                        "native_streaming": False,
-                    }
-                    for provider_id, profile in tts_profiles.items()
-                },
-                ensure_ascii=False,
-            ),
+            "CHATWAIFU_TTS__WORKERS": _tts_worker_endpoints(tts_profiles, tts_ports, tts_tokens),
         }
     )
 
@@ -397,6 +377,32 @@ def _profile_python(profile: dict[str, object]) -> Path:
     if not executable.exists():
         raise RuntimeError(f"TTS environment interpreter is missing: {executable}")
     return executable
+
+
+def _tts_worker_endpoints(
+    profiles: dict[str, dict[str, object]], ports: dict[str, int], tokens: dict[str, str]
+) -> str:
+    return json.dumps(
+        {
+            provider_id: {
+                "url": f"http://127.0.0.1:{ports[provider_id]}",
+                "token": tokens[provider_id],
+                "display_name": str(profile["display_name"]),
+                "model": str(profile["model"]),
+                "languages": ["zh", "ja", "en"],
+                "supports_voice_cloning": not (
+                    provider_id == "qwen3_tts_mlx" and profile.get("qwen_voice")
+                ),
+                "supports_style": False,
+                "supports_speed": False,
+                "supports_pitch": False,
+                # Runtime still requires the worker to advertise pcm.v2.
+                "native_streaming": provider_id in {"qwen3_tts_mlx", "gpt_sovits"},
+            }
+            for provider_id, profile in profiles.items()
+        },
+        ensure_ascii=False,
+    )
 
 
 def _tts_worker_environment(

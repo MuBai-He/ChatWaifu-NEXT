@@ -51,20 +51,19 @@ public final class HistoryImportService extends Service {
   }
 
   public static void start(Context context, boolean oldestFirst) {
-    if (!new BackendSettings(context).ready() || !AnalysisRouting.ready(context))
-      throw new IllegalStateException("请先连接宁宁后端");
+    if (!AnalysisRouting.ready(context)) throw new IllegalStateException("请先连接宁宁后端");
     try (MemoryStore memory = new MemoryStore(context)) {
       new OrganizerStore(memory).retryFailed();
     }
     HistoryImport.request(context, oldestFirst);
     AnalysisJob.schedule(context, new ApiSettings(context).automatic());
     AnalysisJob.enqueueIntake(context, 1000L);
-    KnowledgeJob.enqueue(context);
     context
         .getSharedPreferences("knowledge", MODE_PRIVATE)
         .edit()
         .putBoolean("enabled", true)
         .commit();
+    KnowledgeJob.enqueue(context);
     try {
       context.startForegroundService(new Intent(context, HistoryImportService.class));
     } catch (RuntimeException failure) {
@@ -162,37 +161,30 @@ public final class HistoryImportService extends Service {
             new RootGateway(this).prepareHistoryCollection();
             collected = true;
           }
-          phase("intake", "正在将已采集历史加入整理队列");
-          int intake = AnalysisEngine.intake(this, true);
-          // Existing sync Job is an independent lane; its retry never stalls extraction.
-          KnowledgeJob.enqueue(this);
-          phase(
-              "analysis",
-              HistoryImport.oldestFirst(this)
-                  ? "正在按历史顺序整理；" + syncState()
-                  : "正在整理信息；" + syncState());
-          if(RuntimeProcessing.owns(this)) {
+          if (!HistoryImport.requested(this)) break;
+          boolean runtime = RuntimeProcessing.owns(this);
+          int intake = 0, processed = 0;
+          boolean more = false;
+          if (runtime) {
             phase("runtime", "宁宁后端正在整理，手机继续同步资料");
-            KnowledgeSync.run(this);
-            try(MemoryStore runtimeMemory=new MemoryStore(this)){
-              OrganizerStore runtimeOrganizer=new OrganizerStore(runtimeMemory);
-              KnowledgeStore runtimeKnowledge=new KnowledgeStore(runtimeMemory,new BackendSettings(this).base());
-              JSONObject runtimeStats=runtimeOrganizer.queueStats();
-              int remaining=new RootGateway(this).knowledgeCandidates(runtimeMemory,runtimeKnowledge.space,true).length();
-              HistoryImport.progress(this,runtimeStats,new JSONObject(runtimeKnowledge.meta("status","{}")));
-              if(HistoryImport.drained(intake,runtimeStats,remaining,runtimeKnowledge.mutations().length())){HistoryImport.complete(this);break;}
-            }
-            synchronized(networkSignal){networkSignal.wait(2000);}
-            continue;
+            more = KnowledgeSync.runCycle(this, true);
+          } else {
+            phase("intake", "正在将已采集历史加入整理队列");
+            intake = AnalysisEngine.intake(this, true);
+            // Sync retries must not stall local extraction.
+            KnowledgeJob.enqueue(this);
+            phase(
+                "analysis",
+                HistoryImport.oldestFirst(this)
+                    ? "正在按历史顺序整理；" + syncState()
+                    : "正在整理信息；" + syncState());
+            processed = AnalysisEngine.runWave(this, true);
           }
-          int processed = AnalysisEngine.runWave(this, true);
           if (!HistoryImport.requested(this)) break;
           try (MemoryStore memory = new MemoryStore(this)) {
             OrganizerStore organizer = new OrganizerStore(memory);
             JSONObject stats = organizer.queueStats();
             KnowledgeStore knowledge = new KnowledgeStore(memory, new BackendSettings(this).base());
-            int remaining =
-                new RootGateway(this).knowledgeCandidates(memory, knowledge.space, true).length();
             HistoryImport.progress(this, stats, new JSONObject(knowledge.meta("status", "{}")));
             if (processed == 0 && stats.optInt("leased") == 0 && stats.optInt("failed") > 0) {
               HistoryImport.pause(this, "有整理批次未完成，点击继续会重试失败批次");
@@ -204,16 +196,14 @@ public final class HistoryImportService extends Service {
               HistoryImport.pause(this, "存在双端修改冲突，请在知识地图核对后继续");
               break;
             }
-            if (HistoryImport.drained(intake, stats, remaining, knowledge.mutations().length())) {
-              HistoryImport.complete(this);
-              break;
-            }
+            if (intake == 0 && !more) HistoryImport.maybeComplete(this, stats, knowledge);
           }
+          if (!HistoryImport.requested(this)) break;
           publish();
           errors = 0;
           if (processed == 0 && intake == 0)
             synchronized (networkSignal) {
-              networkSignal.wait(5000);
+              networkSignal.wait(runtime ? 2000 : 5000);
             }
         } catch (Exception failure) {
           if (Thread.currentThread().isInterrupted() || failure instanceof InterruptedException)

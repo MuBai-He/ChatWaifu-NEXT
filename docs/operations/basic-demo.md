@@ -67,10 +67,13 @@ session and WebSocket so the user can start again immediately.
 7. Let one short reply finish, then inspect its Runtime playback status. Confirm `spoken_text`
    contains the completed sentence. Interrupt a second reply midway and confirm its unfinished
    sentence is absent rather than being inferred from synthesis or enqueue completion.
-8. Send `我喜欢蓝色`, open `记忆中心`, inspect the pending preference and its rationale, then accept it.
-9. View its source event, pin it, reload or create another session, and ask `你记得我的喜好吗？`.
-10. Correct the accepted record to `我喜欢紫色`; confirm the old record is superseded and only the new
-    active record is recalled. Then forget the test record and confirm it is tombstoned.
+8. In a private owner chat with no prior color preference, send `我喜欢蓝色`. Open `记忆中心` and
+   check that the preference is active without a pending proposal. Use `查看来源` to verify
+   the user turn.
+9. Send `我不喜欢蓝色`. Review the pending `supersede` proposal and select `接受`. Check that
+   it replaces the original preference. Select `设为核心`, reload, and ask `你记得我的喜好吗？`.
+10. Use `修正` to change the active record to `我喜欢紫色`. Confirm it stays pinned and only this
+    version is active. Select `忘记`, confirm, and check `显示修订与遗忘历史` for the tombstone.
 11. Open `Skills & 插件`, run `runtime.status.read`, and compare provider names with the header.
 12. Install the Local Echo example, run `echo`, then invoke `append_note`. Confirm it waits for an
     explicit decision and that `拒绝` produces a failed run without writing the note.

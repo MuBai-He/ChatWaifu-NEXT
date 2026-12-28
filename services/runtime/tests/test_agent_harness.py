@@ -3,7 +3,9 @@
 # pyright: reportPrivateUsage=false
 
 import json
+import sqlite3
 import time
+from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -129,6 +131,19 @@ def activate(
     )
     assert response.status_code == 200, response.text
     assert response.json()["epoch"] == 2
+
+
+def test_initial_processing_status_matches_android_contract(
+    harness: tuple[TestClient, RuntimeContainer, str, str],
+) -> None:
+    c, _, session, _ = harness
+    status = c.get("/v1/personal-information/processing", params={"session_id": session})
+    assert status.status_code == 200
+    fixture = (
+        Path(__file__).resolve().parents[3] / "tests/fixtures/harness/v1/processing-status.json"
+    )
+    expected = json.loads(fixture.read_text(encoding="utf-8"))
+    assert {key: status.json()[key] for key in expected} == expected
 
 
 def test_handoff_preserves_done_progress_and_fences_an_old_client(
@@ -1235,10 +1250,29 @@ def test_live_source_uses_existing_task_kernel_and_stable_operation_id(
             await r.agent_tasks.repository.finish_step(
                 rows[0].task_id, "fixture:binding-readback", proof
             )
+        if not binding_recheck:
+            # The task revision must remain retryable if its activity cannot be persisted.
+            await r.database.execute(
+                "CREATE TEMP TRIGGER fail_activity BEFORE INSERT ON harness_activity "
+                "WHEN NEW.dedup_key LIKE 'task:%' BEGIN SELECT RAISE(ABORT, 'activity failed'); END"
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="activity failed"):
+                await r.harness.reconcile()
+            await r.database.execute("DROP TRIGGER fail_activity")
+            assert pending == await r.harness.repository.work_item(pending.work_item_id)
         await r.harness.reconcile()
         task = await r.agent_tasks.repository.get(rows[0].task_id)
         assert task is not None
         assert task.state.value == "succeeded", task.blocked_reason
+        assert (
+            len(
+                await r.database.fetchall(
+                    "SELECT 1 FROM harness_activity WHERE dedup_key=?",
+                    (f"task:{task.task_id}:r{task.revision}",),
+                )
+            )
+            == 1
+        )
         updated = await r.harness.repository.work_item(rows[0].work_item_id)
         assert updated is not None and updated.bindings[0]["verified"] is True
         assert updated.state == "open" and updated.revision == pending.revision
@@ -1253,6 +1287,7 @@ def test_live_source_uses_existing_task_kernel_and_stable_operation_id(
         stable = await r.harness.repository.work_item(updated.work_item_id)
         assert stable is not None and stable.revision == updated.revision
         assert stable.bindings == updated.bindings
+        assert not await r.harness.repository.active_work("local")
         assert await r.harness.repository.activity("local") == activity_before
         assert not await r.harness.run_once()
 

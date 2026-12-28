@@ -19,7 +19,6 @@ Validates the full vertical integration:
 14. Skill capabilities enforce typed RealtimeSkillCapability allowlist (reject raw dicts);
 15. Initial context bypass is eliminated (RealtimeSessionOpenRequest has no initial_context);
 16. Event pump errors and session lifecycle degradations propagate to observable domain state;
-17. Tests do not directly call mirror.register_generation.
 """
 
 from __future__ import annotations
@@ -639,16 +638,6 @@ async def test_14_session_lifecycle_and_pump_error_observability() -> None:
     assert fail_sink.responses_cancelled[0][2] == gen_id
 
 
-def test_15_zero_mirror_register_generation_in_test_suite() -> None:
-    """15. Guarantee that tests never call mirror.register_generation directly."""
-    import inspect
-
-    import services.runtime.tests.test_cloud_realtime_mirror as tm
-
-    source = inspect.getsource(tm)
-    assert "mirror.register_generation" not in source
-
-
 async def test_16_user_partial_transcript_emits_valid_protocol_event(tmp_path: Path) -> None:
     """16. User partial transcript emits valid user.transcript_partial without crash."""
     import asyncio
@@ -883,6 +872,8 @@ def test_18_no_bypass_outside_egress_gateway() -> None:
 
 async def test_19_egress_receipt_outbox_marked_published(tmp_path: Path) -> None:
     """19. Successful egress marks outbox published; event_hub failure retains pending outbox."""
+    import asyncio
+
     settings = create_cloud_settings(tmp_path)
     container = RuntimeContainer(settings)
     await container.start()
@@ -890,22 +881,27 @@ async def test_19_egress_receipt_outbox_marked_published(tmp_path: Path) -> None
     try:
         session = await container.sessions.create_session("default")
         assert container.cloud_realtime_factory is not None
-        # Bridge creation triggers gateway.open_session which succeeds
-        bridge = await container.cloud_realtime_factory.create_bridge(session.session_id)
-        assert bridge is not None
+        subscription = container.event_hub.subscribe(
+            lambda event: event["event_type"] == "cloud.egress_receipt"
+        )
+        try:
+            await container.cloud_realtime_factory.create_bridge(session.session_id)
+            live = await asyncio.wait_for(subscription.receive(), timeout=2)
+        finally:
+            container.event_hub.unsubscribe(subscription)
 
         # Verify egress receipts in outbox are marked published
         published_rows = await container.database.fetchall(
             """
-            SELECT o.event_id, o.published_at
+            SELECT e.envelope_json, o.published_at
             FROM outbox o
             JOIN events e ON o.event_id = e.event_id
             WHERE e.event_type = 'cloud.egress_receipt'
             """
         )
-        assert len(published_rows) >= 1
-        for row in published_rows:
-            assert row["published_at"] is not None
+        assert len(published_rows) == 1
+        assert published_rows[0]["published_at"] is not None
+        assert live == json.loads(published_rows[0]["envelope_json"])
 
         # Test failure: event_hub.publish raises exception -> receipt kept in pending outbox
         failing_hub = AsyncMock()

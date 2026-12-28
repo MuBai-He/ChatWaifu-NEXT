@@ -96,12 +96,6 @@ class PlaybackService:
                 return True
         return False
 
-    def register_spoken_listener(
-        self, listener: Callable[[UUID, UUID | None, UUID, str], Awaitable[None]]
-    ) -> None:
-        """Deprecated: Spoken memory observer is decoupled via EventHub and durable queue."""
-        pass
-
     async def register_segment(
         self,
         *,
@@ -302,12 +296,11 @@ class PlaybackService:
         if duration_ms < 0:
             raise ValueError("duration_ms must be non-negative")
         now = datetime.now(UTC)
-        persisted: list[EventModel] = []
-        commit_result: PlaybackCommitResult | None = None
         async with self._database.transaction() as connection:
             row_cursor = await connection.execute(
                 """
-                SELECT duration_ms, duration_finalized, spoken_committed
+                SELECT duration_ms, duration_finalized, spoken_committed,
+                       session_id, generation_id, played_pts_ms
                 FROM playback_segments WHERE segment_id = ?
                 """,
                 (str(segment_id),),
@@ -342,59 +335,16 @@ class PlaybackService:
                 """,
                 (duration_ms, str(segment_id)),
             )
-            committed, event, turn_id, spoken_text, all_completed = await self._try_commit_segment(
-                connection, segment_id, now
-            )
-            if event is not None:
-                persisted.append(event)
-            if committed:
-                row_cursor = await connection.execute(
-                    """
-                    SELECT session_id, generation_id, played_pts_ms
-                    FROM playback_segments WHERE segment_id = ?
-                    """,
-                    (str(segment_id),),
-                )
-                seg_row = await row_cursor.fetchone()
-                await row_cursor.close()
-                if seg_row is not None:
-                    commit_result = PlaybackCommitResult(
-                        segment_id=segment_id,
-                        generation_id=UUID(str(seg_row["generation_id"])),
-                        session_id=UUID(str(seg_row["session_id"])),
-                        turn_id=turn_id,
-                        state="completed",
-                        played_pts_ms=int(seg_row["played_pts_ms"]),
-                        completed=True,
-                        spoken_text=spoken_text,
-                        committed_event_id=event.event_id if event else None,
-                        all_segments_completed=all_completed,
-                    )
-        for ev in persisted:
-            await self._publisher.publish_persisted(ev)
-        if commit_result is not None:
-            if commit_result.all_segments_completed:
-                entry = self._completion_listeners.get(commit_result.session_id)
-                if entry is not None:
-                    _, listener = entry
-                    try:
-                        await listener(
-                            commit_result.generation_id,
-                            commit_result.turn_id,
-                            commit_result.spoken_text,
-                        )
-                    except Exception:
-                        _LOGGER.exception("Error in playback completion listener")
-        return commit_result
+            outcome = await self._try_commit_segment(connection, segment_id, now)
+        return await self._finish_finalization(segment_id, row, outcome)
 
     async def attach_transcript(self, segment_id: UUID, text: str) -> PlaybackCommitResult | None:
         now = datetime.now(UTC)
-        persisted: list[EventModel] = []
-        commit_result: PlaybackCommitResult | None = None
         async with self._database.transaction() as connection:
             row_cursor = await connection.execute(
                 """
-                SELECT text, transcript_finalized, spoken_committed
+                SELECT text, transcript_finalized, spoken_committed,
+                       session_id, generation_id, played_pts_ms
                 FROM playback_segments WHERE segment_id = ?
                 """,
                 (str(segment_id),),
@@ -413,11 +363,8 @@ class PlaybackService:
                 # reject/ignore conflict consistently
                 if text != existing_text:
                     _LOGGER.warning(
-                        "Ignoring conflicting transcript attachment for segment %s: "
-                        "existing %s != new %s",
+                        "Ignoring conflicting transcript attachment for segment %s",
                         segment_id,
-                        existing_text,
-                        text,
                     )
                 return None
 
@@ -429,50 +376,49 @@ class PlaybackService:
                 """,
                 (text, str(segment_id)),
             )
-            committed, event, turn_id, spoken_text, all_completed = await self._try_commit_segment(
-                connection, segment_id, now
+            outcome = await self._try_commit_segment(connection, segment_id, now)
+        return await self._finish_finalization(segment_id, row, outcome)
+
+    async def _finish_finalization(
+        self,
+        segment_id: UUID,
+        row: aiosqlite.Row,
+        outcome: tuple[bool, EventModel | None, UUID | None, str, bool],
+    ) -> PlaybackCommitResult | None:
+        committed, event, turn_id, spoken_text, all_completed = outcome
+        if not committed:
+            return None
+        result = PlaybackCommitResult(
+            segment_id=segment_id,
+            generation_id=UUID(str(row["generation_id"])),
+            session_id=UUID(str(row["session_id"])),
+            turn_id=turn_id,
+            state="completed",
+            played_pts_ms=int(row["played_pts_ms"]),
+            completed=True,
+            spoken_text=spoken_text,
+            committed_event_id=event.event_id if event else None,
+            all_segments_completed=all_completed,
+        )
+        if event is not None:
+            await self._publisher.publish_persisted(event)
+        if all_completed:
+            await self._notify_completion(
+                result.session_id, result.generation_id, turn_id, spoken_text
             )
-            if event is not None:
-                persisted.append(event)
-            if committed:
-                row_cursor = await connection.execute(
-                    """
-                    SELECT session_id, generation_id, played_pts_ms
-                    FROM playback_segments WHERE segment_id = ?
-                    """,
-                    (str(segment_id),),
-                )
-                seg_row = await row_cursor.fetchone()
-                await row_cursor.close()
-                if seg_row is not None:
-                    commit_result = PlaybackCommitResult(
-                        segment_id=segment_id,
-                        generation_id=UUID(str(seg_row["generation_id"])),
-                        session_id=UUID(str(seg_row["session_id"])),
-                        turn_id=turn_id,
-                        state="completed",
-                        played_pts_ms=int(seg_row["played_pts_ms"]),
-                        completed=True,
-                        spoken_text=spoken_text,
-                        committed_event_id=event.event_id if event else None,
-                        all_segments_completed=all_completed,
-                    )
-        for ev in persisted:
-            await self._publisher.publish_persisted(ev)
-        if commit_result is not None:
-            if commit_result.all_segments_completed:
-                entry = self._completion_listeners.get(commit_result.session_id)
-                if entry is not None:
-                    _, listener = entry
-                    try:
-                        await listener(
-                            commit_result.generation_id,
-                            commit_result.turn_id,
-                            commit_result.spoken_text,
-                        )
-                    except Exception:
-                        _LOGGER.exception("Error in playback completion listener")
-        return commit_result
+        return result
+
+    async def _notify_completion(
+        self, session_id: UUID, generation_id: UUID, turn_id: UUID | None, spoken_text: str
+    ) -> None:
+        entry = self._completion_listeners.get(session_id)
+        if entry is None:
+            return
+        _, listener = entry
+        try:
+            await listener(generation_id, turn_id, spoken_text)
+        except Exception:
+            _LOGGER.exception("Error in playback completion listener")
 
     async def attach_generation_transcript(
         self, generation_id: UUID, text: str
@@ -674,17 +620,9 @@ class PlaybackService:
         resolved_turn_id = turn_id or fallback_turn
 
         if all_segments_completed:
-            entry = self._completion_listeners.get(command.session_id)
-            if entry is not None:
-                _, listener = entry
-                try:
-                    await listener(
-                        command.generation_id,
-                        resolved_turn_id,
-                        spoken_text,
-                    )
-                except Exception:
-                    _LOGGER.exception("Error in playback completion listener")
+            await self._notify_completion(
+                command.session_id, command.generation_id, resolved_turn_id, spoken_text
+            )
 
         return PlaybackAckResult(
             command_id=command.command_id,

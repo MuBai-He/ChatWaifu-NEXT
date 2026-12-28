@@ -8,7 +8,7 @@ Web provider selector
        -> WorkerTtsProvider(gpt_sovits)
        -> AliyunQwenRealtimeTtsProvider
        -> AliyunCosyVoiceRealtimeTtsProvider
-  -> authenticated loopback worker protocol v1
+  -> authenticated loopback worker protocol v2 (PCM) or v1 (WAV)
      or authenticated provider WebSocket
   -> provider-neutral ordered PCM16 stream
   -> ephemeral bounded fan-out + generation-scoped WAV fallback
@@ -52,9 +52,14 @@ allows its eventual native-thread result to become a Runtime asset.
 | Voice identity      | reference or fixed speaker  | weights + reference prompt   | private Bailian voice ID       | private Bailian voice ID    |
 | Emotion instruction | not exposed                 | not exposed                  | unsupported by VC model        | v3.5 Plus/Flash, v3 Flash   |
 | Internal generation | incremental decoder         | CPU v2ProPlus pipeline       | realtime session deltas        | task WebSocket binary PCM   |
-| Runtime delivery    | batch WAV adapted to PCM    | batch WAV adapted to PCM     | native PCM16 fragments         | native PCM16 fragments      |
+| Runtime delivery    | negotiated PCM v2 or WAV v1 | negotiated PCM v2 or WAV v1  | native PCM16 fragments         | native PCM16 fragments      |
 | WAV fallback        | mono 24 kHz                 | mono 32 kHz                  | mono configured sample rate    | mono configured sample rate |
 | Unload              | decoder/model/cache release | pipeline/model/cache release | close WebSocket                | close WebSocket             |
+
+Both source launchers permit streaming for Qwen MLX and GPT-SoVITS. Runtime checks the
+worker's `native_streaming` flag and its advertised `pcm.v2` protocol before selecting that
+path. Old workers and the Torch wrapper retain the WAV fallback. The installed worker pack
+reports capabilities independently.
 
 The interface carries `style` and `pitch`. Local Qwen, GPT-SoVITS, and Qwen VC currently report
 `style` as unsupported. CosyVoice maps `style` to a bounded provider instruction, so Character Kernel

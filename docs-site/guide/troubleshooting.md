@@ -86,16 +86,13 @@ Windows 虚拟显卡常无法及时解码 8192px 纹理；开发脚本会保留 
 这不会让 App 启动失败。本地语音要么准备源码环境，要么安装对应 `.cwpack`。目标安装版不会读取
 Mac 上的路径，也不会自动把另一台机器的模型环境“调起来”。
 
-## `nltk_data ... Security Violation` / 代理 Fake-IP
+## 启动时仍提示 `nltk_data ... Security Violation`
 
-项目使用固定 revision、SHA-256 校验的 `punkt_tab` 本地归档。运行：
+当前 Runtime 将 Pipecat 固定在 1.14.0，使用随依赖安装的 `sentencex` 分句。
+若日志仍提到下载 `punkt_tab`，先核对正在运行的进程、Python 环境或桌面内置 Runtime 的版本。
 
-```bash
-make setup-nltk-data
-```
-
-之后 Runtime 会在导入 Pipecat 前指向 `.local/nltk_data`，不应再触发 NLTK 在线下载。若仍出现日志，
-确认启动的是当前 checkout 的 `tools/run_runtime.py`/冻结 Runtime，而不是残留旧进程。
+仅在维护依赖 `punkt_tab` 的旧版源码环境时使用 `make setup-nltk-data`。它会检查 `.local/nltk_data`，
+缺少有效数据时下载并校验固定版本的归档。已有缓存可保留。回退安装版时，配套恢复旧版依赖锁和内置 Runtime。
 
 ## Embedding 返回 200 仍测试失败
 

@@ -21,6 +21,7 @@ from chatwaifu_protocol.harness import (
     WorkItem,
 )
 
+from chatwaifu_runtime.agent.harness_ports import ActivityWrite
 from chatwaifu_runtime.knowledge.contracts import Record
 from chatwaifu_runtime.knowledge.errors import KnowledgeConflict
 from chatwaifu_runtime.persistence.database import Database
@@ -1355,8 +1356,30 @@ class SQLiteHarnessRepository:
         )
         return WorkItem.model_validate_json(rows[0][0]) if rows else None
 
-    async def save_work(self, item: WorkItem, expected: int) -> bool:
+    async def save_work(
+        self,
+        item: WorkItem,
+        expected: int,
+        *,
+        activity: ActivityWrite | None = None,
+        target_update: WorkItem | None = None,
+    ) -> bool:
         async with self.db.transaction() as c:
+            if target_update is not None:
+                if (
+                    target_update.work_item_id != item.target_id
+                    or target_update.owner != item.owner
+                    or target_update.revision != item.expected_revision + 1
+                ):
+                    raise ValueError("work target does not match proposal")
+                # BEGIN IMMEDIATE holds the write lock through both updates and the receipt.
+                if not await fetch_rows(
+                    c,
+                    "SELECT 1 FROM harness_work_items WHERE work_item_id=? "
+                    "AND owner=? AND revision=?",
+                    (item.target_id, item.owner, item.expected_revision),
+                ):
+                    return False
             if expected == 0:
                 result = await c.execute(
                     "INSERT OR IGNORE INTO harness_work_items VALUES(?,?,?,?)",
@@ -1370,7 +1393,19 @@ class SQLiteHarnessRepository:
                     ),
                     (item.revision, item.model_dump_json(), item.work_item_id, expected),
                 )
-            return result.rowcount == 1
+            if result.rowcount != 1:
+                return False
+            if target_update is not None:
+                await c.execute(
+                    "UPDATE harness_work_items SET revision=?,payload=? WHERE work_item_id=?",
+                    (target_update.revision, target_update.model_dump_json(), item.target_id),
+                )
+            recorded = activity is not None and await self._record_in(
+                c, item.owner, item.work_item_id, item.evidence, activity
+            )
+        if recorded and self.on_record:
+            self.on_record()
+        return True
 
     async def pending_owner_reviews(self, owner: str) -> list[WorkItem]:
         rows = await self.db.fetchall(
@@ -1478,24 +1513,38 @@ class SQLiteHarnessRepository:
         details: JsonObject | None = None,
     ) -> None:
         async with self.db.transaction() as c:
-            cursor = await c.execute(
-                (
-                    "INSERT OR IGNORE INTO harness_activity(owner,kind,refer"
-                    "ence,state,summary,created_at,evidence,dedup_key,detail"
-                    "s) VALUES(?,?,?,?,?,?,?,?,?)"
-                ),
-                (
-                    owner,
-                    kind,
-                    reference,
-                    state,
-                    summary[:1200],
-                    instant().isoformat(),
-                    json.dumps([e.model_dump(mode="json") for e in evidence or []]),
-                    dedup_key,
-                    json.dumps(details or {}, ensure_ascii=False),
-                ),
+            changed = await self._record_in(
+                c,
+                owner,
+                reference,
+                evidence,
+                ActivityWrite(kind, state, summary, dedup_key, details),
             )
-            changed = cursor.rowcount == 1
         if changed and self.on_record:
             self.on_record()
+
+    @staticmethod
+    async def _record_in(
+        c: aiosqlite.Connection,
+        owner: str,
+        reference: str,
+        evidence: list[EvidenceRef] | None,
+        activity: ActivityWrite,
+    ) -> bool:
+        async with c.execute(
+            "INSERT INTO harness_activity(owner,kind,reference,state,summary,created_at,"
+            "evidence,dedup_key,details) VALUES(?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(owner,dedup_key) DO NOTHING",
+            (
+                owner,
+                activity.kind,
+                reference,
+                activity.state,
+                activity.summary[:1200],
+                instant().isoformat(),
+                json.dumps([e.model_dump(mode="json") for e in evidence or []]),
+                activity.dedup_key,
+                json.dumps(activity.details or {}, ensure_ascii=False),
+            ),
+        ) as cursor:
+            return cursor.rowcount == 1

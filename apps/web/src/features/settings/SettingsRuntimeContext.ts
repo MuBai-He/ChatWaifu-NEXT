@@ -17,7 +17,7 @@ export interface CommonSettingsContext {
     | "changeTtsProvider"
     | "refreshTtsProviders"
   >;
-  data: Pick<Runtime, "sessionId" | "resetting" | "refreshMemories">;
+  data: Pick<Runtime, "sessionId" | "resetting">;
   runtime: Pick<Runtime, "connection" | "health" | "error">;
   sessionId: Runtime["sessionId"];
   resetConversationAndMemory: () => Promise<boolean>;

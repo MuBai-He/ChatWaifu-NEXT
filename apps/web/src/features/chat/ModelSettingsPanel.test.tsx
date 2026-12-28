@@ -468,7 +468,7 @@ describe("ModelSettingsPanel", () => {
     fireEvent.click(saveButton);
 
     const exactWarning =
-      "embedding 模型已更换，现有索引仍由旧模型生成。不重建可能导致漏检、错误匹配或相关度下降；向量维度不兼容的条目将无法参与语义检索。建议重建索引。";
+      "记忆和照片只会使用与当前模型兼容的向量。没有兼容向量时，仍可按文字搜索。重建索引可让新模型检索已有内容。";
     const modalText = await screen.findByText(exactWarning);
     expect(modalText).toBeTruthy();
     expect(screen.getByRole("button", { name: "稍后" })).toBeTruthy();

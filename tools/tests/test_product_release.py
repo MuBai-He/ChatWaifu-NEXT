@@ -6,28 +6,27 @@ from pathlib import Path
 
 import pytest
 
-from tools.product_release import ReleaseContractError, set_version, verify_release
+from tools.product_release import (
+    ProductName,
+    ReleaseContractError,
+    load_products,
+    set_version,
+    verify_release,
+)
 from tools.verify_product_artifacts import verify_product_artifact
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_current_release_contract_accepts_exact_independent_tags() -> None:
-    assert verify_release("web", "web-v0.2.0") == "web-v0.2.0"
-    assert verify_release("desktop", "desktop-v0.2.0") == "desktop-v0.2.0"
-
-
-@pytest.mark.parametrize(
-    ("product", "tag"),
-    [
-        ("web", "desktop-v0.2.0"),
-        ("web", "web-v0.2.1"),
-        ("desktop", "desktop-0.2.0"),
-    ],
-)
-def test_release_contract_rejects_wrong_or_cross_product_tags(product: str, tag: str) -> None:
-    with pytest.raises(ReleaseContractError):
-        verify_release(product, tag)  # type: ignore[arg-type]
+@pytest.mark.parametrize("name", ["web", "desktop"])
+def test_current_release_contract_accepts_only_its_own_tag(name: ProductName) -> None:
+    product = load_products()[name]
+    tag = f"{name}-v{product.version}"
+    assert verify_release(name, tag) == tag
+    other = "desktop" if name == "web" else "web"
+    for invalid in (f"{other}-v{product.version}", f"{name}-{product.version}", tag + ".1"):
+        with pytest.raises(ReleaseContractError):
+            verify_release(name, invalid)
 
 
 def test_set_version_updates_only_the_selected_product_train(tmp_path: Path) -> None:
@@ -37,20 +36,32 @@ def test_set_version_updates_only_the_selected_product_train(tmp_path: Path) -> 
         "apps/desktop/package.json",
         "apps/desktop/src-tauri/tauri.conf.json",
         "apps/desktop/src-tauri/Cargo.toml",
+        "Cargo.lock",
     ):
         source = ROOT / relative
         destination = tmp_path / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
 
-    set_version("desktop", "0.3.0-beta.1", tmp_path)
+    lock = tmp_path / "Cargo.lock"
+    original = lock.read_bytes()
+    set_version("web", "0.2.1", tmp_path)
+    assert verify_release("web", "web-v0.2.1", tmp_path) == "web-v0.2.1"
+    assert lock.read_bytes() == original
+    next_version = (
+        "0.3.0-beta.1" if load_products()["desktop"].version != "0.3.0-beta.1" else "0.3.0"
+    )
+    set_version("desktop", next_version, tmp_path)
 
-    assert verify_release("desktop", "desktop-v0.3.0-beta.1", tmp_path) == ("desktop-v0.3.0-beta.1")
-    assert verify_release("web", "web-v0.2.0", tmp_path) == "web-v0.2.0"
+    assert verify_release("desktop", None, tmp_path) == f"desktop-v{next_version}"
+    assert verify_release("web", None, tmp_path) == "web-v0.2.1"
+    lock.write_bytes(original)
+    with pytest.raises(ReleaseContractError, match=r"Cargo\.lock"):
+        verify_release("desktop", None, tmp_path)
 
 
 @pytest.mark.parametrize("product", ["web", "desktop"])
-def test_artifact_verifier_accepts_only_owned_modules(product: str, tmp_path: Path) -> None:
+def test_artifact_verifier_accepts_only_owned_modules(product: ProductName, tmp_path: Path) -> None:
     release = json.loads((ROOT / "release/products.json").read_text(encoding="utf-8"))
     output = tmp_path / release["products"][product]["frontend_output"]
     output.mkdir(parents=True)
@@ -81,7 +92,7 @@ def test_artifact_verifier_accepts_only_owned_modules(product: str, tmp_path: Pa
         encoding="utf-8",
     )
 
-    verify_product_artifact(product, tmp_path)  # type: ignore[arg-type]
+    verify_product_artifact(product, tmp_path)
 
 
 def test_artifact_verifier_rejects_cross_product_module(tmp_path: Path) -> None:
@@ -95,7 +106,7 @@ def test_artifact_verifier_rejects_cross_product_module(tmp_path: Path) -> None:
             {
                 "schema_version": "1.0",
                 "product": "web",
-                "version": "0.2.0",
+                "version": release["products"]["web"]["version"],
                 "modules": [
                     "src/product/web/WebProductApp.tsx",
                     "src/features/chat/ChatDemoPage.tsx",

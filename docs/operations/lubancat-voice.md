@@ -4,9 +4,10 @@ Logitech C310 采集单声道 16 kHz 音频。Sherpa-ONNX 在板上检测「你�
 
 ## 安装
 
-1. 在 Runtime 主机运行只监听回环的 wxtype。将 CHATWAIFU_REALTIME__WETYPE_PORT 设为实际端口。代理启用鉴权时，用服务器私有环境变量 CHATWAIFU_REALTIME__WETYPE_TOKEN 配置同一个令牌。wxtype 使用微信输入法云端。终端沿用桌宠连接配置，绑定私聊会话。新版桌宠会绑定当前主人私聊，旧版可用 voice.toml 中的 session_id 指定。
-2. 将 [终端文件](../../deploy/lubancat/) 安装到 ~/.local/share/chatwaifu-voice/current。在同级 venv 安装 requirements.txt。模型选 [Sherpa-ONNX WenetSpeech 中文 KWS](https://k2-fsa.github.io/sherpa/onnx/kws/pretrained_models/index.html#sherpa-onnx-kws-zipformer-wenetspeech-3-3m-2024-01-01-chinese) 的 epoch 12 INT8 版。
-3. 在桌宠配置目录保存 voice.toml。运行 pactl list short sources 确认完整 C310 节点名。C310 当前以 25.5 dB 硬件增益运行，待命时应用有界自适应增益。关键词文件为「你好宁宁」配置了连读发音和单独门限。将 chatwaifu-voice.service 安装到用户 systemd，重新加载并启用。需要在登录前启动时启用用户 linger。桌宠麦克风按钮可静音。
+1. 在 Runtime 主机运行只监听回环的 wxtype。wxtype 使用微信输入法云端。源码服务器[默认关闭实时语音](remote-client.md#远程语音)。在服务器私有 `server.env` 中设置 `CHATWAIFU_REALTIME__ENABLED=true`，将 `CHATWAIFU_REALTIME__WETYPE_PORT` 设为实际端口。代理启用鉴权时，用 `CHATWAIFU_REALTIME__WETYPE_TOKEN` 配置同一个令牌。核对 `runtime.toml` 的 `[realtime]` 保持默认的 `input_sample_rate = 16000`、`echo_enabled = false` 和 `ice_transport_policy = "all"`，然后重启 Runtime。板端回声消除可单独配置。
+2. 终端沿用桌宠连接配置，绑定当前主人私聊。旧版桌宠可用 `voice.toml` 中的 `session_id` 指定主人私聊。
+3. 将 [终端文件](../../deploy/lubancat/) 安装到 ~/.local/share/chatwaifu-voice/current。在同级 venv 安装 requirements.txt。模型选 [Sherpa-ONNX WenetSpeech 中文 KWS](https://k2-fsa.github.io/sherpa/onnx/kws/pretrained_models/index.html#sherpa-onnx-kws-zipformer-wenetspeech-3-3m-2024-01-01-chinese) 的 epoch 12 INT8 版。
+4. 在桌宠配置目录保存 voice.toml。运行 pactl list short sources 确认完整 C310 节点名。C310 当前以 25.5 dB 硬件增益运行，待命时应用有界自适应增益。关键词文件为「你好宁宁」配置了连读发音和单独门限。将 chatwaifu-voice.service 安装到用户 systemd，重新加载并启用。需要在登录前启动时启用用户 linger。桌宠麦克风按钮可静音。
 
 ```toml
 source = "<C310 source from pactl list short sources>"
@@ -36,7 +37,6 @@ wake_playback_fallback = true
 播放中漏过唤醒词时，启用 `wake_playback_fallback` 可用原始 C310 辅助唤醒。只有处理后的麦克风同时出现近端人声迹象、且音箱参考没有同一唤醒词时，才接受备用结果。等待音箱参考确认约 350 毫秒。清理后的音频继续送给对话和转写。
 
 使用系统默认输出时，切换音箱会让 systemd 重启语音终端，并把麦克风与新音箱重新配对。切换时可能中断当前通话。选择固定 `sink` 时，其他播放服务也应路由到该设备。参考线路断开时终端会关闭采集并由 systemd 重启。需要回到原有 CW2 语音参考路径时，可设置 `echo_reference = "voice_output"`。
-
 
 语音终端分别等待转写和生成回复。转写完成后进入生成回复阶段，给模型和语音合成留出独立的等待时间。需要额外确认的工具在无确认入口的语音终端会返回权限结果。鲁班猫已配置音乐能力时，「现在几点了」读取板上本地时钟后直接生成语音回复。
 
@@ -71,7 +71,6 @@ venv/bin/python current/wake_eval.py --config "$config" score "$corpus" \
 可在 `voice.toml` 末尾添加可选的 `[standby_wake_model]` 表，按主模型的格式设置 `model`、`keywords` 和 `wake_model_suffix`。第二个模型仅在待机时处理同一份音频，词表只列「你好宁宁」。任一模型命中后清空两边的解码状态，通话内的「结束聊天」沿用主模型。移除这个表并重启语音服务即可恢复单模型。
 
 采集人在不同位置的样本时，让说话人在就位后掌握开始信号；即时聊天消息可能晚于板端的录音窗口。先用离线语音活动检测核对 WAV 中的人声段，再和板端唤醒时间对齐。未收清人声的录音单独记录，不计入唤醒召回率。
-
 
 ## 家居与回退
 

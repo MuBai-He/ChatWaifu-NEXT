@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { bootstrapRuntimeSession } from "./chatSessionBootstrap";
+import {
+  bootstrapChatSession,
+  bootstrapRuntimeSession,
+} from "./chatSessionBootstrap";
 import {
   createSession,
   getCharacters,
@@ -11,14 +14,29 @@ vi.mock("./runtimeClient", () => ({
   getCharacters: vi.fn(),
   getHealth: vi.fn(),
   getSession: vi.fn(),
+  getSessionRecovery: vi.fn().mockResolvedValue({
+    messages: [{ turn_id: "turn", role: "user", committed_text: "你好" }],
+    after_sequence: 7,
+  }),
+  getTtsProviders: vi.fn().mockResolvedValue([]),
 }));
-describe("cancelled settings bootstrap", () => {
+describe("session bootstrap", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(getHealth).mockResolvedValue({} as never);
     vi.mocked(getCharacters).mockResolvedValue([
       { character_id: "nene" },
     ] as never);
+  });
+  it("recovers chat messages and the event cursor independently of memory access", async () => {
+    vi.mocked(createSession).mockResolvedValue({ session_id: "chat" } as never);
+    await expect(
+      bootstrapChatSession({ getItem: () => null, setItem: vi.fn() }),
+    ).resolves.toMatchObject({
+      sessionId: "chat",
+      messages: [{ id: "turn", role: "user", text: "你好" }],
+      eventCursor: 7,
+    });
   });
   it("does not create a replacement session when the saved-session read is aborted", async () => {
     const controller = new AbortController();

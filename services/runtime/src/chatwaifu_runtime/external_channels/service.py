@@ -83,7 +83,7 @@ from chatwaifu_runtime.external_channels.presentation import (
     SingleTextDeliveryPlanFactory,
     messaging_presentation_policy,
 )
-from chatwaifu_runtime.external_channels.snapshots import turn_snapshot
+from chatwaifu_runtime.external_channels.snapshots import turn_receipt, turn_snapshot
 from chatwaifu_runtime.external_channels.stickers import PresetStickerCatalog
 from chatwaifu_runtime.photo_memory.metadata import strip_image_exif
 from chatwaifu_runtime.photo_memory.observer import PhotoMemoryObserver, PhotoObservationSource
@@ -602,13 +602,13 @@ class ExternalChannelService:
             audio_fingerprint=audio_input.source_fingerprint if audio_input is not None else None,
         )
         if duplicate:
-            return self._turn_receipt(turn, duplicate=True)
+            return turn_receipt(turn, duplicate=True)
 
         if audio_input is not None:
             turn = await self._register_audio(
                 message, connection, binding, turn, audio_input, access_token
             )
-            return self._turn_receipt(turn, duplicate=False)
+            return turn_receipt(turn)
 
         if burst_intake and image_input is not None:
             receipt = await self._burst_coordinator.admit_image(
@@ -655,7 +655,7 @@ class ExternalChannelService:
         if not await self._decide_response(message, connection, binding, turn):
             current = await self._repository.get_turn(turn.channel_turn_id)
             assert current is not None
-            return self._turn_receipt(current, duplicate=False)
+            return turn_receipt(current)
         source_context = ConversationSourceContext(
             provider_id=connection.configuration.provider_id,
             connection_id=connection.configuration.connection_id,
@@ -856,7 +856,7 @@ class ExternalChannelService:
             status=ChannelConnectionStatus.READY,
             seen_at=datetime.now(UTC),
         )
-        return self._turn_receipt(turn, duplicate=False)
+        return turn_receipt(turn)
 
     async def cancel_response_decisions(self) -> None:
         tasks = tuple(self._response_tasks.values())
@@ -2575,56 +2575,6 @@ class ExternalChannelService:
             last_seen_at=record.last_seen_at,
             created_at=record.created_at,
             updated_at=record.updated_at,
-        )
-
-    @staticmethod
-    def _turn_receipt(turn: ChannelTurnRecord, *, duplicate: bool) -> ChannelTurnReceipt:
-        return ChannelTurnReceipt(
-            channel_turn_id=turn.channel_turn_id,
-            connection_id=turn.connection_id,
-            account_key=turn.account_key,
-            external_message_id=turn.external_message_id,
-            conversation_key=turn.conversation_key,
-            sender_key=turn.sender_key,
-            principal_scope=turn.principal_scope,
-            chat_type=turn.chat_type,
-            conversation_label=turn.conversation_label,
-            sender_display_name=turn.sender_display_name,
-            session_id=turn.session_id,
-            turn_id=turn.turn_id,
-            generation_id=turn.generation_id,
-            status=turn.status,
-            duplicate=duplicate,
-            revision=turn.revision,
-            accepted_at=turn.accepted_at,
-            poll_after_ms=(250 if turn.status is ChannelTurnStatus.PROCESSING else None),
-        )
-
-    async def _emit_delivery_event(
-        self, turn: ChannelTurnRecord, delivery: ChannelDeliveryRecord
-    ) -> None:
-        await self._publisher.emit(
-            GenericCoreEvent.model_validate(
-                {
-                    "event_id": uuid4(),
-                    "event_type": "channel.delivery_acknowledged",
-                    "session_id": turn.session_id,
-                    "turn_id": turn.turn_id,
-                    "generation_id": turn.generation_id,
-                    "occurred_at": datetime.now(UTC),
-                    "source": "runtime.external_channels",
-                    "privacy": PrivacyLevel.PRIVATE,
-                    "payload": {
-                        "connection_id": str(turn.connection_id),
-                        "channel_turn_id": str(turn.channel_turn_id),
-                        "delivery_id": str(delivery.delivery_id),
-                        "delivery_status": delivery.status.value,
-                        "chat_type": turn.chat_type.value,
-                        "conversation_key": turn.conversation_key,
-                        "sender_key": turn.sender_key,
-                    },
-                }
-            )
         )
 
 

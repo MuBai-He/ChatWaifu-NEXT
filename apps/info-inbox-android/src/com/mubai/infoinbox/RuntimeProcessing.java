@@ -91,9 +91,9 @@ public final class RuntimeProcessing {
         .putString(backend.base(),complete?"runtime":"").apply();
   }
 
-  private static boolean activeLease(KnowledgeStore store, String room) throws Exception {
+  private static boolean activeLease(KnowledgeStore store, String room, long cutoff) throws Exception {
     try (Cursor leases=store.db.rawQuery("SELECT input_json FROM analysis_runs WHERE state='running' AND lease_until>?",
-        new String[] {Long.toString(System.currentTimeMillis())})) {
+        new String[] {Long.toString(cutoff)})) {
       while(leases.moveToNext()) {
         JSONArray sources=new JSONArray(leases.getString(0));
         for(int i=0;i<sources.length();i++)if(KnowledgeWire.room(sources.getJSONObject(i)).equals(room))return true;
@@ -163,6 +163,7 @@ public final class RuntimeProcessing {
       rememberOwnership(context,store,backend,states);
     }
     int nextRoom=Integer.parseInt(store.meta("handoff_next_room","0"));
+    long leaseCutoff = 0;
     for (int step=0;step<states.length();step++) {
       int i=(nextRoom+step)%states.length();
       JSONObject state = states.getJSONObject(i);
@@ -177,9 +178,11 @@ public final class RuntimeProcessing {
         continue;
       }
       if (!(runtime||state.getString("state").equals("preparing")&&mine)) continue;
-      if (activeLease(store,state.getString("room_id"))) continue;
-      store.db.execSQL("UPDATE queued_sources SET state='pending',run_id=NULL WHERE state='leased' AND run_id IN (SELECT id FROM analysis_runs WHERE state='running' AND lease_until<=?)",new Object[]{System.currentTimeMillis()});
-      store.db.execSQL("UPDATE analysis_runs SET state='expired' WHERE state='running' AND lease_until<=?",new Object[]{System.currentTimeMillis()});
+      if (leaseCutoff == 0) {
+        leaseCutoff = System.currentTimeMillis();
+        OrganizerStore.expireLeases(store.db, leaseCutoff);
+      }
+      if (activeLease(store, state.getString("room_id"), leaseCutoff)) continue;
       JSONArray one = new JSONArray().put(state.getString("room_id"));
       String cursorKey="handoff_done:"+state.getString("room_id")+":"+state.getInt("epoch");
       String after=store.meta(cursorKey,"");

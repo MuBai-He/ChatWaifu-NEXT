@@ -41,7 +41,6 @@ _CURRENT_QUERY = re.compile(
     re.IGNORECASE,
 )
 _EXPLICIT_YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
-_POWER_BANK_TERMS = re.compile(r"充电宝|移动电源", re.IGNORECASE)
 _DATE_IN_SOURCE = re.compile(r"(?<!\d)(20\d{2})(?:[-/.年]?(\d{1,2})(?:[-/.月]?(\d{1,2})日?)?)?")
 _VOID_TAGS = {
     "area",
@@ -112,21 +111,13 @@ class PublicWebSearch:
         if domains:
             scope_query = " OR ".join(f"site:{domain}" for domain in domains)
             scoped_query += " " + (f"({scope_query})" if len(domains) > 1 else scope_query)
-        if self._provider_config.search_provider == "firecrawl":
-            return await self._search_firecrawl(
-                scoped_query, requested_query, effective_query, maximum, domains, resolver
-            )
-        if self._provider_config.search_provider == "searxng":
-            return await self._search_searxng(
-                scoped_query, requested_query, effective_query, maximum, domains
-            )
-        if self._provider_config.search_provider == "so360":
-            return await self._search_so360(
-                scoped_query, requested_query, effective_query, maximum, domains, resolver
-            )
-        if self._provider_config.search_provider == "jina_sogou":
-            return await self._search_jina_sogou(
-                scoped_query, requested_query, effective_query, maximum, domains, resolver
+        if self._provider_config.search_provider != "duckduckgo_lite":
+            return await self._provider_search(
+                scoped_query,
+                requested_query,
+                maximum,
+                domains,
+                cast(Literal["system", "cloudflare"], resolver),
             )
         url = _SEARCH_ROOT + "?" + urlencode({"q": scoped_query})
         try:
@@ -205,306 +196,116 @@ class PublicWebSearch:
             else None,
         }
 
-    async def _search_firecrawl(
+    async def _provider_search(
         self,
         scoped_query: str,
         query: str,
-        effective_query: str,
         maximum: int,
         domains: list[str],
-        resolver: str,
+        resolver: Literal["system", "cloudflare"],
     ) -> JsonObject:
-        response = await FirecrawlSearchClient(self._provider_config).search(
+        config = self._provider_config
+        provider = config.search_provider
+        attempts: list[JsonValue] = []
+        filtered = 0
+        if provider == "searxng":
+            response = await SearxngSearchClient(config).search(
+                scoped_query, MAX_PROVIDER_CANDIDATES
+            )
+            resolver = "system"
+        elif provider == "jina_sogou":
+            client = JinaSogouSearchClient(config)
+            # Opaque redirects can make site: unusable. Only retry the same words,
+            # retaining the original host filter and a receipt for each attempt.
+            if domains:
+                try:
+                    response = await client.search(
+                        scoped_query, MAX_PROVIDER_CANDIDATES, dns_resolver=resolver
+                    )
+                except SkillExecutionError as error:
+                    if error.structured.code != "web_provider_format_changed":
+                        raise
+                    attempts.append({"query": scoped_query, "error_code": error.structured.code})
+                else:
+                    first = _provider_result(
+                        response, query, scoped_query, maximum, domains, resolver
+                    )
+                    if first["results"]:
+                        return first
+                    attempts.extend(cast(list[JsonValue], first["provider_queries"]))
+                    filtered = cast(int, first["filtered_count"])
+            scoped_query = query
+            response = await client.search(query, MAX_PROVIDER_CANDIDATES, dns_resolver=resolver)
+        elif provider == "firecrawl":
+            response = await FirecrawlSearchClient(config).search(
+                scoped_query, maximum, dns_resolver=resolver
+            )
+        elif provider == "so360":
+            response = await So360SearchClient(config).search(
+                scoped_query, maximum, dns_resolver=resolver
+            )
+        else:
+            raise SkillExecutionError("web_search_provider", "Unsupported search provider")
+        return _provider_result(
+            response,
+            query,
             scoped_query,
             maximum,
-            dns_resolver=cast(Literal["system", "cloudflare"], resolver),
-        )
-        results: list[JsonValue] = []
-        seen: set[str] = set()
-        filtered = 0
-        rows = (
-            _rank_provider_results(response.results)
-            if _is_current_query(effective_query)
-            else response.results
-        )
-        for raw in rows:
-            try:
-                result_url = _result_url(raw.url, response.endpoint)
-            except (ValueError, SkillExecutionError):
-                filtered += 1
-                continue
-            hostname = urlsplit(result_url).hostname or ""
-            if result_url in seen or (
-                domains and not any(hostname == d or hostname.endswith("." + d) for d in domains)
-            ):
-                filtered += 1
-                continue
-            seen.add(result_url)
-            results.append(
-                {"url": result_url, "title": raw.title[:240], "snippet": raw.snippet[:480]}
-            )
-        return {
-            "provider": response.provider,
-            "query": query,
-            "effective_query": effective_query,
-            "search_url": response.endpoint,
-            "retrieved_at": response.retrieved_at,
-            "body_sha256": hashlib.sha256(response.body).hexdigest(),
-            "dns_resolver": resolver,
-            "results": results[:maximum],
-            "total_matched": len(results),
-            "filtered_count": filtered,
-            "truncated": len(results) > maximum,
-            "empty_reason": (
-                "no_results" if not response.results else "filtered" if not results else None
-            ),
-        }
-
-    async def _search_searxng(
-        self,
-        scoped_query: str,
-        query: str,
-        effective_query: str,
-        maximum: int,
-        domains: list[str],
-    ) -> JsonObject:
-        client = SearxngSearchClient(self._provider_config)
-        provider_limit = max(maximum, MAX_PROVIDER_CANDIDATES)
-        response = await client.search(scoped_query, provider_limit)
-        results: list[JsonValue] = []
-        seen: set[str] = set()
-        filtered = 0
-        # The adapter executes the requested query. Topic-specific supplements
-        # would hide extra egress and displace provider-ranked results at the cap.
-        # Refinements belong in explicit, auditable tool calls from the agent.
-        for raw in response.results:
-            try:
-                result_url = _result_url(raw.url, response.endpoint)
-            except (ValueError, SkillExecutionError):
-                filtered += 1
-                continue
-            hostname = urlsplit(result_url).hostname or ""
-            if result_url in seen or (
-                domains and not any(hostname == d or hostname.endswith("." + d) for d in domains)
-            ):
-                filtered += 1
-                continue
-            seen.add(result_url)
-            results.append(
-                {"url": result_url, "title": raw.title[:240], "snippet": raw.snippet[:480]}
-            )
-        digest = hashlib.sha256(response.body).hexdigest()
-        return {
-            "provider": response.provider,
-            "query": query,
-            "effective_query": effective_query,
-            "provider_queries": [{"query": scoped_query, "body_sha256": digest}],
-            "search_url": response.endpoint,
-            "retrieved_at": response.retrieved_at,
-            "body_sha256": digest,
-            "dns_resolver": "system",
-            "results": results[:maximum],
-            "total_matched": len(results),
-            "filtered_count": filtered,
-            "truncated": len(results) > maximum,
-            "empty_reason": (
-                "no_results" if not response.results else "filtered" if not results else None
-            ),
-        }
-
-    async def _search_so360(
-        self,
-        scoped_query: str,
-        query: str,
-        effective_query: str,
-        maximum: int,
-        domains: list[str],
-        resolver: str,
-    ) -> JsonObject:
-        response = await So360SearchClient(self._provider_config).search(
-            scoped_query, maximum, dns_resolver=cast(Literal["system", "cloudflare"], resolver)
-        )
-        results: list[JsonValue] = []
-        seen: set[str] = set()
-        filtered = 0
-        rows = (
-            _rank_provider_results(response.results)
-            if _is_current_query(effective_query)
-            else response.results
-        )
-        for raw in rows:
-            try:
-                result_url = _result_url(raw.url, response.endpoint)
-            except (ValueError, SkillExecutionError):
-                filtered += 1
-                continue
-            hostname = urlsplit(result_url).hostname or ""
-            if result_url in seen or (
-                domains and not any(hostname == d or hostname.endswith("." + d) for d in domains)
-            ):
-                filtered += 1
-                continue
-            seen.add(result_url)
-            results.append(
-                {"url": result_url, "title": raw.title[:240], "snippet": raw.snippet[:480]}
-            )
-        return {
-            "provider": response.provider,
-            "query": query,
-            "effective_query": effective_query,
-            "search_url": response.endpoint,
-            "retrieved_at": response.retrieved_at,
-            "body_sha256": hashlib.sha256(response.body).hexdigest(),
-            "dns_resolver": resolver,
-            "results": results[:maximum],
-            "total_matched": len(results),
-            "filtered_count": filtered,
-            "truncated": len(results) > maximum,
-            "empty_reason": (
-                "no_results" if not response.results else "filtered" if not results else None
-            ),
-        }
-
-    async def _search_jina_sogou(
-        self,
-        scoped_query: str,
-        query: str,
-        effective_query: str,
-        maximum: int,
-        domains: list[str],
-        resolver: str,
-    ) -> JsonObject:
-        client = JinaSogouSearchClient(self._provider_config)
-        provider_limit = max(maximum, MAX_PROVIDER_CANDIDATES)
-        resolver_value = cast(Literal["system", "cloudflare"], resolver)
-
-        async def fetch(provider_query: str) -> ProviderSearchResponse:
-            return await client.search(provider_query, provider_limit, dns_resolver=resolver_value)
-
-        def normalize(response: ProviderSearchResponse) -> tuple[list[JsonValue], int]:
-            results: list[JsonValue] = []
-            seen: set[str] = set()
-            filtered = 0
-            rows = (
-                _rank_provider_results(response.results)
-                if _is_current_query(effective_query)
-                else response.results
-            )
-            for raw in rows:
-                try:
-                    result_url = _result_url(raw.url, response.endpoint)
-                except (ValueError, SkillExecutionError):
-                    filtered += 1
-                    continue
-                hostname = urlsplit(result_url).hostname or ""
-                if result_url in seen or (
-                    domains
-                    and not any(hostname == d or hostname.endswith("." + d) for d in domains)
-                ):
-                    filtered += 1
-                    continue
-                seen.add(result_url)
-                results.append(
-                    {"url": result_url, "title": raw.title[:240], "snippet": raw.snippet[:480]}
-                )
-            return results, filtered
-
-        candidate_queries = [scoped_query]
-        if domains:
-            for candidate in (
-                "民航局 充电宝 3C 召回"
-                if _POWER_BANK_TERMS.search(query)
-                and re.search(r"民航|航班|航空|规定|规则|法规|公告", query)
-                and not re.search(r"3C|召回", query, re.IGNORECASE)
-                else None,
-                query,
-                "民航局 充电宝 额定能量 规定"
-                if _POWER_BANK_TERMS.search(query)
-                and re.search(r"民航|航班|航空|规定|规则|法规|公告", query)
-                else None,
-                "民航局 充电宝 100Wh 160Wh 托运 数量"
-                if _POWER_BANK_TERMS.search(query)
-                and re.search(r"民航|航班|航空|规定|规则|法规|公告", query)
-                and re.search(r"额定能量|\b(?:100|160)\s*Wh\b", query, re.IGNORECASE)
-                else None,
-            ):
-                if candidate and candidate not in candidate_queries:
-                    candidate_queries.append(candidate)
-
-        attempted_queries: list[str] = []
-        response = None
-        results: list[JsonValue] = []
-        result_urls: set[str] = set()
-        filtered = 0
-        needs_threshold_evidence = bool(
-            _POWER_BANK_TERMS.search(query)
-            and re.search(r"额定能量|\b(?:100|160)\s*Wh\b", query, re.IGNORECASE)
+            domains,
+            resolver,
+            attempts=attempts,
+            filtered=filtered,
         )
 
-        def has_threshold_evidence(rows: list[JsonValue]) -> bool:
-            return any(
-                re.search(
-                    r"额定能量|\b(?:100|160)\s*Wh\b|20(?:14|15)",
-                    " ".join(str(row.get(key, "")) for key in ("url", "title", "snippet")),
-                    re.IGNORECASE,
-                )
-                for row in rows
-                if isinstance(row, dict)
-            )
 
-        for index, provider_query in enumerate(candidate_queries):
-            attempted_queries.append(provider_query)
-            try:
-                current_response = await fetch(provider_query)
-            except SkillExecutionError as error:
-                if (
-                    error.structured.code != "web_provider_format_changed"
-                    or index == len(candidate_queries) - 1
-                ):
-                    raise
-                # Sogou can expose only opaque same-site redirects for one
-                # query shape. Keep the failure truthful and try the next
-                # bounded shape before giving up.
-                continue
-            current_results, current_filtered = normalize(current_response)
-            filtered += current_filtered
-            response = current_response
-            for current_result in current_results:
-                if not isinstance(current_result, dict):
-                    continue
-                result_url = current_result.get("url")
-                if isinstance(result_url, str) and result_url not in result_urls:
-                    result_urls.add(result_url)
-                    results.append(current_result)
-            needs_complement = (
-                needs_threshold_evidence
-                and bool(results)
-                and not has_threshold_evidence(results)
-                and index < len(candidate_queries) - 1
-            )
-            if (results and not needs_complement) or index == len(candidate_queries) - 1:
-                break
-        if response is None:
-            raise SkillExecutionError(
-                "web_provider_format_changed",
-                "Jina Sogou search returned no usable source response",
-            )
-        return {
-            "provider": response.provider,
-            "query": query,
-            "effective_query": effective_query,
-            "search_url": response.endpoint,
-            "retrieved_at": response.retrieved_at,
-            "body_sha256": hashlib.sha256(response.body).hexdigest(),
-            "dns_resolver": resolver,
-            "results": results[:maximum],
-            "total_matched": len(results),
-            "filtered_count": filtered,
-            "truncated": len(results) > maximum,
-            "empty_reason": (
-                "no_results" if not response.results else "filtered" if not results else None
-            ),
-        }
+def _provider_result(
+    response: ProviderSearchResponse,
+    query: str,
+    provider_query: str,
+    maximum: int,
+    domains: list[str],
+    resolver: str,
+    *,
+    attempts: list[JsonValue] | None = None,
+    filtered: int = 0,
+) -> JsonObject:
+    rows = response.results
+    if response.provider != "searxng" and _is_current_query(query):
+        rows = _rank_provider_results(rows)
+    results: list[JsonValue] = []
+    seen: set[str] = set()
+    for raw in rows:
+        try:
+            url = _result_url(raw.url, response.endpoint)
+        except (ValueError, SkillExecutionError):
+            filtered += 1
+            continue
+        hostname = urlsplit(url).hostname or ""
+        if url in seen or (
+            domains and not any(hostname == d or hostname.endswith("." + d) for d in domains)
+        ):
+            filtered += 1
+            continue
+        seen.add(url)
+        results.append({"url": url, "title": raw.title[:240], "snippet": raw.snippet[:480]})
+    digest = hashlib.sha256(response.body).hexdigest()
+    return {
+        "provider": response.provider,
+        "query": query,
+        "effective_query": query,
+        "provider_queries": [*(attempts or []), {"query": provider_query, "body_sha256": digest}],
+        "search_url": response.endpoint,
+        "retrieved_at": response.retrieved_at,
+        "body_sha256": digest,
+        "dns_resolver": resolver,
+        "results": results[:maximum],
+        "total_matched": len(results),
+        "filtered_count": filtered,
+        "truncated": len(results) > maximum,
+        "empty_reason": (
+            "no_results" if not response.results else "filtered" if not results else None
+        ),
+    }
 
 
 def _is_current_query(query: str) -> bool:

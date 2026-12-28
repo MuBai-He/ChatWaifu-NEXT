@@ -37,6 +37,7 @@ from chatwaifu_runtime.external_channels.models import (
     ChannelTurnRecord,
 )
 from chatwaifu_runtime.external_channels.ports import ExternalChannelRepository
+from chatwaifu_runtime.external_channels.snapshots import turn_receipt
 from chatwaifu_runtime.photo_memory.models import PhotoItemOrigin
 from chatwaifu_runtime.providers.contracts import LlmInputImage
 
@@ -56,28 +57,6 @@ def _burst_error(code: str, message: str, *, retryable: bool = False) -> Structu
         message=message,
         retryable=retryable,
         component="external_channels",
-    )
-
-
-def _turn_receipt(turn: ChannelTurnRecord, *, duplicate: bool = False) -> ChannelTurnReceipt:
-    return ChannelTurnReceipt(
-        channel_turn_id=turn.channel_turn_id,
-        connection_id=turn.connection_id,
-        account_key=turn.account_key,
-        external_message_id=turn.external_message_id,
-        conversation_key=turn.conversation_key,
-        sender_key=turn.sender_key,
-        principal_scope=turn.principal_scope,
-        chat_type=turn.chat_type,
-        conversation_label=turn.conversation_label,
-        sender_display_name=turn.sender_display_name,
-        session_id=turn.session_id,
-        turn_id=turn.turn_id,
-        generation_id=turn.generation_id,
-        status=turn.status,
-        duplicate=duplicate,
-        revision=turn.revision,
-        accepted_at=turn.accepted_at,
     )
 
 
@@ -352,8 +331,8 @@ class ImageBurstCoordinator:
                 await self._on_turn_terminal(result.turn)
             if self._on_wake_scheduler is not None:
                 self._on_wake_scheduler(turn.connection_id)
-            return _turn_receipt(result.turn)
-        return _turn_receipt(turn)
+            turn = result.turn
+        return turn_receipt(turn, poll_delay_ms=None)
 
     def _start_timers(self, batch: BurstBatch) -> None:
         binding_id = batch.binding_id

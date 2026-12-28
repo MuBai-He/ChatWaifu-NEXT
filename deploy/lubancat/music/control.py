@@ -194,15 +194,22 @@ class Controls:
                     "status": "ok",
                     "tracks": [p.stem for p in self.library.files()[:40]] if self.library else [],
                 }
+            if action != "play_local" and action not in TRANSPORT:
+                raise Refused("未知音乐操作")
+            session = request.get("sessionId")
+            starting_local = action == "play_local" and snapshot is None and session is None
+            if not starting_local and (
+                active.get("phase") not in ("playing", "paused")
+                or not isinstance(session, str)
+                or not session.strip()
+                or active.get("sessionId") != session
+            ):
+                raise Refused("播放不可用、已结束或会话已变化")
             if action == "play_local":
                 if not self.library:
                     raise Refused("本地曲库尚未启用")
                 if source in {"airplay", "dlna"} and request.get("switch") is not True:
                     raise Refused("手机正在控制播放，请先明确说要切换到本地曲库")
-                if source in {"airplay", "dlna"} and active.get("sessionId") != request.get(
-                    "sessionId"
-                ):
-                    raise Refused("当前投放已变化，请再确认要切换的来源")
                 queue, start = self.library.pick(request.get("query") or "")
                 try:
                     self.library.start_queue(queue, start)
@@ -219,10 +226,6 @@ class Controls:
                     self.library.end()
                     raise Refused("板端未确认本地音乐已开始")
                 return {"status": "ok", "current": current}
-            if action not in TRANSPORT:
-                raise Refused("未知音乐操作")
-            if not active or active.get("sessionId") != request.get("sessionId"):
-                raise Refused("播放已经结束或会话已变化")
             if source == "cw2" and self.library:
                 self.library.operate(action)
                 self.music.update(self.library.snapshot())
@@ -240,24 +243,29 @@ class Controls:
                 sample(self.dlna, command, args)
             else:
                 raise Refused("当前播放来源没有提供这个操作")
-        deadline = time.monotonic() + 2.5
-        while time.monotonic() < deadline:
-            with self.music.change:
+            deadline = time.monotonic() + 2.5
+            while True:
                 current = self.music.current()
-                if current and current["state"].get("sessionId") == request.get("sessionId"):
-                    observed = current["state"]
-                    if (
-                        (action == "pause" and observed["phase"] == "paused")
-                        or (action == "resume" and observed["phase"] == "playing")
-                        or (
-                            action in {"next", "previous"}
-                            and observed.get("track", {}).get("id")
-                            != active.get("track", {}).get("id")
-                        )
-                    ):
-                        return {"status": "ok", "current": current}
-            time.sleep(0.12)
-        raise Refused("发送端没有确认操作结果")
+                observed = current["state"] if current else {}
+                if (
+                    observed.get("sessionId") != session
+                    or observed.get("phase") not in ("playing", "paused")
+                    or current["source"] != source
+                ):
+                    raise Refused("播放不可用、已结束或会话已变化")
+                if (
+                    (action == "pause" and observed["phase"] == "paused")
+                    or (action == "resume" and observed["phase"] == "playing")
+                    or (
+                        action in {"next", "previous"}
+                        and observed.get("track", {}).get("id") != active.get("track", {}).get("id")
+                    )
+                ):
+                    return {"status": "ok", "current": current}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise Refused("发送端没有确认操作结果")
+                self.music.change.wait(remaining)
 
 
 class ControlHandler(BaseHTTPRequestHandler):

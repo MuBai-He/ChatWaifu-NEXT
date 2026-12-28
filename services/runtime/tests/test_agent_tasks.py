@@ -16,6 +16,7 @@ from chatwaifu_protocol.agent import (
     AgentTaskAction,
     AgentTaskCreate,
     AgentTaskState,
+    DecisionRecord,
     TaskAuthorization,
 )
 from chatwaifu_protocol.base import JsonObject
@@ -212,6 +213,53 @@ async def test_protocol_exhaustion_uses_verification_and_remaining_task_budget(
         assert [step["capability"] for step in steps] == ["write", "read"]
         assert model.rejected >= 3
         assert final.tool_calls == 3 < final.max_tool_calls
+    finally:
+        await container.stop()
+
+
+async def test_wake_can_defer_itself_and_owner_can_cancel_successor(
+    runtime_settings: Settings,
+) -> None:
+    container = RuntimeContainer(runtime_settings)
+    await container.start()
+    try:
+        service = container.agent_tasks
+        session = await container.sessions.create_session("default")
+
+        async def defer(task: AgentTask, event: AgentEvent) -> DecisionRecord:
+            return DecisionRecord(
+                action="defer",
+                reason="later",
+                source_refs=event.source_refs,
+                goal=task.goal,
+                wake_after_seconds=30,
+            )
+
+        service.wake_decider = defer
+        task = await service.create(
+            AgentTaskCreate(
+                session_id=session.session_id,
+                goal="稍后核对",
+                authorization=TaskAuthorization(
+                    allowed_skill_ids=["workspace.files"],
+                    resource_roots=["notes"],
+                    source_ref="owner:wake-test",
+                    expires_at=datetime.now(UTC) + timedelta(hours=1),
+                ),
+            ),
+            wake_at=datetime.now(UTC) + timedelta(milliseconds=100),
+        )
+        await asyncio.wait_for(service._wakes[task.task_id], 5)
+        changed = await service.get(task.task_id, session.session_id)
+        assert changed.wake_at and changed.wake_at > datetime.now(UTC)
+        successor = service._wakes[task.task_id]
+        assert not successor.done()
+        await service.action(
+            task.task_id,
+            session.session_id,
+            AgentTaskAction(action="cancel", expected_revision=changed.revision),
+        )
+        assert successor.cancelled() and task.task_id not in service._wakes
     finally:
         await container.stop()
 

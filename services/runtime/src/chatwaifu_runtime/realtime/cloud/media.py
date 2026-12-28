@@ -382,23 +382,15 @@ class CloudRealtimeMediaBridge(FrameProcessor, RealtimeMediaSink):
                 self.session_id,
             )
 
-    async def _fail_active_media_operation(self, code: str, error: Exception) -> bool:
-        """Route a media-plane failure into a terminal generation transition.
-
-        The first failure seals the bridge: the active generation fails, the
-        unsent queue is drained, the cloud session closes, and the sender loop
-        must exit (returns True). Later failures only log (returns False), so
-        a dead session cannot spam terminal events per queued frame. After a
-        fatal failure the bridge refuses new admissions and input audio until
-        the outer pipeline destroys and rebuilds it.
-        """
+    async def _fail_active_media_operation(self, code: str, error: Exception) -> None:
+        """Seal the bridge once. All senders must stop, including on a repeated failure."""
         if self._media_failure_reported:
             _LOGGER.debug(
                 "Ignoring repeated media failure %s for session %s",
                 code,
                 self.session_id,
             )
-            return True
+            return
         self._media_failure_reported = True
         self._fatal_media_failure = True
         try:
@@ -418,7 +410,6 @@ class CloudRealtimeMediaBridge(FrameProcessor, RealtimeMediaSink):
                 self.session_id,
                 exc_info=True,
             )
-        return True
 
     async def _handle_user_speaking_stopped(self) -> None:
         generation_id = self._coordinator.mirror.active_generation_id
@@ -492,8 +483,8 @@ class CloudRealtimeMediaBridge(FrameProcessor, RealtimeMediaSink):
                         if isinstance(frame, _InputCommit)
                         else "media_send_failed"
                     )
-                    if await self._fail_active_media_operation(code, error):
-                        return
+                    await self._fail_active_media_operation(code, error)
+                    return
                 finally:
                     self._input_queue.task_done()
         except asyncio.CancelledError:

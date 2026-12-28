@@ -45,6 +45,7 @@ def test_selected_domains_require_repository_ports(tmp_path: Path) -> None:
         runtime_root / "conversation" / "service.py",
         "from chatwaifu_runtime.persistence.database import Database\n",
     )
+    _write(runtime_root / "memory" / "service.py", "import sqlite3\n")
     _write(runtime_root / "runtime_skills" / "service.py", "import aiosqlite\n")
     _write(
         runtime_root / "runtime_skills" / "plugins.py",
@@ -57,7 +58,7 @@ def test_selected_domains_require_repository_ports(tmp_path: Path) -> None:
 
     violations = forbidden_python_imports(runtime_root)
 
-    assert len(violations) == 3
+    assert len(violations) == 4
     assert all("use a repository port" in item.detail for item in violations)
 
 

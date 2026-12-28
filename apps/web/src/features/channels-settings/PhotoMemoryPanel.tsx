@@ -13,80 +13,18 @@ import {
   formatFullDateTime,
   formatCaptureDate,
 } from "./photoDateUtils";
+import {
+  getErrorMessage,
+  isAbortError,
+  isConflictError,
+  PreviewDownloadPool,
+  useMediaPreview,
+} from "./mediaLibrary";
 import { SettingsToggle } from "../settings/SettingsPrimitives";
 
 interface PhotoMemoryPanelProps {
   characterId: string;
   runtimeOnline: boolean;
-}
-
-type QueueItem = {
-  task: () => Promise<void>;
-  signal?: AbortSignal;
-};
-
-class AsyncConcurrencyPool {
-  private active = 0;
-  private queue: QueueItem[] = [];
-
-  constructor(private readonly maxConcurrency: number = 6) {}
-
-  enqueue(task: () => Promise<void>, signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted) {
-      return Promise.reject(asError(signal.reason));
-    }
-
-    return new Promise<void>((resolve, reject) => {
-      let executed = false;
-      const wrappedTask = async () => {
-        if (signal?.aborted) {
-          reject(asError(signal.reason));
-          return;
-        }
-        executed = true;
-        try {
-          await task();
-          resolve();
-        } catch (err: unknown) {
-          reject(asError(err));
-        } finally {
-          signal?.removeEventListener("abort", onAbort);
-        }
-      };
-
-      const item: QueueItem = { task: wrappedTask, signal };
-      const onAbort = () => {
-        const index = this.queue.indexOf(item);
-        if (index !== -1) {
-          this.queue.splice(index, 1);
-        }
-        if (!executed) {
-          reject(asError(signal?.reason));
-        }
-      };
-
-      if (signal) {
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
-
-      this.queue.push(item);
-      this.pump();
-    });
-  }
-
-  private pump() {
-    while (this.active < this.maxConcurrency && this.queue.length > 0) {
-      const item = this.queue.shift();
-      if (!item) break;
-      if (item.signal?.aborted) continue;
-
-      this.active++;
-      void item.task().finally(() => {
-        this.active--;
-        this.pump();
-      });
-    }
-  }
 }
 
 export function PhotoMemoryPanel(props: PhotoMemoryPanelProps) {
@@ -103,7 +41,7 @@ function ScopedPhotoMemoryPanel({
   const [savingSettings, setSavingSettings] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  const previewDownloadPool = useMemo(() => new AsyncConcurrencyPool(6), []);
+  const previewDownloadPool = useMemo(() => new PreviewDownloadPool(), []);
 
   const lifecycle = useRef({
     mounted: false,
@@ -218,12 +156,13 @@ function ScopedPhotoMemoryPanel({
       if (life.mounted) {
         setSnapshot((prev) => {
           if (!prev) return prev;
+          const retained = (prev.items ?? []).filter(
+            (p) => p.photo_id !== photoId,
+          );
           return {
             ...prev,
-            items: (prev.items ?? []).filter((p) => p.photo_id !== photoId),
-            total_bytes: (prev.items ?? [])
-              .filter((p) => p.photo_id !== photoId)
-              .reduce((acc, p) => acc + p.byte_size, 0),
+            items: retained,
+            total_bytes: retained.reduce((acc, p) => acc + p.byte_size, 0),
           };
         });
         setDeletingId(null);
@@ -232,8 +171,6 @@ function ScopedPhotoMemoryPanel({
     } catch (err: unknown) {
       if (life.mounted && !isAbortError(err)) {
         setError(getErrorMessage(err, "删除照片失败"));
-        setDeletingId(null);
-        setLoading(false);
       }
     } finally {
       life.mutating = false;
@@ -321,7 +258,7 @@ interface PhotoTileProps {
   isDeleting: boolean;
   disabled: boolean;
   onDelete: () => void;
-  previewDownloadPool: AsyncConcurrencyPool;
+  previewDownloadPool: PreviewDownloadPool;
 }
 
 function PhotoTile({
@@ -332,100 +269,16 @@ function PhotoTile({
   onDelete,
   previewDownloadPool,
 }: PhotoTileProps) {
-  const [imageState, setImageState] = useState<{
-    photoId: string;
-    url: string | null;
-    loading: boolean;
-    error: boolean;
-  }>({
-    photoId: photo.photo_id,
-    url: null,
-    loading: true,
-    error: false,
-  });
-  const currentUrlRef = useRef<string | null>(null);
-  const [isVisible, setIsVisible] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement | null>(null);
-
-  const currentLoading =
-    imageState.photoId === photo.photo_id ? imageState.loading : true;
-  const currentError =
-    imageState.photoId === photo.photo_id ? imageState.error : false;
-  const currentUrl =
-    imageState.photoId === photo.photo_id ? imageState.url : null;
-
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el || typeof IntersectionObserver === "undefined") {
-      setIsVisible(true);
-      return;
-    }
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            setIsVisible(true);
-            observer.disconnect();
-            break;
-          }
-        }
-      },
-      { rootMargin: "100px" },
-    );
-
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
-
-  useEffect(() => {
-    if (!isVisible) return;
-
-    const controller = new AbortController();
-
-    void previewDownloadPool
-      .enqueue(async () => {
-        const url = await fetchPhotoImageUrl(photo.photo_id, {
-          characterId,
-          signal: controller.signal,
-          timeoutMs: 8_000,
-        });
-
-        if (!controller.signal.aborted) {
-          if (currentUrlRef.current) {
-            URL.revokeObjectURL(currentUrlRef.current);
-          }
-          currentUrlRef.current = url;
-          setImageState({
-            photoId: photo.photo_id,
-            url,
-            loading: false,
-            error: false,
-          });
-        } else {
-          URL.revokeObjectURL(url);
-        }
-      }, controller.signal)
-      .catch((err: unknown) => {
-        if (!controller.signal.aborted && !isAbortError(err)) {
-          setImageState({
-            photoId: photo.photo_id,
-            url: null,
-            loading: false,
-            error: true,
-          });
-        }
-      });
-
-    return () => {
-      controller.abort();
-      if (currentUrlRef.current) {
-        URL.revokeObjectURL(currentUrlRef.current);
-        currentUrlRef.current = null;
-      }
-    };
-  }, [photo.photo_id, characterId, isVisible, previewDownloadPool]);
+  const loadPreview = useCallback(
+    (signal: AbortSignal) =>
+      fetchPhotoImageUrl(photo.photo_id, { characterId, signal }),
+    [characterId, photo.photo_id],
+  );
+  const { containerRef, url: currentUrl } = useMediaPreview(
+    previewDownloadPool,
+    loadPreview,
+  );
 
   return (
     <>
@@ -436,11 +289,11 @@ function PhotoTile({
         data-testid={`photo-tile-${photo.photo_id}`}
       >
         <div className="photo-memory-thumbnail-wrap">
-          {currentLoading ? (
+          {currentUrl === undefined ? (
             <div className="photo-memory-thumbnail-placeholder" role="status">
               加载中…
             </div>
-          ) : currentError || !currentUrl ? (
+          ) : !currentUrl ? (
             <div className="photo-memory-thumbnail-placeholder error">
               图片加载失败
             </div>
@@ -589,29 +442,4 @@ function PhotoTile({
       )}
     </>
   );
-}
-
-function isAbortError(error: unknown): boolean {
-  return error instanceof DOMException && error.name === "AbortError";
-}
-
-function isConflictError(error: unknown): boolean {
-  if (error instanceof Error) {
-    return (
-      error.message.includes("409") ||
-      error.message.toLowerCase().includes("conflict")
-    );
-  }
-  return false;
-}
-
-function getErrorMessage(error: unknown, fallback: string): string {
-  if (error instanceof TypeError) return fallback;
-  return error instanceof Error ? error.message : fallback;
-}
-
-function asError(reason: unknown): Error {
-  return reason instanceof Error
-    ? reason
-    : new DOMException("Aborted", "AbortError");
 }

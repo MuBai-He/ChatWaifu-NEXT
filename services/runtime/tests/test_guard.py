@@ -438,17 +438,20 @@ def test_admin_events_ticket_with_admin_token(tmp_path: Path) -> None:
     )
     app = create_app(settings)
     with TestClient(app) as client:
-        # Admin token requests admin_events ticket
-        resp = client.post(
-            "/v1/runtime/ws-ticket?purpose=admin_events",
-            headers={"Authorization": "Bearer my-admin-token-xyz"},
-        )
+        headers = {"Authorization": "Bearer my-admin-token-xyz"}
+        resp = client.post("/v1/runtime/ws-ticket?purpose=admin_events", headers=headers)
         assert resp.status_code == 200
         admin_ticket = resp.json()["ticket"]
 
-        # admin_events ticket can connect to /v1/events without session_id
+        # An unscoped subscription must deliver each session's first sequence.
         with client.websocket_connect(f"/v1/events?ticket={admin_ticket}") as ws:
-            ws.send_json({"type": "ping"})
+            assert ws.receive_json()["event_type"] == "system.runtime_started"
+            first = client.post("/v1/sessions", json={}, headers=headers).json()["session_id"]
+            second = client.post("/v1/sessions", json={}, headers=headers).json()["session_id"]
+            assert client.delete(f"/v1/sessions/{second}", headers=headers).status_code == 200
+            for session, sequence in [(first, 1), (second, 1), (second, 2)]:
+                event = ws.receive_json()
+                assert (event["session_id"], event["sequence"]) == (session, sequence)
 
 
 def test_explicit_capability_token_used_when_configured(tmp_path: Path) -> None:

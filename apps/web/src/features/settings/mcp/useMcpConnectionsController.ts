@@ -12,7 +12,7 @@ import {
   type McpCapabilitiesSnapshot,
   type McpConnectionSnapshot,
 } from "../../chat/runtimeClient";
-import { useSettingsOperation } from "../../settings/useSettingsOperation";
+import { useSettingsOperation } from "../useSettingsOperation";
 import {
   draftFromConnection,
   emptyConnectionDraft,
@@ -24,7 +24,7 @@ import {
 } from "./mcpConnectionPolicy";
 
 export function useMcpConnectionsController(
-  open: boolean,
+  active: boolean,
   sessionId: string | null,
 ) {
   const [connections, setConnections] = useState<McpConnectionSnapshot[]>([]);
@@ -49,11 +49,11 @@ export function useMcpConnectionsController(
   useEffect(() => {
     const revision = epoch.current;
     revision.value++;
-    if (!open) return;
-    let active = true;
+    if (!active) return;
+    let current = true;
     void getMcpConnections()
       .then((items) => {
-        if (!active) return;
+        if (!current) return;
         setConnections(items);
         if (initialized.current) return;
         initialized.current = true;
@@ -66,21 +66,21 @@ export function useMcpConnectionsController(
         setNotice(null);
       })
       .catch((error: unknown) => {
-        if (!active) return;
+        if (!current) return;
         setNotice({ tone: "error", text: message(error, "读取 MCP 连接失败") });
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (current) setLoading(false);
       });
     return () => {
-      active = false;
+      current = false;
       revision.value++;
       setDraft((current) => ({ ...current, bearerToken: "" }));
       setCapabilityResult(null);
       setPromptArguments("{}");
       setNotice(null);
     };
-  }, [open, setNotice]);
+  }, [active, setNotice]);
 
   const select = (connection: McpConnectionSnapshot, clearNotice = true) => {
     initialized.current = true;
@@ -110,14 +110,6 @@ export function useMcpConnectionsController(
   ) => {
     initialized.current = true;
     setDraft((current) => ({ ...current, [key]: value }));
-  };
-
-  const clearSensitiveState = () => {
-    epoch.current.value++;
-    setDraft((current) => ({ ...current, bearerToken: "" }));
-    setCapabilityResult(null);
-    setPromptArguments("{}");
-    setNotice(null);
   };
 
   const captureSelection = () => {
@@ -338,7 +330,6 @@ export function useMcpConnectionsController(
     readResource,
     fetchPrompt,
     setPromptArguments,
-    clearSensitiveState,
   };
 }
 

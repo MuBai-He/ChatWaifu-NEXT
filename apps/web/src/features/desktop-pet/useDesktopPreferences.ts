@@ -10,6 +10,7 @@ export type DesktopPreferences = {
 };
 
 type DesktopHostPreferences = {
+  revision?: number;
   voice_terminal_configured?: boolean;
   always_on_top?: boolean;
   click_through?: boolean;
@@ -46,6 +47,19 @@ export function useDesktopPreferences() {
     setPreferences(next);
   }, []);
 
+  const hostRevision = useRef(-1);
+  const applyHost = useCallback(
+    (stored: DesktopHostPreferences) => {
+      // A host event may arrive before an earlier invoke or initial read resolves.
+      if (stored.revision !== undefined) {
+        if (stored.revision < hostRevision.current) return;
+        hostRevision.current = stored.revision;
+      }
+      apply(fromHostPreferences(stored));
+    },
+    [apply],
+  );
+
   useEffect(() => {
     let active = true;
     let stopListening: (() => void) | undefined;
@@ -60,7 +74,7 @@ export function useDesktopPreferences() {
           const unlisten = await listen<DesktopHostPreferences>(
             preferenceEvent,
             (event) => {
-              if (active) apply(fromHostPreferences(event.payload));
+              if (active) applyHost(event.payload);
             },
           );
           if (!active) {
@@ -75,7 +89,7 @@ export function useDesktopPreferences() {
             setNativeVoiceConfigured(
               stored?.voice_terminal_configured === true,
             );
-            apply(fromHostPreferences(stored));
+            applyHost(stored);
           }
           return;
         }
@@ -105,7 +119,7 @@ export function useDesktopPreferences() {
       stopListening?.();
       window.removeEventListener("storage", onStorage);
     };
-  }, [apply, desktopHost]);
+  }, [apply, applyHost, desktopHost]);
 
   const commit = useCallback(
     async (
@@ -114,6 +128,7 @@ export function useDesktopPreferences() {
       arguments_: Record<string, unknown>,
     ) => {
       const previous = preferencesRef.current;
+      const revision = hostRevision.current;
       apply(next);
       setSaving(true);
       setError(null);
@@ -136,15 +151,19 @@ export function useDesktopPreferences() {
           command,
           arguments_,
         );
-        apply(fromHostPreferences(stored));
+        applyHost(stored);
       } catch (updateError: unknown) {
-        apply(previous);
+        if (
+          revision === hostRevision.current &&
+          preferencesRef.current === next
+        )
+          apply(previous);
         setError(errorMessage(updateError, "无法保存桌宠设置"));
       } finally {
         setSaving(false);
       }
     },
-    [apply, desktopHost],
+    [apply, applyHost, desktopHost],
   );
 
   const setDisplay = useCallback(

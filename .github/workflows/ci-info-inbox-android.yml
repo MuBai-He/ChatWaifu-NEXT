@@ -4,11 +4,19 @@ on:
   pull_request:
     paths:
       - "apps/info-inbox-android/**"
+      - "tests/fixtures/harness/v1/processing-status.json"
+      - "services/runtime/src/chatwaifu_runtime/api/harness_routes.py"
+      - "services/runtime/src/chatwaifu_runtime/api/knowledge_routes.py"
+      - "services/runtime/src/chatwaifu_runtime/information/service.py"
       - ".github/workflows/ci-info-inbox-android.yml"
   push:
     branches: [main]
     paths:
       - "apps/info-inbox-android/**"
+      - "tests/fixtures/harness/v1/processing-status.json"
+      - "services/runtime/src/chatwaifu_runtime/api/harness_routes.py"
+      - "services/runtime/src/chatwaifu_runtime/api/knowledge_routes.py"
+      - "services/runtime/src/chatwaifu_runtime/information/service.py"
       - ".github/workflows/ci-info-inbox-android.yml"
   workflow_dispatch:
 

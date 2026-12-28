@@ -7,8 +7,6 @@ import type {
 } from "@chatwaifu/protocol";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ProductIcon } from "../../components/ProductIcon";
-import { SettingsTabs } from "../settings/SettingsTabs";
-import { SettingsDialog } from "../settings/SettingsDialog";
 import "../settings/settings-extensions.css";
 import {
   cancelSkillRun,
@@ -24,90 +22,21 @@ import {
 } from "./runtimeClient";
 import { RUNTIME_EVENT_NOTIFICATION } from "./runtimeSocketClient";
 
-type SkillsView = "skills" | "plugins";
 interface Selection {
   skillId: string;
   capability: SkillCapability;
 }
 interface Props {
   sessionId: string | null;
-  presentation?: "embedded" | "dialog";
-  active?: boolean;
-  view?: SkillsView;
-}
-
-export function SkillsControlCenter({
-  sessionId,
-  presentation = "dialog",
-  active = true,
-  view,
-}: Props) {
-  const [open, setOpen] = useState(false);
-  const [opener, setOpener] = useState<HTMLElement | null>(null);
-  const [tab, setTab] = useState<SkillsView>("skills");
-  const workspace = (
-    <SkillsWorkspace
-      key={sessionId}
-      sessionId={sessionId}
-      active={active && (presentation === "embedded" || open)}
-      view={view ?? tab}
-    />
-  );
-  if (presentation === "embedded") return workspace;
-  return (
-    <>
-      <button
-        type="button"
-        onClick={(event) => {
-          setOpener(event.currentTarget);
-          setOpen(true);
-        }}
-        disabled={!sessionId}
-      >
-        <ProductIcon name="skills" />
-        Skills &amp; 插件
-      </button>
-      {open ? (
-        <SettingsDialog
-          title="Skills 与插件"
-          description="查看能力、管理插件和检查运行记录。权限授予与每次操作确认分别管理。"
-          label="Skills 与插件控制中心"
-          closeLabel="关闭 Skills 控制中心"
-          returnFocusTo={opener}
-          onClose={() => setOpen(false)}
-        >
-          <SettingsTabs
-            label="Skills 与插件"
-            prefix="skills-dialog"
-            tabs={[
-              { id: "skills", label: "Skills" },
-              { id: "plugins", label: "插件" },
-            ]}
-            selected={tab}
-            onSelect={setTab}
-          />
-          <div
-            role="tabpanel"
-            id={`skills-dialog-content-${tab}`}
-            aria-labelledby={`skills-dialog-tab-${tab}`}
-          >
-            {workspace}
-          </div>
-        </SettingsDialog>
-      ) : null}
-    </>
-  );
-}
-
-function SkillsWorkspace({
-  sessionId,
-  active,
-  view,
-}: {
-  sessionId: string | null;
   active: boolean;
-  view: SkillsView;
-}) {
+  view: "skills" | "plugins";
+}
+
+export function SkillsControlCenter(props: Props) {
+  return <SkillsWorkspace key={props.sessionId} {...props} />;
+}
+
+function SkillsWorkspace({ sessionId, active, view }: Props) {
   const [skills, setSkills] = useState<SkillDefinition[]>([]);
   const [plugins, setPlugins] = useState<PluginSnapshot[]>([]);
   const [runs, setRuns] = useState<SkillRunSnapshot[]>([]);
@@ -120,7 +49,6 @@ function SkillsWorkspace({
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [loaded, setLoaded] = useState(false);
   const revision = useRef(0);
   const refreshRevision = useRef(0);
   const operation = useRef(false);
@@ -139,7 +67,6 @@ function SkillsWorkspace({
       setSkills(nextSkills);
       setPlugins(nextPlugins);
       setRuns(nextRuns);
-      setLoaded(true);
       setNotice(null);
     } catch (error) {
       if (epoch === revision.current && request === refreshRevision.current)
@@ -292,7 +219,7 @@ function SkillsWorkspace({
           刷新
         </button>
       </header>
-      {loading && !loaded ? (
+      {loading ? (
         <p className="extensions-loading" role="status">
           正在读取能力与插件…
         </p>

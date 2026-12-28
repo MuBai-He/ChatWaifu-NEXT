@@ -1,4 +1,4 @@
-import type { AvatarCue, DomainEvent, MemoryRecord } from "@chatwaifu/protocol";
+import type { AvatarCue, DomainEvent } from "@chatwaifu/protocol";
 
 export type {
   CharacterKernelSnapshot,
@@ -43,7 +43,6 @@ export interface ChatMessage {
 
 // `content` is retained as a compatibility alias for older memory UI fixtures;
 // Runtime truth remains the generated protocol's `text` field.
-export type MemoryItem = MemoryRecord & { content?: string };
 
 export type RuntimeEvent = DomainEvent;
 

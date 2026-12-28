@@ -24,6 +24,7 @@ from run_demo import (
     _profile_python,
     _stop_processes,
     _stt_worker_python,
+    _tts_worker_endpoints,
     _tts_worker_environment,
     _wait_for_url,
 )
@@ -224,27 +225,7 @@ def _runtime_environment(
             "CHATWAIFU_STT__LANGUAGE": "auto",
             "CHATWAIFU_TTS__PROVIDER": "null" if tts_profiles else "fake",
             "CHATWAIFU_TTS__DEFAULT_PROVIDER": "qwen3_tts_mlx" if tts_profiles else "fake",
-            "CHATWAIFU_TTS__WORKERS": json.dumps(
-                {
-                    provider_id: {
-                        "url": f"http://127.0.0.1:{ports[provider_id]}",
-                        "token": tokens[provider_id],
-                        "display_name": str(profile["display_name"]),
-                        "model": str(profile["model"]),
-                        "languages": ["zh", "ja", "en"],
-                        "supports_voice_cloning": not (
-                            provider_id == "qwen3_tts_mlx" and profile.get("qwen_voice")
-                        ),
-                        "supports_style": False,
-                        "supports_speed": False,
-                        "supports_pitch": False,
-                        # Worker protocol v1 still returns a complete WAV.
-                        "native_streaming": False,
-                    }
-                    for provider_id, profile in tts_profiles.items()
-                },
-                ensure_ascii=False,
-            ),
+            "CHATWAIFU_TTS__WORKERS": _tts_worker_endpoints(tts_profiles, ports, tokens),
         }
     )
     if stt_port is not None and stt_token is not None:

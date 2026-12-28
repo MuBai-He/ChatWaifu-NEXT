@@ -20,10 +20,28 @@ SEMVER = re.compile(
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
 )
 ROOT = Path(__file__).resolve().parents[1]
+# Match the workspace package only, not a dependency version or the lockfile format.
+DESKTOP_VERSION_FIELDS = {
+    "apps/desktop/src-tauri/Cargo.toml": "[package]",
+    "Cargo.lock": "[[package]]",
+}
 
 
 class ReleaseContractError(ValueError):
     """The checked release metadata is incomplete or inconsistent."""
+
+
+def _desktop_version(path: Path, header: str) -> tuple[str, re.Match[str]]:
+    contents = path.read_text(encoding="utf-8")
+    pattern = (
+        rf"^{re.escape(header)}[ \t]*\n"
+        r'name[ \t]*=[ \t]*"chatwaifu-desktop-host"[ \t]*\n'
+        r'version[ \t]*=[ \t]*"([^"]+)"[ \t]*$'
+    )
+    matches = list(re.finditer(pattern, contents, re.MULTILINE))
+    if len(matches) != 1:
+        raise ReleaseContractError(f"{path.name} must contain one desktop host package")
+    return contents, matches[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,14 +134,11 @@ def set_version(product_name: ProductName, version: str, root: Path = ROOT) -> N
             value = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
             value["version"] = version
             updates[path] = _json_text(value)
-        cargo_path = root / "apps/desktop/src-tauri/Cargo.toml"
-        cargo = cargo_path.read_text(encoding="utf-8")
-        updates[cargo_path] = re.sub(
-            r'(?m)^(version\s*=\s*")[^"]+("\s*)$',
-            rf"\g<1>{version}\g<2>",
-            cargo,
-            count=1,
-        )
+        for relative, header in DESKTOP_VERSION_FIELDS.items():
+            path = root / relative
+            contents, match = _desktop_version(path, header)
+            start, end = match.span(1)
+            updates[path] = contents[:start] + version + contents[end:]
 
     _replace_files(updates)
     verify_release(product_name, None, root)
@@ -159,14 +174,10 @@ def _verify_version_mirrors(product: ProductRelease, root: Path) -> None:
                 f"{path.relative_to(root)} version does not match {product.name} {product.version}"
             )
     if product.name == "desktop":
-        cargo_path = root / "apps/desktop/src-tauri/Cargo.toml"
-        match = re.search(
-            r'(?m)^version\s*=\s*"([^"]+)"\s*$', cargo_path.read_text(encoding="utf-8")
-        )
-        if not match or match.group(1) != product.version:
-            raise ReleaseContractError(
-                "apps/desktop/src-tauri/Cargo.toml version does not match desktop release"
-            )
+        for relative, header in DESKTOP_VERSION_FIELDS.items():
+            _, match = _desktop_version(root / relative, header)
+            if match[1] != product.version:
+                raise ReleaseContractError(f"{relative} version does not match desktop release")
 
 
 def _json_text(value: object) -> str:

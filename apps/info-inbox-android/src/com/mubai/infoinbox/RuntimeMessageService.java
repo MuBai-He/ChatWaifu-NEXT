@@ -97,7 +97,7 @@ public final class RuntimeMessageService extends Service {
             getSharedPreferences("knowledge", MODE_PRIVATE).edit()
                 .remove("connection_error_type").remove("connection_error_origin").apply();
             if (more) syncRequested.set(true);
-            HistoryImport.maybeComplete(this);
+            else HistoryImport.maybeComplete(this);
           }
           // Drain known backlog without a 25-second idle poll between bounded pages.
           // With no work, the existing long poll remains the only network wait.

@@ -89,7 +89,8 @@ class MemoryRetriever:
             if reference.memory_id not in candidates
         ]
         for record in await self._repository.get_many(missing_ids):
-            candidates[record.memory_id] = _Candidate(record)
+            if record.namespace in namespaces and record.state == "active":
+                candidates[record.memory_id] = _Candidate(record)
         for reference in semantic:
             if item := candidates.get(reference.memory_id):
                 item.sources.add("semantic")
@@ -204,6 +205,7 @@ _BROAD_INVENTORY_PATTERNS = tuple(
         r"(?:什么|哪些|哪些信息|喜好|偏好|习惯|信息|资料|记忆)(?:呢|呀|吧|啊)?",
         r"(?:关于我的|我的)(?:喜好|偏好|个人喜好|习惯|信息|基本信息|个人信息|记忆)"
         r"(?:呢|呀|吧|啊)?",
+        r"(?:你|您)?(?:还|都)?记得我的(?:喜好|偏好)(?:吗|呢|么)?",
         r"(?:你|您)?(?:对我|关于我)"
         r"(?:(?:有什么|有哪些)(?:记忆|了解)|(?:了解|知道)(?:了)?(?:什么|哪些))"
         r"(?:呢|吗|呀|吧|啊)?",

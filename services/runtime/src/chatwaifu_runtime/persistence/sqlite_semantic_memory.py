@@ -76,8 +76,12 @@ class SQLiteSemanticMemoryIndex(SemanticMemoryIndex):
     async def search(
         self, query: str, namespaces: Sequence[str], limit: int
     ) -> list[ScoredMemoryReference]:
+        # The offline hash projection has no semantic distance guarantee.
+        descriptor = self._models.describe()
+        if not namespaces or not descriptor.semantic_capability:
+            return []
         vectors = await self._models.embed([query])
-        if not vectors or not namespaces:
+        if not vectors or self._models.describe() != descriptor:
             return []
         query_vector = vectors[0]
         q_dim = len(query_vector)
@@ -93,22 +97,22 @@ class SQLiteSemanticMemoryIndex(SemanticMemoryIndex):
         placeholders = ",".join("?" for _ in namespaces)
         rows = await self._database.fetchall(
             f"""
-            SELECT e.memory_id, e.model_fingerprint, e.vector_json
+            SELECT e.memory_id, e.vector_json
             FROM memory_embeddings AS e
             JOIN memory_records AS m ON m.memory_id = e.memory_id
-            WHERE m.state = 'active'
+            WHERE e.model_fingerprint = ? AND m.state = 'active'
+              AND m.sensitivity != 'sensitive'
               AND m.namespace IN ({placeholders})
-            ORDER BY e.updated_at DESC
             """,
-            (*namespaces,),
+            (descriptor.opaque_fingerprint, *namespaces),
         )
-        current_fp = self._models.embedding_fingerprint()
-        seen: dict[str, tuple[str, list[float]]] = {}
+        if self._models.describe() != descriptor:
+            return []
+
+        # The projection key is (memory_id, model_fingerprint). A different
+        # model with the same dimension need not use the same coordinates.
+        scored: list[ScoredMemoryReference] = []
         for row in rows:
-            mem_id = str(row["memory_id"])
-            fp = str(row["model_fingerprint"])
-            if mem_id in seen and seen[mem_id][0] == current_fp:
-                continue
             try:
                 raw_vec: object = json.loads(str(row["vector_json"]))
                 if not isinstance(raw_vec, list):
@@ -129,17 +133,15 @@ class SQLiteSemanticMemoryIndex(SemanticMemoryIndex):
                     parsed.append(fval)
                 if not valid or not parsed:
                     continue
-                seen[mem_id] = (fp, parsed)
-            except Exception:
+            except (ValueError, TypeError, OverflowError):
                 continue
-
-        scored: list[ScoredMemoryReference] = []
-        for mem_id, (_fp, vec) in seen.items():
-            sim = _cosine(query_vector, vec)
+            sim = _cosine(query_vector, parsed)
+            if sim <= 0:
+                continue
             scored.append(
                 ScoredMemoryReference(
-                    memory_id=UUID(mem_id),
-                    score=max(0.0, min(1.0, sim)),
+                    memory_id=UUID(str(row["memory_id"])),
+                    score=min(1.0, sim),
                 )
             )
         return sorted(scored, key=lambda item: item.score, reverse=True)[:limit]

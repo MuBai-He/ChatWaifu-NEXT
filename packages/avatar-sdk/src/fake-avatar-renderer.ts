@@ -22,14 +22,15 @@ export class FakeAvatarRenderer implements AvatarRenderer {
   }
 
   async load(manifest: AvatarManifest): Promise<void> {
-    this.status = "loading";
-    await Promise.resolve();
+    if (this.status === "disposed")
+      throw new Error("Fake renderer is disposed.");
     this.manifest = manifest;
     this.resourceCount = 1;
     this.status = "ready";
   }
 
   async unload(): Promise<void> {
+    if (this.status === "disposed") return;
     this.manifest = null;
     this.lastState = null;
     this.resourceCount = 0;

@@ -331,37 +331,44 @@ describe("stickerLibraryClient", () => {
     ).rejects.toThrow("表情图片体积超出上限（最大支持 5MB）");
   });
 
-  it("rejects blob exceeding 5MiB", async () => {
-    const oversizedBlob = {
-      type: "image/png",
-      size: 5 * 1024 * 1024 + 1,
-    } as unknown as Blob;
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: new Headers({ "Content-Type": "image/png" }),
-      blob: () => Promise.resolve(oversizedBlob),
+  it("cancels a chunked sticker as soon as it exceeds 5 MiB", async () => {
+    const cancel = vi.fn();
+    const body = new ReadableStream({
+      start(stream) {
+        stream.enqueue(new Uint8Array(5 * 1024 * 1024));
+        stream.enqueue(new Uint8Array(1));
+      },
+      cancel,
     });
-    vi.stubGlobal("fetch", fetchMock);
-
+    const response = new Response(body, {
+      headers: { "Content-Type": "image/png" },
+    });
+    const blob = vi
+      .spyOn(response, "blob")
+      .mockRejectedValue(new Error("not bounded"));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
     await expect(
       fetchStickerImageUrl("learned_0123456789abcdef0123456789abcdef"),
     ).rejects.toThrow("表情图片体积超出上限（最大支持 5MB）");
+    expect(blob).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(body.locked).toBe(false);
   });
 
-  it("checks post-body abort when caller signal aborts while reading body", async () => {
+  it("honors cancellation during body consumption", async () => {
     const controller = new AbortController();
-    const response = new Response("png bytes", {
-      status: 200,
+    const body = new ReadableStream({
+      start(stream) {
+        stream.enqueue(new Uint8Array([1]));
+      },
+      pull(stream) {
+        controller.abort(new DOMException("Cancelled post-body", "AbortError"));
+        stream.close();
+      },
+    });
+    const response = new Response(body, {
       headers: { "Content-Type": "image/png" },
     });
-    // Hook blob to abort right after blob resolution
-    const originalBlob = response.blob.bind(response);
-    response.blob = async () => {
-      const result = await originalBlob();
-      controller.abort(new DOMException("Cancelled post-body", "AbortError"));
-      return result;
-    };
 
     const fetchMock = vi.fn().mockResolvedValue(response);
     vi.stubGlobal("fetch", fetchMock);

@@ -67,6 +67,17 @@ const schemaVersion = z
     "unsupported schema major version",
   );
 
+const structuredErrorSchema = z
+  .object({
+    code: z.string().min(1),
+    message: z.string(),
+    retryable: z.boolean(),
+    component: z.string().min(1),
+    details: z.record(z.string(), z.unknown()).default({}),
+    correlation_id: uuid.nullish(),
+  })
+  .passthrough();
+
 const eventBase = {
   event_id: uuid,
   schema_version: schemaVersion,
@@ -305,16 +316,7 @@ const strongEventEnvelopeSchema = z.discriminatedUnion("event_type", [
       event_type: z.literal("system.error_raised"),
       payload: z
         .object({
-          error: z
-            .object({
-              code: z.string().min(1),
-              message: z.string(),
-              retryable: z.boolean(),
-              component: z.string().min(1),
-              details: z.record(z.string(), z.unknown()).default({}),
-              correlation_id: uuid.nullish(),
-            })
-            .passthrough(),
+          error: structuredErrorSchema,
         })
         .passthrough(),
     })
@@ -682,17 +684,6 @@ const memorySourceSchema = z
     ]),
     created_at: awareDateTime,
     channel_attribution: memoryChannelAttributionSchema.nullish(),
-  })
-  .passthrough();
-
-const structuredErrorSchema = z
-  .object({
-    code: z.string().min(1),
-    message: z.string(),
-    retryable: z.boolean(),
-    component: z.string().min(1),
-    details: z.record(z.string(), z.unknown()).default({}),
-    correlation_id: uuid.nullish(),
   })
   .passthrough();
 

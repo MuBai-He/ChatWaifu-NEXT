@@ -194,8 +194,7 @@ public final class OrganizerStore {
     return claim(now, floor, false);
   }
 
-  public JSONObject claim(long now, long floor, boolean oldestFirst) throws Exception {
-    SQLiteDatabase db = store.getWritableDatabase();
+  static void expireLeases(SQLiteDatabase db, long now) {
     db.beginTransactionNonExclusive();
     try {
       db.execSQL(
@@ -206,11 +205,25 @@ public final class OrganizerStore {
           "UPDATE analysis_runs SET state='expired',input_json='[]' WHERE state='running' AND"
               + " lease_until<=?",
           new Object[] {now});
+      db.setTransactionSuccessful();
+    } finally {
+      db.endTransaction();
+    }
+  }
+
+  public JSONObject claim(long now, long floor, boolean oldestFirst) throws Exception {
+    SQLiteDatabase db = store.getWritableDatabase();
+    db.beginTransactionNonExclusive();
+    try {
+      expireLeases(db, now);
       try (Cursor c =
           db.rawQuery(
               "SELECT count(*) FROM analysis_runs WHERE state='running' AND lease_until>?",
               new String[] {Long.toString(now)})) {
-        if (c.moveToFirst() && c.getInt(0) >= MAX_CONCURRENCY) return null;
+        if (c.moveToFirst() && c.getInt(0) >= MAX_CONCURRENCY) {
+          db.setTransactionSuccessful();
+          return null;
+        }
       }
       boolean earlierBlocked = false;
       if (oldestFirst) {
@@ -280,7 +293,10 @@ public final class OrganizerStore {
           size += length;
         }
       }
-      if (sources.length() == 0) return null;
+      if (sources.length() == 0) {
+        db.setTransactionSuccessful();
+        return null;
+      }
       // Select recent records first, then present the selected cohort in message order.
       List<JSONObject> ordered = new ArrayList<>();
       for (int i = 0; i < sources.length(); i++) ordered.add(sources.getJSONObject(i));
@@ -335,13 +351,14 @@ public final class OrganizerStore {
     }
   }
 
-  /** Reuse versioned queue snapshots for context; only new eligible messages take a lease. */
-  public void expandContext(JSONObject batch, JSONArray nearby, long now, long floor)
+  /** Report history in the final batch, including context added to a live anchor. */
+  public boolean expandContext(JSONObject batch, JSONArray nearby, long now, long floor)
       throws Exception {
     SQLiteDatabase db = store.getWritableDatabase();
     db.beginTransactionNonExclusive();
     try {
       requireActiveBatch(batch, now);
+      boolean includesHistory = batch.getInt("priority") >= 2;
       JSONArray anchors = batch.getJSONArray("sources");
       JSONObject first = anchors.getJSONObject(0);
       Map<String, JSONObject> selected = new LinkedHashMap<>();
@@ -375,7 +392,7 @@ public final class OrganizerStore {
               new Object[] {base});
         try (Cursor c =
             db.rawQuery(
-                "SELECT q.source_json,q.state,q.next_attempt FROM queued_sources q JOIN"
+                "SELECT q.source_json,q.state,q.next_attempt,q.priority FROM queued_sources q JOIN"
                     + " source_snapshots s ON s.base_ref=q.base_ref AND s.revision=q.revision WHERE"
                     + " q.base_ref=? ORDER BY q.segment",
                 new String[] {base})) {
@@ -405,6 +422,7 @@ public final class OrganizerStore {
                       "queued_sources", lease, "ref=? AND state='pending'", new String[] {ref})
                   != 1) throw new IllegalStateException("上下文消息已被其他整理占用");
             }
+            includesHistory |= c.getInt(3) >= 2;
             selected.put(ref, source);
             size += length;
           }
@@ -427,6 +445,7 @@ public final class OrganizerStore {
           "UPDATE analysis_runs SET input_json=? WHERE id=?",
           new Object[] {sources.toString(), batch.getString("id")});
       db.setTransactionSuccessful();
+      return includesHistory;
     } finally {
       db.endTransaction();
     }
@@ -673,6 +692,10 @@ public final class OrganizerStore {
   }
 
   public void finish(JSONObject batch, JSONObject response, long now) throws Exception {
+    finish(batch, response, now, null);
+  }
+
+  void finish(JSONObject batch, JSONObject response, long now, Long historyEpoch) throws Exception {
     SQLiteDatabase db = store.getWritableDatabase();
     db.beginTransactionNonExclusive();
     try {
@@ -740,6 +763,8 @@ public final class OrganizerStore {
       db.execSQL(
           "UPDATE analysis_runs SET state='succeeded',lease_until=0,input_json='[]' WHERE id=?",
           new Object[] {id});
+      // A pause while waiting for the writer or validating evidence invalidates the entire result.
+      if (historyEpoch != null) HistoryImport.requireCurrent(store.applicationContext(), historyEpoch);
       db.setTransactionSuccessful();
     } finally {
       db.endTransaction();

@@ -1,6 +1,6 @@
 """Persistable domain event envelopes and high-value v1 payloads."""
 
-from typing import Literal
+from typing import Literal, get_args
 from uuid import UUID
 
 from pydantic import AwareDatetime, Field
@@ -260,73 +260,8 @@ type GenericCoreEventType = Literal[
     "resource.models_woke",
 ]
 
-GENERIC_CORE_EVENT_TYPES: tuple[GenericCoreEventType, ...] = (
-    "system.runtime_started",
-    "system.runtime_stopping",
-    "system.component_health_changed",
-    "session.closed",
-    "session.data_reset",
-    "session.state_changed",
-    "user.speech_progress",
-    "assistant.text_delta",
-    "assistant.text_segment_committed",
-    "assistant.generation_cancelled",
-    "assistant.generation_completed",
-    "assistant.audio_stream_started",
-    "assistant.audio_chunk_queued",
-    "conversation.interruption_requested",
-    "conversation.interrupted",
-    "conversation.recovered",
-    "skill.discovered",
-    "skill.activated",
-    "skill.run_started",
-    "skill.progress",
-    "skill.confirmation_requested",
-    "skill.run_completed",
-    "skill.run_failed",
-    "skill.run_cancelled",
-    "skill.run_expired",
-    "tool.call_started",
-    "tool.call_completed",
-    "tool.call_failed",
-    "memory.proposed",
-    "memory.committed",
-    "memory.superseded",
-    "memory.tombstoned",
-    "memory.recalled",
-    "memory.extraction_completed",
-    "agent.group_evidence",
-    "character.state_changed",
-    "character.response_planned",
-    "character.prompt_compiled",
-    "relationship.state_changed",
-    "avatar.interaction_received",
-    "model.route_selected",
-    "model.worker_loaded",
-    "model.worker_unloaded",
-    "model.fallback_triggered",
-    "voice.wake_detected",
-    "voice.utterance_ignored",
-    "companion.proactive_triggered",
-    "companion.proactive_deferred",
-    "channel.delivery_acknowledged",
-    "channel.proactive_policy_updated",
-    "channel.outbound_intent_reserved",
-    "channel.outbound_intent_generating",
-    "channel.outbound_intent_settled",
-    "channel.delivery_plan_created",
-    "channel.delivery_part_claimed",
-    "channel.delivery_part_acknowledged",
-    "channel.delivery_part_delivered",
-    "channel.delivery_part_failed",
-    "channel.delivery_plan_completed",
-    "channel.delivery_plan_cancel_requested",
-    "channel.delivery_plan_cancelled",
-    "channel.delivery_plan_failed",
-    "channel.turn_failed",
-    "channel.turn_cancelled",
-    "resource.models_slept",
-    "resource.models_woke",
+GENERIC_CORE_EVENT_TYPES: tuple[GenericCoreEventType, ...] = get_args(
+    GenericCoreEventType.__value__
 )
 
 

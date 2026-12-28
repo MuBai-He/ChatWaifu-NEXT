@@ -42,9 +42,13 @@ from chatwaifu_protocol.harness import (
 from chatwaifu_protocol.skills import SkillInvocation
 
 from chatwaifu_runtime.agent.behavior import BehaviorDecisionService
-from chatwaifu_runtime.agent.harness_ports import HarnessMetricsRepository, HarnessRepository
+from chatwaifu_runtime.agent.harness_ports import (
+    ActivityWrite,
+    HarnessMetricsRepository,
+    HarnessRepository,
+)
 from chatwaifu_runtime.agent.tasks import AgentTaskService
-from chatwaifu_runtime.agent.verification import CompletionGate
+from chatwaifu_runtime.agent.verification import CompletionGate, verified_step_data
 from chatwaifu_runtime.information.contracts import (
     AnalyzeInformationRequest,
     InformationMessage,
@@ -3514,72 +3518,43 @@ class AgentHarnessService:
                             "revision": work.revision + 1,
                         }
                     )
-                    if await self.repository.save_work(changed, work.revision):
-                        await self.repository.record(
-                            work.owner, "waiting", work.work_item_id, state, reason, work.evidence
-                        )
+                    await self.repository.save_work(
+                        changed, work.revision, activity=ActivityWrite("waiting", state, reason)
+                    )
                 continue
             if task is None or task.state not in _TERMINAL:
                 continue
             if not await self.eligible(work.owner, work.evidence):
                 continue
             binding_by_object: dict[tuple[str, str, str, str], JsonObject] = {}
+            local_verified = False
             for step in await self.tasks.repository.steps(task.task_id):
+                data = verified_step_data(step)
+                if (
+                    step.get("skill_id") == "work.manage"
+                    and data.get("work_item_id") == work.work_item_id
+                ):
+                    local_verified = True
                 if step.get("work_item_id") != work.work_item_id:
                     continue
-                snapshot = step.get("snapshot")
-                if isinstance(snapshot, dict):
-                    result = snapshot.get("result")
-                    if isinstance(result, dict) and isinstance(result.get("data"), dict):
-                        data = cast(JsonObject, result["data"])
-                        if data.get("verified") is True and data.get("provider") in {
-                            "google",
-                            "apple",
-                        }:
-                            item = data.get("item")
-                            identity = (
-                                item.get("id") if isinstance(item, dict) else data.get("item_id")
-                            )
-                            key = (
-                                str(data.get("provider")),
-                                str(data.get("account_id", "")),
-                                str(data.get("collection_id", "")),
-                                str(identity or step.get("step_key")),
-                            )
-                            binding_by_object[key] = data
-            bindings = list(binding_by_object.values())
-            if not bindings:
-                bindings = work.bindings
-            if work.reconciled_task_revision == task.revision:
-                await self.repository.record(
-                    work.owner,
-                    "action." + work.kind,
-                    work.work_item_id,
-                    "verified"
-                    if task.state == AgentTaskState.SUCCEEDED
-                    and (
-                        bool(bindings)
-                        or "work.manage" in task.authorization.allowed_skill_ids
-                        or work.kind not in {"todo", "event"}
-                    )
-                    else "needs_verification",
-                    task.result_text or task.blocked_reason or work.title,
-                    work.evidence,
-                    dedup_key=f"task:{task.task_id}:r{task.revision}",
-                    details={
-                        "task_id": str(task.task_id),
-                        "completed_at": task.updated_at.isoformat(),
-                    },
+                if data.get("provider") not in {"google", "apple"}:
+                    continue
+                item = data.get("item")
+                identity = item.get("id") if isinstance(item, dict) else data.get("item_id")
+                key = (
+                    str(data.get("provider")),
+                    str(data.get("account_id", "")),
+                    str(data.get("collection_id", "")),
+                    str(identity or step.get("step_key")),
                 )
-                if work.acceptance != "pending" and work.state not in {"rejected", "cancelled"}:
-                    await self.publish_work(work)
-                continue
+                binding_by_object[key] = data
+            bindings = list(binding_by_object.values()) or work.bindings
+            # Inherited bindings and granted skills alone prove no new action.
             verified = task.state == AgentTaskState.SUCCEEDED and (
-                bool(bindings)
-                or "work.manage" in task.authorization.allowed_skill_ids
-                or work.kind not in {"todo", "event"}
+                bool(binding_by_object) or local_verified or work.kind not in {"todo", "event"}
             )
             target = await self.repository.work_item(work.target_id) if work.target_id else None
+            target_update = None
             if verified and target is not None:
                 if work.target_applied_revision == target.revision:
                     pass
@@ -3593,7 +3568,7 @@ class AgentHarnessService:
                         if work.operation == "cancel"
                         else "open"
                     )
-                    updated = target.model_copy(
+                    target_update = target.model_copy(
                         update={
                             "revision": target.revision + 1,
                             "state": target_state,
@@ -3630,9 +3605,6 @@ class AgentHarnessService:
                             "updated_at": datetime.now(UTC),
                         }
                     )
-                    verified = await self.repository.save_work(updated, target.revision)
-                    if verified:
-                        await self.publish_work(updated)
             changed = work.model_copy(
                 update={
                     "revision": work.revision + 1,
@@ -3648,6 +3620,9 @@ class AgentHarnessService:
                     else "policy",
                     "bindings": bindings[-16:],
                     "reconciled_task_revision": task.revision,
+                    "target_applied_revision": (
+                        target_update.revision if target_update else work.target_applied_revision
+                    ),
                     "updated_at": datetime.now(UTC),
                 }
             )
@@ -3668,12 +3643,10 @@ class AgentHarnessService:
                 )
             )
             if progress_only:
-                if work.reconciled_task_revision is not None and work.state == changed.state:
-                    continue
                 changed = changed.model_copy(
                     update={"revision": work.revision, "updated_at": work.updated_at}
                 )
-            elif (
+            if (
                 task.state == AgentTaskState.SUCCEEDED
                 and work.reconciled_task_revision is not None
                 and changed.model_dump(
@@ -3681,23 +3654,30 @@ class AgentHarnessService:
                 )
                 == work.model_dump(exclude={"revision", "reconciled_task_revision", "updated_at"})
             ):
-                continue
-            if await self.repository.save_work(changed, work.revision):
-                if verified and target is None:
-                    await self.publish_work(changed)
-                await self.repository.record(
-                    work.owner,
-                    "action." + work.kind,
-                    work.work_item_id,
-                    "verified" if verified else "needs_verification",
-                    task.result_text or task.blocked_reason or work.title,
-                    work.evidence,
-                    dedup_key=f"task:{task.task_id}:r{task.revision}",
-                    details={
-                        "task_id": str(task.task_id),
-                        "completed_at": task.updated_at.isoformat(),
-                        "operation": work.operation,
-                        "starts_at": work.starts_at.isoformat() if work.starts_at else None,
-                        "ends_at": work.ends_at.isoformat() if work.ends_at else None,
-                    },
+                # Accounting-only updates must leave the bounded reconciliation queue
+                # without advancing the revision held by pending edits or emitting activity.
+                await self.repository.save_work(
+                    work.model_copy(update={"reconciled_task_revision": task.revision}),
+                    work.revision,
                 )
+                continue
+            activity = ActivityWrite(
+                kind="action." + work.kind,
+                state="verified" if verified else "needs_verification",
+                summary=task.result_text or task.blocked_reason or work.title,
+                dedup_key=f"task:{task.task_id}:r{task.revision}",
+                details={
+                    "task_id": str(task.task_id),
+                    "completed_at": task.updated_at.isoformat(),
+                    "operation": work.operation,
+                    "starts_at": work.starts_at.isoformat() if work.starts_at else None,
+                    "ends_at": work.ends_at.isoformat() if work.ends_at else None,
+                },
+            )
+            saved = await self.repository.save_work(
+                changed, work.revision, activity=activity, target_update=target_update
+            )
+            if saved and target_update is not None:
+                await self.publish_work(target_update)
+            elif saved and verified and target is None:
+                await self.publish_work(changed)

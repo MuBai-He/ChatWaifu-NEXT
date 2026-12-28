@@ -41,6 +41,7 @@ export class Live2DAvatarRenderer implements AvatarRenderer {
   private lastError: AvatarWarning | undefined;
   private requestedSize: [number, number, number] | null = null;
   private disposed = false;
+  private loadVersion = 0;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -55,15 +56,21 @@ export class Live2DAvatarRenderer implements AvatarRenderer {
 
   async load(manifest: AvatarManifest): Promise<void> {
     if (this.disposed) throw new Error("Live2D renderer is disposed.");
+    const version = ++this.loadVersion;
     this.status = "loading";
-    this.manifest = manifest;
     try {
       const bridge = await this.modelLoader.load(this.canvas, manifest);
-      if (this.disposed) {
-        bridge.dispose();
-        throw new Error("Live2D renderer was disposed during model loading.");
+      if (version !== this.loadVersion) {
+        if (bridge !== this.bridge) bridge.dispose();
+        throw new Error(
+          this.disposed
+            ? "Live2D renderer was disposed during model loading."
+            : "Live2D renderer was reset during model loading.",
+        );
       }
+      if (this.bridge !== bridge) this.bridge?.dispose();
       this.bridge = bridge;
+      this.manifest = manifest;
       if (this.requestedSize) this.bridge.resize(...this.requestedSize);
       this.motionLayer = new Live2DMotionLayer(this.bridge, this.onMotionEnded);
       this.expressionMixer = new Live2DExpressionMixer(this.bridge);
@@ -75,19 +82,25 @@ export class Live2DAvatarRenderer implements AvatarRenderer {
       this.lastFrameAt = null;
       this.status = "ready";
     } catch (error: unknown) {
-      if (!this.disposed) this.status = "error";
+      if (version === this.loadVersion) this.status = "error";
       throw error;
     }
   }
 
   async unload(): Promise<void> {
+    if (this.disposed) return;
+    ++this.loadVersion;
     this.lipSyncDriver?.reset();
     this.proceduralMotionDriver?.reset();
     this.motionLayer?.reset();
-    await this.bridge?.unload();
-    this.bridge?.dispose();
+    const bridge = this.bridge;
     this.clearBridge();
     this.status = "idle";
+    try {
+      await bridge?.unload();
+    } finally {
+      if (bridge !== this.bridge) bridge?.dispose();
+    }
   }
 
   render(state: AvatarRuntimeState, nowMs: number): void {
@@ -127,6 +140,7 @@ export class Live2DAvatarRenderer implements AvatarRenderer {
 
   dispose(): void {
     if (this.disposed) return;
+    ++this.loadVersion;
     this.disposed = true;
     this.lipSyncDriver?.reset();
     this.proceduralMotionDriver?.reset();

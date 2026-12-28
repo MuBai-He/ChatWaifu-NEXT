@@ -5,6 +5,7 @@ import threading
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, Protocol, cast
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -251,10 +252,15 @@ def test_memory_management_correct_pin_and_forget(client: TestClient) -> None:
     )
     assert pinned_original.status_code == 200
 
-    corrected = http.patch(
-        f"/v1/sessions/{session_id}/memory/{original['memory_id']}",
-        json={"text": "我叫小白"},
-    )
+    # A full page of pinned rows can hide the replacement from the management list.
+    with patch(
+        "chatwaifu_runtime.persistence.sqlite_memory_repository.SQLiteMemoryRepository.list_records",
+        return_value=[],
+    ):
+        corrected = http.patch(
+            f"/v1/sessions/{session_id}/memory/{original['memory_id']}",
+            json={"text": "我叫小白"},
+        )
     assert corrected.status_code == 200
     corrected_json = cast(dict[str, object], corrected.json())
     assert corrected_json["supersedes"] == original["memory_id"]

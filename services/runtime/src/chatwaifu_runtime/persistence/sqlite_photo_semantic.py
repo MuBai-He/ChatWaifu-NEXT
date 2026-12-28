@@ -149,6 +149,7 @@ class SQLitePhotoSemanticAdapter(PhotoSemanticPersistencePort):
         scope: str,
         character_id: str,
         representation: str,
+        vector_space_id: str,
     ) -> int:
         async with self._database.transaction() as conn:
             cursor = await conn.execute(
@@ -158,8 +159,9 @@ class SQLitePhotoSemanticAdapter(PhotoSemanticPersistencePort):
                 WHERE principal_scope = ?
                   AND character_id = ?
                   AND representation = ?
+                  AND vector_space_id = ?
                 """,
-                (scope, character_id, representation),
+                (scope, character_id, representation, vector_space_id),
             )
             row = await cursor.fetchone()
             await cursor.close()
