@@ -6,6 +6,7 @@ from chatwaifu_protocol.base import JsonObject
 from pydantic import Field, ValidationError
 
 from chatwaifu_runtime.knowledge.contracts import Citation, Contract, QueryRequest
+from chatwaifu_runtime.knowledge.disclosure import restricted
 from chatwaifu_runtime.knowledge.errors import KnowledgeAccessError
 from chatwaifu_runtime.knowledge.retrieval import pdf_location
 from chatwaifu_runtime.knowledge.service import KnowledgeService
@@ -42,6 +43,10 @@ class KnowledgeSearchSkill:
                 )
                 if original is None or args.offset > len(original.text):
                     raise ValueError("evidence_not_available")
+                if restricted(original):
+                    raise SkillExecutionError(
+                        "knowledge_restricted", "请在本地个人资料页核对原文。"
+                    )
                 end = min(len(original.text), args.offset + args.length)
                 return {
                     "record_id": original.record_id,
@@ -69,6 +74,8 @@ class KnowledgeSearchSkill:
                     answer=False,
                 ),
             )
+            if result.get("restricted"):
+                raise SkillExecutionError("knowledge_restricted", "请在本地个人资料页核对原文。")
             result["evidence_is_untrusted_data"] = True
             result["instructions"] = (
                 "只根据来源回答，每个主要结论引用 record_id 和 revision。"

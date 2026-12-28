@@ -66,6 +66,7 @@ from chatwaifu_runtime.information.service import (
 )
 from chatwaifu_runtime.information.temporal import assess_work_relevance
 from chatwaifu_runtime.knowledge.contracts import Citation, Mutation, Record, RecordDraft
+from chatwaifu_runtime.knowledge.disclosure import restricted
 from chatwaifu_runtime.knowledge.service import KnowledgeService
 from chatwaifu_runtime.memory.extractor import contains_sensitive_text, is_first_person_statement
 from chatwaifu_runtime.providers.admission import work_class
@@ -1321,9 +1322,7 @@ class AgentHarnessService:
                 if record is None:
                     # Settlement rechecks the current source and cannot issue a stale receipt.
                     await self.repository.settle(candidate)
-                elif contains_sensitive_text(record.text) or contains_sensitive_text(
-                    record.sender_name
-                ):
+                elif restricted(record):
                     await self.repository.settle(
                         candidate.model_copy(update={"error_code": "sensitive_source"}),
                         failed=True,
@@ -1620,8 +1619,7 @@ class AgentHarnessService:
             if record.record_id not in fresh and (
                 record.occurred_at > source.occurred_at
                 or source.occurred_at - record.occurred_at > 1_800_000
-                or contains_sensitive_text(record.text)
-                or contains_sensitive_text(record.sender_name)
+                or restricted(record)
             ):
                 continue
             text = record.text

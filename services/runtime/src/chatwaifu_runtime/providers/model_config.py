@@ -457,7 +457,7 @@ class ModelConfigurationService:
         ):
             if role == "memory_extraction":
                 await self._check_extraction_route(admitted_route)
-                await check_model_send()
+            await check_model_send()
             if role == "memory_extraction" and (
                 self.extraction_pause() is not None or self.get(role) != admitted_route
             ):

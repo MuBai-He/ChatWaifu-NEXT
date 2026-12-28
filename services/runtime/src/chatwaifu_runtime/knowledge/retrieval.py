@@ -12,7 +12,10 @@ from chatwaifu_protocol.base import JsonObject, JsonValue
 from pydantic import Field
 
 from chatwaifu_runtime.knowledge.contracts import Citation, Contract, QueryRequest, Record
+from chatwaifu_runtime.knowledge.disclosure import restricted
 from chatwaifu_runtime.knowledge.indexer import GraphIndex
+from chatwaifu_runtime.memory.extractor import contains_sensitive_text
+from chatwaifu_runtime.providers.admission import guard_model_send
 
 
 def pdf_location(record: Record) -> JsonObject:
@@ -88,8 +91,9 @@ class KnowledgeRetrieval:
     async def query(self, owner: str, request: QueryRequest) -> JsonObject:
         epoch = await self.sources.epoch(owner)
         ids: list[str] = []
-        degraded = self.index is None
-        if self.index is not None:
+        private_query = contains_sensitive_text(request.question)
+        degraded = self.index is None or private_query
+        if self.index is not None and not private_query:
             try:
                 async with asyncio.timeout(30):
                     ids = await self.index.search(
@@ -149,14 +153,22 @@ class KnowledgeRetrieval:
             "claims": [],
             "limitations": "",
         }
-        # The answer model receives only bounded relations backed by selected evidence.
+        # A native owner can inspect every eligible result. A tool, channel or
+        # synthesis model is a separate recipient, including graph labels.
+        protected = private_query or any(restricted(selected[key]) for key in evidence)
+        protected = protected or contains_sensitive_text(json.dumps(graph, ensure_ascii=False))
+        if protected:
+            result["restricted"] = True
+        # A proposed edge may be shown for review, never used to assert an answer.
         answer_graph = cast(
             JsonObject,
             {
                 "edges": [
                     e
                     for e in cast(list[JsonObject], graph["edges"])
-                    if all(
+                    if e.get("status") == "confirmed"
+                    and e.get("source_refs")
+                    and all(
                         str(r["record_id"]) + ":v" + str(r["revision"]) in evidence
                         for r in cast(list[JsonObject], e["source_refs"])
                     )
@@ -166,7 +178,29 @@ class KnowledgeRetrieval:
                 or len(selected) > len(evidence),
             },
         )
-        if request.answer and evidence and self.models is None:
+
+        async def validate() -> None:
+            if not await self.graph.validate_snapshot(
+                owner,
+                epoch,
+                [
+                    Citation(
+                        record_id=str(entry["record_id"]),
+                        revision=int(cast(int, entry["revision"])),
+                    )
+                    for entry in evidence.values()
+                ],
+                {
+                    str(edge["relation_id"]): int(cast(int, edge["revision"]))
+                    for edge in cast(list[JsonObject], graph["edges"])
+                },
+                request.at is not None,
+            ):
+                raise ValueError("knowledge_evidence_changed")
+
+        if request.answer and protected:
+            result["limitations"] = "涉及敏感资料，仅供本人在本地页面核对，未发送给总结模型。"
+        elif request.answer and evidence and self.models is None:
             result["limitations"] = "本地模式仅返回可核对的原文与出处，已暂停模型总结。"
         elif request.answer and evidence and self.models is not None:
             system = (
@@ -192,8 +226,10 @@ class KnowledgeRetrieval:
                 },
                 ensure_ascii=False,
             )
+            await validate()
             async with asyncio.timeout(120):
-                raw = await self.models.complete("memory_summary", system, user)
+                with guard_model_send(validate):
+                    raw = await self.models.complete("memory_summary", system, user)
             text = raw.strip()
             if text.startswith("```json") and text.endswith("```"):
                 text = text[7:-3].strip()
@@ -215,25 +251,10 @@ class KnowledgeRetrieval:
         notices = [str(result["limitations"])] if result["limitations"] else []
         if answer_graph["truncated"]:
             notices.append("检索范围或上下文已达上限，部分资料尚未纳入本次结果。")
-        if degraded:
+        if degraded and not private_query:
             notices.append("图索引暂不可用，本次使用可用的关键词与原文检索。")
         if any(edge.get("change_proposed") for edge in cast(list[JsonObject], graph["edges"])):
             notices.append("存在新资料提出的关系变更，需要核对已确认的旧关系。")
         result["limitations"] = " ".join(notices)
-        if not await self.graph.validate_snapshot(
-            owner,
-            epoch,
-            [
-                Citation(
-                    record_id=str(entry["record_id"]), revision=int(cast(int, entry["revision"]))
-                )
-                for entry in evidence.values()
-            ],
-            {
-                str(edge["relation_id"]): int(cast(int, edge["revision"]))
-                for edge in cast(list[JsonObject], answer_graph["edges"])
-            },
-            request.at is not None,
-        ):
-            raise ValueError("knowledge_evidence_changed")
+        await validate()
         return result

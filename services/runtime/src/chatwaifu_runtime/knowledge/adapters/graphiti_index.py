@@ -26,6 +26,8 @@ from chatwaifu_runtime.knowledge.contracts import (
     Record,
     Relation,
 )
+from chatwaifu_runtime.knowledge.disclosure import restricted
+from chatwaifu_runtime.memory.extractor import contains_sensitive_text
 
 os.environ["GRAPHITI_TELEMETRY_ENABLED"] = "false"
 
@@ -345,6 +347,8 @@ class GraphitiIndex:
         await self.graph.close()
 
     async def index(self, owner: str, record: Record) -> Projection:
+        if restricted(record):
+            raise ValueError("sensitive_source")
         fingerprint = await self.verify_vector_space()
         with self.embedder.scope(group_id(owner, record.room_id), fingerprint):
             projection = await self._index(owner, record)
@@ -386,7 +390,11 @@ class GraphitiIndex:
         )
         prior_ids: list[str] = []
         for previous_episode in previous:
-            if previous_episode.uuid == uid or self._source_allowed is None:
+            if (
+                previous_episode.uuid == uid
+                or self._source_allowed is None
+                or contains_sensitive_text(previous_episode.content)
+            ):
                 continue
             try:
                 prior = episode_reference(owner, record.room_id, previous_episode)

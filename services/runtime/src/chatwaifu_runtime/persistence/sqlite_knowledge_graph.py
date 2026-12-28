@@ -24,7 +24,9 @@ from chatwaifu_runtime.knowledge.contracts import (
     RelationCorrection,
     ReviewRequest,
 )
+from chatwaifu_runtime.knowledge.disclosure import restricted
 from chatwaifu_runtime.knowledge.indexer import INVALID_PROJECTION_CODES, PROVIDER_BACKOFF_CODES
+from chatwaifu_runtime.memory.extractor import contains_sensitive_text
 from chatwaifu_runtime.persistence.database import Database
 from chatwaifu_runtime.persistence.sqlite_knowledge import (
     KnowledgeConflict,
@@ -132,6 +134,13 @@ class SQLiteKnowledgeGraph:
                     )
                 if row["action"] == "index":
                     record = Record.model_validate_json(str(row["payload"]))
+                    if restricted(record):
+                        await c.execute(
+                            "UPDATE knowledge_jobs SET state='held',error_code='sensitive_source' "
+                            "WHERE job_id=?",
+                            (row["job_id"],),
+                        )
+                        continue
                     if not await self.sources.eligible_in(
                         c, owner, Citation(record_id=record.record_id, revision=record.revision)
                     ):
@@ -932,12 +941,20 @@ class SQLiteKnowledgeGraph:
                         )
                         if node:
                             endpoints.append(Node.model_validate(dict(node)))
-                    if len(endpoints) != 2:
+                    if (
+                        len(endpoints) != 2
+                        or any(contains_sensitive_text(node.label) for node in endpoints)
+                        or contains_sensitive_text(str(row["description"]))
+                    ):
+                        continue
+                    evidence = [
+                        await self.sources.get(owner, ref.record_id, ref.revision) for ref in refs
+                    ]
+                    if any(item is None or restricted(item) for item in evidence):
                         continue
                     for endpoint in endpoints:
                         nodes[endpoint.node_id] = endpoint
-                    for ref in refs:
-                        record = await self.sources.get(owner, ref.record_id, ref.revision)
+                    for ref, record in zip(refs, evidence, strict=True):
                         assert record is not None
                         records[(ref.record_id, ref.revision)] = record
                     fields = {k: v for k, v in dict(row).items() if k in Relation.model_fields}

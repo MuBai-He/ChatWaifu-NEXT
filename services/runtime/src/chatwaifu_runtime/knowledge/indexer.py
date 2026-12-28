@@ -9,8 +9,12 @@ from typing import Protocol
 from chatwaifu_protocol.base import JsonObject
 
 from chatwaifu_runtime.knowledge.contracts import Projection, Record
-from chatwaifu_runtime.providers.admission import work_class
-from chatwaifu_runtime.providers.failures import ModelRouteFailure, model_failure_code
+from chatwaifu_runtime.providers.admission import guard_model_send, work_class
+from chatwaifu_runtime.providers.failures import (
+    ModelInputChanged,
+    ModelRouteFailure,
+    model_failure_code,
+)
 from chatwaifu_runtime.providers.metering import ModelTrace, model_scope
 
 PROVIDER_BACKOFF_CODES = (
@@ -22,6 +26,7 @@ PROVIDER_BACKOFF_CODES = (
     "provider_quota_exhausted",
     "provider_timeout",
     "provider_route_paused",
+    "provider_invalid_output",
     "provider_error",
     "knowledge_embedding_changed_rebuild_required",
     "embedding_route_changed",
@@ -100,6 +105,10 @@ class KnowledgeIndexer:
 
         lease_lost = False
 
+        async def check_lease() -> None:
+            if not await self.jobs.renew(job):
+                raise ModelInputChanged("graph_lease_changed")
+
         async def process() -> None:
             work_class.set("historical" if job.get("historical") else "background")
             if job["action"] == "remove":
@@ -108,7 +117,8 @@ class KnowledgeIndexer:
                 if not await self.jobs.complete_removal(job):
                     await self.jobs.fail(job, cancelled=True)
             else:
-                projection = await self.index.index(owner, record)
+                with guard_model_send(check_lease):
+                    projection = await self.index.index(owner, record)
                 if not await self.jobs.publish(job, projection):
                     await self.index.remove(owner, record)
                     # A stale secondary citation must not cause an immediate paid retry loop.
@@ -140,6 +150,9 @@ class KnowledgeIndexer:
         heartbeat = asyncio.create_task(renew())
         try:
             await episode
+            return True
+        except ModelInputChanged:
+            await self.jobs.fail(job, cancelled=True)
             return True
         except asyncio.CancelledError:
             # External shutdown still propagates, including a race with policy revocation.

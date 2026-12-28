@@ -535,6 +535,11 @@ export function KnowledgePage({
                 索引失败 <strong>{status.index.failed}</strong>
               </span>
             )}
+            {!!status?.index.held && (
+              <span>
+                仅本地保留 <strong>{status.index.held}</strong>
+              </span>
+            )}
             {!!status?.index.failed && !status.local_only && (
               <button
                 disabled={busy || !client}

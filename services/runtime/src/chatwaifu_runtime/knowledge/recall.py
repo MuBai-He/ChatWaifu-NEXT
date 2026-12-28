@@ -7,6 +7,7 @@ import unicodedata
 from chatwaifu_protocol.harness import EvidenceRef, KnowledgeExcerpt
 
 from chatwaifu_runtime.knowledge.contracts import Record
+from chatwaifu_runtime.knowledge.disclosure import restricted
 from chatwaifu_runtime.memory.extractor import contains_sensitive_text
 
 _TERMS = re.compile(r"[a-z0-9_]+|[\u3400-\u9fff]+")
@@ -41,8 +42,7 @@ def rank_confirmed(query: str, rows: list[Record]) -> list[Record]:
             or not row.confirmed
             or row.kind == "source"
             or row.origin.get("source_type") == "formal_memory"
-            or contains_sensitive_text(row.title)
-            or contains_sensitive_text(row.text)
+            or restricted(row)
         ):
             continue
         title = _text(row.title)

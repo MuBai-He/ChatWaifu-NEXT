@@ -13,6 +13,7 @@ from chatwaifu_runtime.conversation.models import (
     ConversationSourceContext,
 )
 from chatwaifu_runtime.knowledge.contracts import Citation, Record
+from chatwaifu_runtime.knowledge.disclosure import restricted
 from chatwaifu_runtime.knowledge.service import KnowledgeService
 
 _LOOKUP = re.compile(
@@ -134,7 +135,7 @@ class WeixinKnowledge:
         key_terms = tuple(sorted(terms, key=lambda word: (-len(word), word))[:30])
         candidates = await self.citations.weixin_archive_candidates(owner, key_terms)
         ranked = sorted(
-            ((_relevance(item, terms), item) for item in candidates),
+            ((_relevance(item, terms), item) for item in candidates if not restricted(item)),
             key=lambda value: (value[0], value[1].occurred_at, value[1].updated_at),
             reverse=True,
         )
@@ -232,7 +233,7 @@ class WeixinKnowledge:
         result: list[Record] = []
         for ref in references:
             item = await self.knowledge.read_current(owner, ref)
-            if item is not None:
+            if item is not None and not restricted(item):
                 result.append(item)
         return result
 

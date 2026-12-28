@@ -161,6 +161,47 @@ def test_local_only_keeps_phone_archive_searchable_without_model_calls(
         assert calls == []
 
 
+def test_sensitive_archive_stays_readable_without_tool_summary_or_graph_export(
+    sync: SyncFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chatwaifu_runtime.knowledge.indexer import GraphIndex, KnowledgeIndexer
+    from chatwaifu_runtime.knowledge.skill import KnowledgeSearchSkill
+    from chatwaifu_runtime.runtime_skills.errors import SkillExecutionError
+
+    c, session, _, push = sync
+    assert c.portal
+    runtime = cast(RuntimeContainer, cast(FastAPI, c.app).state.container)
+    runtime.knowledge.enabled = True
+    marker = "海风小屋的密码是合成标记"
+    assert push(mutation("source:protected", text=marker)).status_code == 200
+    calls: list[str] = []
+
+    class Index:
+        async def index(self, *args: object) -> None:
+            calls.append("index")
+
+    async def complete(role: str, system: str, user: str) -> str:
+        calls.append(role)
+        return '{"claims":[]}'
+
+    monkeypatch.setattr(runtime.model_configurations, "complete", complete)
+    response = c.post("/v1/knowledge/query", json={"session_id": session, "question": "海风小屋"})
+    assert response.status_code == 200 and marker in response.text
+    assert not response.json()["claims"] and "本地" in response.json()["limitations"]
+    skill = KnowledgeSearchSkill(runtime.knowledge)
+    for arguments in ({"question": "海风小屋"}, {"reference": "source:protected", "revision": 1}):
+        with pytest.raises(SkillExecutionError, match="本地"):
+            c.portal.call(skill.__call__, session, cast(JsonObject, arguments))
+    indexer = KnowledgeIndexer(runtime.knowledge_graph, cast(GraphIndex, Index()))
+    assert not c.portal.call(indexer.run_once)
+    assert not calls
+    state = c.portal.call(
+        runtime.database.fetchone,
+        "SELECT state,attempts FROM knowledge_jobs WHERE record_id='source:protected'",
+    )
+    assert state is not None and tuple(state) == ("held", 0)
+
+
 def test_local_only_fences_saved_background_routes(
     runtime_settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
