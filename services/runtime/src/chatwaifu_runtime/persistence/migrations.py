@@ -1669,6 +1669,21 @@ MIGRATIONS = (
             reason TEXT NOT NULL,
             retry_at INTEGER
         );
+        CREATE INDEX knowledge_sources_by_room_time
+            ON knowledge_records(owner,room_id,json_extract(payload,'$.occurred_at') DESC,record_id)
+            WHERE kind='source' AND deleted=0;
+        CREATE INDEX harness_pending_by_time
+            ON harness_observations(owner,room_id,json_extract(payload,'$.ingestion_mode'),
+                                    json_extract(payload,'$.occurred_at'))
+            WHERE state='pending';
+        UPDATE harness_observations AS o
+           SET state='superseded',lease_until=0,
+               payload=json_set(payload,'$.state','superseded',
+                                        '$.error_code','completed_by_device')
+         WHERE state='pending' AND EXISTS (
+            SELECT 1 FROM harness_processed_sources p
+            WHERE p.owner=o.owner AND p.reference=o.reference AND p.revision=o.revision
+        );
         """,
     ),
 )

@@ -11,6 +11,7 @@ from chatwaifu_runtime.information.service import (
     InformationUnavailable,
     InvalidInformationOutput,
     PersonalInformationService,
+    SensitiveInformation,
 )
 from chatwaifu_runtime.personal_assistant.repository import AssistantAccessError
 from chatwaifu_runtime.providers.failures import ModelInputTooLarge
@@ -39,6 +40,8 @@ async def analyze_information(
         raise HTTPException(403, "owner_session_required") from None
     except ModelInputTooLarge:
         raise HTTPException(413, "information_input_too_large") from None
+    except SensitiveInformation:
+        raise HTTPException(422, "information_review_required") from None
     except InformationRateLimited as error:
         raise HTTPException(
             503,

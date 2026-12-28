@@ -28,6 +28,7 @@ _TOPIC_CHOICE = re.compile(
 )
 _SENSITIVE_PATTERNS = (
     re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
+    re.compile(r"病历|诊断|(?<![a-z0-9])sk-[a-z0-9]|(?<!\d)\d{15,19}(?!\d)", re.IGNORECASE),
     re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)"),
     re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}"),
     re.compile(

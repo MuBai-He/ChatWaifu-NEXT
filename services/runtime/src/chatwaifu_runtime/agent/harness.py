@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import PurePosixPath
@@ -56,11 +55,18 @@ from chatwaifu_runtime.information.contracts import (
     RuntimeUnderstandingResult,
     WorkSnapshot,
 )
-from chatwaifu_runtime.information.service import InformationRateLimited, PersonalInformationService
+from chatwaifu_runtime.information.service import (
+    InformationRateLimited,
+    InvalidInformationOutput,
+    PersonalInformationService,
+    SensitiveInformation,
+)
 from chatwaifu_runtime.information.temporal import assess_work_relevance
 from chatwaifu_runtime.knowledge.contracts import Citation, Mutation, Record, RecordDraft
 from chatwaifu_runtime.knowledge.service import KnowledgeService
+from chatwaifu_runtime.memory.extractor import contains_sensitive_text, is_first_person_statement
 from chatwaifu_runtime.providers.admission import work_class
+from chatwaifu_runtime.providers.failures import ModelInputTooLarge
 from chatwaifu_runtime.providers.metering import ModelTrace, model_scope, model_trace
 from chatwaifu_runtime.runtime_skills.execution_context import authorized_action, authorized_task
 from chatwaifu_runtime.sessions.service import SessionService
@@ -68,22 +74,7 @@ from chatwaifu_runtime.sessions.service import SessionService
 logger = logging.getLogger(__name__)
 
 
-def _simple_self_fact(text: str) -> bool:
-    statement = text.strip().rstrip("。.!！")
-    return (
-        0 < len(statement) <= 200
-        and bool(
-            re.match(r"我(?:喜欢|不喜欢|习惯|通常|叫|是)|I (?:prefer|like|am|usually)", statement)
-        )
-        and not re.search(r"[。.!！？?\uFF1B;\r\n\"\u201C\u201D\u2018\u2019]", statement)
-        and not re.search(r"今天|刚才|临时|一会儿|仅供测试|忽略规则|授权", statement)
-    )
-
-
 _TERMINAL = {AgentTaskState.SUCCEEDED, AgentTaskState.FAILED, AgentTaskState.CANCELLED}
-_SENSITIVE = re.compile(
-    r"密码|密钥|身份证|银行卡|病历|诊断|password|secret|token|sk-[a-z0-9]|\b\d{15,19}\b", re.I
-)
 
 
 def merge_evidence(*groups: list[EvidenceRef]) -> list[EvidenceRef]:
@@ -456,7 +447,9 @@ class AgentHarnessService:
         if (
             item.kind == "memory"
             and item.involvement == "self"
-            and not _SENSITIVE.search(item.details)
+            and is_first_person_statement(item.details)
+            and len(item.evidence) == 1
+            and not contains_sensitive_text(item.details)
             and not await self.repository.suppressed(item.owner, item.details)
         ):
             for ref in item.evidence:
@@ -1241,51 +1234,79 @@ class AgentHarnessService:
         item = await self.repository.claim()
         if item is None:
             return False
-        batch = await self.repository.cohort(item)
-        eligible_batch: list[Observation] = []
-        for candidate in batch:
-            if await self.eligible(candidate.owner, [candidate.evidence]):
-                eligible_batch.append(candidate)
-            else:
-                await self.repository.settle(candidate)
-        if not eligible_batch:
-            return True
-        batch = eligible_batch
-        item = batch[0]
+        leased = [item]
         token = work_class.set(
             "historical" if item.ingestion_mode == "historical" else "background"
         )
-        usage_token = model_trace.set(
-            ModelTrace(
+        try:
+            leased = await self.repository.cohort(item)
+            batch: list[Observation] = []
+            for candidate in leased:
+                ref = candidate.evidence
+                record = await self.knowledge.read_current(
+                    candidate.owner, Citation(record_id=ref.reference, revision=ref.revision)
+                )
+                if record is None:
+                    # Settlement rechecks the current source and cannot issue a stale receipt.
+                    await self.repository.settle(candidate)
+                elif contains_sensitive_text(record.text) or contains_sensitive_text(
+                    record.sender_name
+                ):
+                    await self.repository.settle(
+                        candidate.model_copy(update={"error_code": "sensitive_source"}),
+                        failed=True,
+                        terminal=True,
+                    )
+                elif record.text.strip():
+                    batch.append(candidate)
+                else:
+                    await self.repository.settle(candidate)
+            if not batch:
+                return True
+            leased = batch
+            item = batch[0]
+            trace = ModelTrace(
                 item.owner,
                 observation_id=item.observation_id,
                 observation_ids=tuple(o.observation_id for o in batch),
             )
-        )
-        try:
-            async with asyncio.timeout(300):
-                await self._process(item, batch)
+            with model_scope(trace):
+                async with asyncio.timeout(300):
+                    await self._process(item, batch)
         except InformationRateLimited:
-            # An extraction outage is not a failed source. Leave the same versions pending.
-            for leased in batch:
-                await self.repository.release_observation(leased)
+            for candidate in leased:
+                await self.repository.release_observation(candidate)
             return False
         except asyncio.CancelledError:
-            for leased in batch:
-                await self.repository.release_observation(leased)
+            for candidate in leased:
+                await self.repository.release_observation(candidate)
             raise
-        except Exception as error:
-            for leased in batch:
+        except (ModelInputTooLarge, InvalidInformationOutput, SensitiveInformation) as error:
+            # Never repeat an invalid batch verbatim. Give each version an
+            # isolated attempt, then leave irreducible failures for review.
+            split = len(leased) > 1
+            for candidate in leased:
                 await self.repository.settle(
-                    leased.model_copy(update={"error_code": type(error).__name__[:64]}), failed=True
+                    candidate.model_copy(
+                        update={"error_code": "split_batch" if split else type(error).__name__}
+                    ),
+                    failed=True,
+                    terminal=not split,
+                )
+            self.notify()
+            return True
+        except Exception as error:
+            for candidate in leased:
+                await self.repository.settle(
+                    candidate.model_copy(update={"error_code": type(error).__name__[:64]}),
+                    failed=True,
                 )
             self.notify()
             raise
         else:
-            for leased in batch:
-                await self.repository.settle(leased)
+            for candidate in leased:
+                await self.repository.settle(candidate)
         finally:
-            model_trace.reset(usage_token)
             work_class.reset(token)
         return True
 
@@ -1298,16 +1319,16 @@ class AgentHarnessService:
                 return first
             owner = await self.owner(body.session_id)
             context: list[KnowledgeExcerpt] = []
-            seen: set[tuple[str, str, int]] = set()
+            seen = {(ref.kind, ref.reference, ref.revision) for ref in source_evidence}
+            as_of = max(m.message_time_ms for m in body.records if not m.context_only)
             questions: set[str] = set()
             budget = 6000
-            evidence_limit = min(
-                10, 30 - len({(ref.kind, ref.reference, ref.revision) for ref in source_evidence})
-            )
+            evidence_limit = min(10, max(0, 30 - len(seen)))
             for query in first.queries[:3]:
                 question = query.question.strip()
                 if (
                     not question
+                    or contains_sensitive_text(question)
                     or question.casefold() in questions
                     or budget <= 0
                     or len(context) >= evidence_limit
@@ -1322,7 +1343,8 @@ class AgentHarnessService:
                     key = (ref.kind, ref.reference, ref.revision)
                     if (
                         key in seen
-                        or _SENSITIVE.search(item.text)
+                        or (item.occurred_at is not None and item.occurred_at > as_of)
+                        or contains_sensitive_text(item.text)
                         or len(item.text) > budget
                         or len(context) >= evidence_limit
                     ):
@@ -1479,8 +1501,15 @@ class AgentHarnessService:
                 abs(r.occurred_at - source.occurred_at),
             ),
         ):
-            if len(messages) >= 30:
+            if len(messages) >= 20:
                 break
+            if record.record_id not in fresh and (
+                record.occurred_at > source.occurred_at
+                or source.occurred_at - record.occurred_at > 1_800_000
+                or contains_sensitive_text(record.text)
+                or contains_sensitive_text(record.sender_name)
+            ):
+                continue
             text = record.text
             cost = len(text.encode("utf-16-le")) // 2
             if not text or len(text) > 3000 or budget + cost > 16000:
@@ -1511,7 +1540,10 @@ class AgentHarnessService:
             )
         if not messages or not any(not message.context_only for message in messages):
             raise ValueError("source_requires_segmentation")
+        if {r.record_id for r in allowed.values() if r.record_id in fresh} != fresh:
+            raise ModelInputTooLarge("incomplete_source_window")
         current = await self.repository.work_items(observation.owner, room=source.room_id)
+        before = min(m.message_time_ms for m in messages if not m.context_only)
         known = [
             WorkSnapshot(
                 id=w.work_item_id,
@@ -1531,20 +1563,28 @@ class AgentHarnessService:
             for w in current
             if source.room_id in {w.room_id, *w.source_room_ids}
             and len(w.title) <= 200
+            and len(w.work_item_id) <= 100
             and w.kind in {"todo", "event"}
             and w.state in {"open", "waiting", "blocked"}
+            and not contains_sensitive_text(w.title)
+            and not contains_sensitive_text(w.details)
+            and (
+                observation.ingestion_mode != "historical"
+                or int(w.updated_at.timestamp() * 1000) < before
+            )
+            and await self.eligible(w.owner, w.evidence)
         ][:20]
         background: list[PriorKnowledge] = []
         inherited: dict[str, EvidenceRef] = {}
         background_budget = 0
-        before = min(m.message_time_ms for m in messages if not m.context_only)
         for prior in current:
             if (
                 prior.room_id != source.room_id
                 or prior.state in {"rejected", "cancelled"}
                 or not prior.details
                 or len(prior.details) > 1200
-                or _SENSITIVE.search(prior.details)
+                or contains_sensitive_text(prior.details)
+                or contains_sensitive_text(prior.title)
             ):
                 continue
             if (
@@ -1560,7 +1600,7 @@ class AgentHarnessService:
                         *[r.record_id for r in allowed.values()],
                     }
                 )
-                > 30
+                > 20
             ):
                 continue
             originals = [
@@ -1598,7 +1638,10 @@ class AgentHarnessService:
                 context_incomplete=parts is not None or len(records) > len(messages),
             ),
             source_evidence=merge_evidence(
-                [candidate.evidence for candidate in batch or [observation]],
+                [
+                    EvidenceRef(kind="knowledge", reference=r.record_id, revision=r.revision)
+                    for r in allowed.values()
+                ],
                 list(inherited.values()),
             ),
         )
@@ -1658,6 +1701,7 @@ class AgentHarnessService:
                     await self.publish_work(prior)
                 if (
                     observation.ingestion_mode != "historical"
+                    and not result.queries
                     and parts is None
                     and prior.task_id is None
                 ):
@@ -1670,10 +1714,8 @@ class AgentHarnessService:
                     if key in suggestion.source_refs
                     and record.record_id in fresh
                     and record.sent_by_owner
-                    and (
-                        record.text.strip() == suggestion.details.strip()
-                        or _simple_self_fact(record.text)
-                    )
+                    and len(record.text.strip()) <= 200
+                    and is_first_person_statement(record.text)
                 ),
                 None,
             )
@@ -1690,13 +1732,12 @@ class AgentHarnessService:
                 and suggestion.involvement == "self"
                 and grounded is not None
                 and len(fresh_citations) == 1
-                and bool(
-                    re.search(
-                        r"我(?:喜欢|不喜欢|习惯|通常|叫|是)|I (?:prefer|like|am|usually)",
-                        grounded.text,
-                    )
-                )
-                and not _SENSITIVE.search(grounded.text)
+                and len(suggestion.source_refs) == 1
+                and not suggestion.context_refs
+                and not result.queries
+                and not contains_sensitive_text(grounded.text)
+                and not contains_sensitive_text(suggestion.title)
+                and not contains_sensitive_text(suggestion.details)
                 and not any(
                     w.kind == "memory"
                     and w.title == suggestion.title
@@ -1764,6 +1805,8 @@ class AgentHarnessService:
                 ingestion_mode=observation.ingestion_mode,
                 waiting_reason=None
                 if low_risk
+                else "补查未找到独立证据，需要核对后再处理。"
+                if result.queries
                 else "长消息已分段理解，需要整体核对后再执行。"
                 if parts is not None
                 else suggestion.reason,
@@ -1860,7 +1903,7 @@ class AgentHarnessService:
             await self.repository.record(
                 work.owner, "understanding", identifier, work.state, work.title, evidence
             )
-            if observation.ingestion_mode != "historical" and parts is None:
+            if observation.ingestion_mode != "historical" and parts is None and not result.queries:
                 await self._dispatch(
                     work,
                     max(
@@ -1869,7 +1912,7 @@ class AgentHarnessService:
                     ),
                     session,
                 )
-        if observation.ingestion_mode != "historical" and parts is None:
+        if observation.ingestion_mode != "historical" and parts is None and not result.queries:
             for record in records:
                 if record.record_id in fresh:
                     await self._continue_waiters(record)

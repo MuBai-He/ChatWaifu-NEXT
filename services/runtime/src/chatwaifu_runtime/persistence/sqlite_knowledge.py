@@ -169,10 +169,11 @@ class SQLiteKnowledgeRepository:
         rows = await self.db.fetchall(
             (
                 "SELECT payload FROM knowledge_records WHERE owner=? AND "
-                "room_id=? AND kind='source' AND deleted=0 ORDER BY "
-                "abs(json_extract(payload,'$.occurred_at')-?) LIMIT 30"
+                "room_id=? AND kind='source' AND deleted=0 AND "
+                "json_extract(payload,'$.occurred_at') BETWEEN ? AND ? "
+                "ORDER BY json_extract(payload,'$.occurred_at') DESC,record_id LIMIT 30"
             ),
-            (owner, room_id, at),
+            (owner, room_id, at - 1_800_000, at),
         )
         result: list[Record] = []
         for row in rows:

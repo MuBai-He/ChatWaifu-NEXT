@@ -281,6 +281,96 @@ def test_runtime_extracts_grounded_memory_once_and_keeps_native_receipts(
     assert any(e.evidence.reference == record.record_id for e in packet.knowledge_evidence)
 
 
+def test_lookup_must_add_independent_evidence_before_automatic_acceptance(
+    harness: tuple[TestClient, RuntimeContainer, str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c, runtime, session, device = harness
+    assert c.portal
+    runtime.knowledge.enabled = True
+    activate(c, session, device)
+    analyze = runtime.model_configurations.complete
+    requests: list[dict[str, Any]] = []
+
+    async def incomplete(role: Any, system: str, user: str) -> str:
+        requests.append(json.loads(user))
+        data = json.loads(await analyze(role, system, user))
+        if len(requests) == 1:
+            data["queries"] = [{"question": "喝茶"}]
+        return json.dumps(data)
+
+    monkeypatch.setattr(runtime.model_configurations, "complete", incomplete)
+    assert c.portal.call(runtime.harness.run_once)
+    assert len(requests) == 1
+    saved = c.portal.call(runtime.harness.repository.work_items, "local")
+    assert len(saved) == 1 and saved[0].acceptance == "pending"
+    assert saved[0].state == "proposed" and not saved[0].task_id
+    assert not c.portal.call(
+        runtime.knowledge.repository.get, "local", "harness:" + saved[0].work_item_id
+    )
+
+
+def test_history_limits_fresh_evidence_and_never_imports_future_or_sensitive_context(
+    harness: tuple[TestClient, RuntimeContainer, str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c, runtime, session, device = harness
+    assert c.portal
+    start = int(time.time() * 1000) - 10 * 86400000
+    for i in range(22):
+        item = source(f"source:past{i}", "我的密码是合成标记" if i == 0 else f"历史记录{i}")
+        item["record"]["occurred_at"] = start + i * 1000
+        assert push(c, session, device, item).status_code == 200
+    activate(c, session, device)
+    requests: list[dict[str, Any]] = []
+
+    async def collect(role: str, system: str, user: str) -> str:
+        requests.append(json.loads(user))
+        return '{"items":[]}'
+
+    monkeypatch.setattr(runtime.model_configurations, "complete", collect)
+    for _ in range(8):
+        if not c.portal.call(runtime.harness.run_once):
+            break
+    new = []
+    for request in requests:
+        rows = request["records"]
+        recent = [row for row in rows if not row["context_only"]]
+        assert len(recent) <= 20
+        assert max(row["message_time_ms"] for row in rows) == max(
+            row["message_time_ms"] for row in recent
+        )
+        assert (
+            max(row["message_time_ms"] for row in rows)
+            - min(row["message_time_ms"] for row in rows)
+            <= 1800000
+        )
+        new.extend(row["ref"] for row in recent)
+    assert len(new) == len(set(new)) == 22
+    assert "合成标记" not in json.dumps(requests, ensure_ascii=False)
+    held = c.portal.call(runtime.harness.repository.failed_observations, "local")
+    assert len(held) == 1 and held[0].error_code == "sensitive_source"
+
+
+def test_expired_observation_cannot_ack_a_new_lease(
+    harness: tuple[TestClient, RuntimeContainer, str, str],
+) -> None:
+    c, runtime, session, device = harness
+    assert c.portal
+    activate(c, session, device)
+    repository = runtime.harness.repository
+    old = c.portal.call(repository.claim)
+    assert old
+    c.portal.call(runtime.database.execute, "UPDATE harness_observations SET lease_until=0", ())
+    current = c.portal.call(repository.claim)
+    assert current and current.observation_id == old.observation_id
+    c.portal.call(repository.settle, old)
+    assert not c.portal.call(runtime.database.fetchall, "SELECT 1 FROM harness_processing_receipts")
+    c.portal.call(repository.settle, current)
+    assert (
+        len(c.portal.call(runtime.database.fetchall, "SELECT 1 FROM harness_processing_receipts"))
+        == 1
+    )
+
+
 def test_simple_self_fact_uses_original_quote_instead_of_model_paraphrase(
     harness: tuple[TestClient, RuntimeContainer, str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

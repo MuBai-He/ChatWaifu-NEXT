@@ -26,6 +26,7 @@ from chatwaifu_runtime.information.contracts import (
     RuntimeUnderstandingResult,
 )
 from chatwaifu_runtime.information.temporal import TEMPORAL_PROMPT, assess_work_relevance
+from chatwaifu_runtime.memory.extractor import contains_sensitive_text
 from chatwaifu_runtime.personal_assistant.repository import AssistantAccessError
 from chatwaifu_runtime.providers.failures import ModelInputTooLarge, ModelRouteFailure, RoutePause
 from chatwaifu_runtime.providers.metering import ModelTrace, model_scope, model_trace
@@ -68,6 +69,34 @@ class InformationRateLimited(InformationUnavailable):
 
 class InvalidInformationOutput(ValueError):
     pass
+
+
+class SensitiveInformation(ValueError):
+    """Source or background must stay on the local review surface."""
+
+
+def _requires_private_review(
+    body: AnalyzeInformationRequest, context: list[KnowledgeExcerpt] | None
+) -> bool:
+    # Scan user-facing values before serializing. Opaque IDs and timestamp
+    # metadata are not telephone numbers or other personal identifiers.
+    return (
+        any(
+            contains_sensitive_text(value)
+            for row in body.records
+            for value in (row.text, row.previous_segment_context, row.sender_name, row.conversation)
+        )
+        or any(
+            contains_sensitive_text(row.text) or contains_sensitive_text(row.conversation)
+            for row in body.prior_context
+        )
+        or any(contains_sensitive_text(row.summary) for row in body.prior_knowledge)
+        or any(
+            contains_sensitive_text(row.title) or contains_sensitive_text(row.details)
+            for row in body.known_items
+        )
+        or any(contains_sensitive_text(row.text) for row in context or ())
+    )
 
 
 SYSTEM_PROMPT = (
@@ -298,6 +327,8 @@ class PersonalInformationService:
         context: list[KnowledgeExcerpt] | None = None,
         allow_queries: bool = True,
     ) -> OutputT:
+        if _requires_private_review(body, context):
+            raise SensitiveInformation("sensitive_source")
         payload = body.model_dump(mode="json", exclude={"session_id", "request_id"})
         zone = ZoneInfo(body.timezone)
         evaluated_at = datetime.now(UTC)
@@ -364,6 +395,8 @@ class PersonalInformationService:
                 raise InvalidInformationOutput("information_model_output_invalid")
             try:
                 parsed = output_type.model_validate_json(_json_body(result))
+                if "items" not in parsed.model_fields_set:
+                    raise ValueError("missing_items")
                 if isinstance(parsed, RuntimeUnderstandingResult):
                     if parsed.queries and not parsed.items:
                         raise ValueError("understanding_queries_require_provisional_item")
