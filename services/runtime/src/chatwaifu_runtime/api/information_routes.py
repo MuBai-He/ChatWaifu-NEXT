@@ -7,6 +7,7 @@ from chatwaifu_runtime.information.contracts import (
     AnalyzeInformationResponse,
 )
 from chatwaifu_runtime.information.service import (
+    InformationRateLimited,
     InformationUnavailable,
     InvalidInformationOutput,
     PersonalInformationService,
@@ -35,6 +36,12 @@ async def analyze_information(
         return await _service(request).analyze(body)
     except AssistantAccessError:
         raise HTTPException(403, "owner_session_required") from None
+    except InformationRateLimited as error:
+        raise HTTPException(
+            503,
+            str(error),
+            headers={"Retry-After": str(error.retry_seconds), "Cache-Control": "no-store"},
+        ) from None
     except InformationUnavailable as error:
         raise HTTPException(503, str(error)) from None
     except InvalidInformationOutput:

@@ -1641,4 +1641,13 @@ MIGRATIONS = (
             DEFAULT 0 CHECK(live_egress_consent IN (0, 1));
         """,
     ),
+    (
+        53,
+        """
+        CREATE TABLE weixin_knowledge_replies (
+            generation_id TEXT PRIMARY KEY REFERENCES generations(generation_id) ON DELETE CASCADE,
+            citations_json TEXT NOT NULL
+        );
+        """,
+    ),
 )

@@ -182,7 +182,7 @@ async def test_streaming_output_limit_reaches_actual_http_request() -> None:
 
 
 @pytest.mark.asyncio
-async def test_summary_route_uses_its_own_budget_and_rejects_unsent_overflow(
+async def test_background_routes_keep_their_own_wire_budget_and_reject_unsent_overflow(
     runtime_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     database = Database(tmp_path / "summary.sqlite", runtime_settings.storage)
@@ -217,6 +217,18 @@ async def test_summary_route_uses_its_own_budget_and_rejects_unsent_overflow(
         with pytest.raises(ValueError, match="mandatory input exceeds"):
             await models.complete("memory_summary", "summarize", "长资料。" * 5000, config=config)
         assert len(payloads) == 1
+        extraction = config.model_copy(
+            update={
+                "role": "memory_extraction",
+                "base_url": "https://api.openai.com/v1",
+                "model": "gpt-6-luna",
+            }
+        )
+        await models.complete("memory_extraction", "extract", "material", config=extraction)
+        assert payloads[1]["max_completion_tokens"] == 2048
+        assert payloads[1]["reasoning_effort"] == "low"
+        assert payloads[1]["store"] is False
+        assert "temperature" not in payloads[1] and "max_tokens" not in payloads[1]
     finally:
         await database.close()
 

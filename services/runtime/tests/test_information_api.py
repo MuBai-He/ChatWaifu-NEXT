@@ -490,6 +490,60 @@ def test_provider_failure_never_echoes_credentials_or_source(
     assert "private-message-body" not in response.text
 
 
+def test_extraction_rate_limit_is_redacted_and_recovers_without_a_probe(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    import httpx2
+    from chatwaifu_runtime.information import service
+
+    models = cast(RuntimeContainer, cast(FastAPI, client.app).state.container).model_configurations
+    get = models.get
+    route = get("memory_extraction").model_copy(
+        update={
+            "enabled": True,
+            "provider": "openai_compatible",
+            "base_url": "https://example.test",
+        }
+    )
+
+    def get_config(role: ModelRole) -> ModelRoleConfig:
+        return route if role == "memory_extraction" else get(role)
+
+    monkeypatch.setattr(models, "get", get_config)
+    now, calls = 0, 0
+    monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=lambda: now))
+
+    async def post(*args: object, **kwargs: object) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        request = httpx2.Request("POST", "https://example.test")
+        if calls == 1:
+            return httpx2.Response(
+                429, headers={"Retry-After": "420"}, text="private detail", request=request
+            )
+        return httpx2.Response(
+            200, json={"choices": [{"message": {"content": '{"items":[]}'}}]}, request=request
+        )
+
+    monkeypatch.setattr(httpx2.AsyncClient, "post", post)
+    body = request_body(client.post("/v1/sessions", json={}).json()["session_id"])
+    for now in (0, 419):
+        reply = client.post("/v1/personal-information/analyze", json=body)
+        assert reply.status_code == 503
+        assert reply.json() == {"detail": "information_model_rate_limited"}
+        assert reply.headers["retry-after"] == str(420 - now)
+        status = client.get("/v1/personal-information/status").json()
+        assert status["model_retry_after_seconds"] == 420 - now
+        assert calls == 1
+    now = 420
+    assert client.post("/v1/personal-information/analyze", json=body).json()["processed_refs"] == [
+        REF
+    ]
+    assert calls == 2
+
+
 def test_context_evidence_is_citable_but_does_not_advance_old_progress(
     information_client: InformationClient,
 ) -> None:

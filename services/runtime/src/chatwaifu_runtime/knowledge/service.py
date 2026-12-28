@@ -12,6 +12,10 @@ from chatwaifu_runtime.knowledge.retrieval import KnowledgeRetrieval
 
 
 class KnowledgeRepository(Protocol):
+    async def store_pdf_pages(
+        self, owner: str, original: Citation, name: str, digest: str, pages: list[tuple[int, str]]
+    ) -> int: ...
+
     async def private_owner(self, session_id: str) -> str: ...
     async def push(self, owner: str, body: PushRequest) -> JsonObject: ...
     async def pull(self, owner: str, device: str, after: int, limit: int = 100) -> JsonObject: ...
@@ -60,8 +64,9 @@ class KnowledgeRepository(Protocol):
 
 
 class KnowledgeService:
-    def __init__(self, repository: KnowledgeRepository) -> None:
+    def __init__(self, repository: KnowledgeRepository, *, local_only: bool = False) -> None:
         self.repository = repository
+        self.local_only = local_only
         self.retrieval: KnowledgeRetrieval | None = None
         self.index: GraphIndex | None = None
         self.enabled = False
@@ -70,6 +75,12 @@ class KnowledgeService:
 
     async def owner(self, session_id: UUID | str) -> str:
         return await self.repository.private_owner(str(session_id))
+
+    async def read_current(self, owner: str, citation: Citation) -> Record | None:
+        record = await self.repository.get(owner, citation.record_id, citation.revision)
+        if record is None or not await self.repository.eligible(owner, citation):
+            return None
+        return record
 
     async def push(self, body: PushRequest) -> JsonObject:
         result = await self.repository.push(await self.owner(body.session_id), body)

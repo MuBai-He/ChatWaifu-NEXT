@@ -113,6 +113,7 @@ from chatwaifu_runtime.knowledge.memory_graph import KnowledgeMemoryGraph
 from chatwaifu_runtime.knowledge.retrieval import KnowledgeRetrieval
 from chatwaifu_runtime.knowledge.service import KnowledgeService
 from chatwaifu_runtime.knowledge.skill import KnowledgeSearchSkill
+from chatwaifu_runtime.knowledge.weixin import WeixinKnowledge
 from chatwaifu_runtime.memory.service import MemoryService
 from chatwaifu_runtime.memory.spoken_observer import SpokenMemoryObserver
 from chatwaifu_runtime.persistence.database import Database
@@ -244,10 +245,16 @@ class RuntimeContainer:
         self.companion_settings = CompanionSettingsService(self.database)
         self.model_configurations = ModelConfigurationService(self.database, settings)
         knowledge_repository = SQLiteKnowledgeRepository(self.database)
-        self.knowledge = KnowledgeService(knowledge_repository)
+        self.knowledge = KnowledgeService(
+            knowledge_repository, local_only=settings.knowledge.local_only
+        )
         self.knowledge_graph = SQLiteKnowledgeGraph(self.database, knowledge_repository)
         self.knowledge.enabled = settings.knowledge.enabled
-        if settings.knowledge.enabled and settings.knowledge.neo4j_password is not None:
+        if (
+            settings.knowledge.enabled
+            and not settings.knowledge.local_only
+            and settings.knowledge.neo4j_password is not None
+        ):
             from chatwaifu_runtime.knowledge.adapters.graphiti_index import GraphitiIndex
 
             self.knowledge.index = GraphitiIndex(
@@ -259,11 +266,13 @@ class RuntimeContainer:
         self.knowledge.retrieval = KnowledgeRetrieval(
             knowledge_repository,
             self.knowledge_graph,
-            self.model_configurations,
+            None if settings.knowledge.local_only else self.model_configurations,
             self.knowledge.index,
         )
         self.information = PersonalInformationService(
-            self.model_configurations, SQLiteAssistantRepository(self.database)
+            self.model_configurations,
+            SQLiteAssistantRepository(self.database),
+            local_only=settings.knowledge.local_only,
         )
         self.tts_configurations = TtsConfigurationService(
             self.database, settings, TTS_PROVIDER_REGISTRATIONS
@@ -549,6 +558,7 @@ class RuntimeContainer:
             sticker_catalog=self.sticker_catalog,
             sticker_library=self.sticker_library,
             photo_observer=self.photo_observer,
+            weixin_knowledge=WeixinKnowledge(self.knowledge, knowledge_repository),
         )
         self.channel_proactive = ChannelProactiveService(
             self.channel_proactive_repository,
@@ -638,7 +648,8 @@ class RuntimeContainer:
         self.agent_tasks.context_fence = self._task_context_current
         self.agent_tasks.context_release = self._release_task_context
         self.information.processing_owned = self._processing_owned
-        self.memory.knowledge_recall = self._knowledge_context
+        if not self.knowledge.local_only:
+            self.memory.knowledge_recall = self._knowledge_context
         self.group_autonomy = GroupAutonomyService(
             SQLiteBehaviorRepository(self.database), self.behavior_decisions, self.characters
         )

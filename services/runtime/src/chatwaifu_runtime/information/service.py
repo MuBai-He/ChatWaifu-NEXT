@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -24,7 +25,7 @@ from chatwaifu_runtime.information.contracts import (
 )
 from chatwaifu_runtime.information.temporal import TEMPORAL_PROMPT, assess_work_relevance
 from chatwaifu_runtime.personal_assistant.repository import AssistantAccessError
-from chatwaifu_runtime.providers.model_config import ModelRoleConfig
+from chatwaifu_runtime.providers.model_config import ExtractionRateLimited, ModelRoleConfig
 
 OutputT = TypeVar("OutputT", InformationModelOutput, RuntimeUnderstandingResult)
 RUNTIME_PROMPT = (
@@ -53,6 +54,12 @@ class ModelPort(Protocol):
 
 class InformationUnavailable(RuntimeError):
     """Fixed error codes never contain provider output, source text or credentials."""
+
+
+class InformationRateLimited(InformationUnavailable):
+    def __init__(self, seconds: int) -> None:
+        super().__init__("information_model_rate_limited")
+        self.retry_seconds = seconds
 
 
 class InvalidInformationOutput(ValueError):
@@ -161,13 +168,23 @@ def _validation_faults(error: ValueError) -> list[dict[str, object]]:
 class PersonalInformationService:
     MAX_CONCURRENCY = 4
 
-    def __init__(self, models: ModelPort, owners: OwnerPort) -> None:
+    def __init__(self, models: ModelPort, owners: OwnerPort, *, local_only: bool = False) -> None:
+        self.local_only = local_only
         self.processing_owned: Callable[[set[str]], Awaitable[bool]] | None = None
         self._models = models
         self._owners = owners
         self._slots = asyncio.Semaphore(self.MAX_CONCURRENCY)
         self._active_rooms: set[str] = set()
         self._active_batches = 0
+        self._limited_route: ModelRoleConfig | None = None
+        self._retry_at = 0.0
+
+    def retry_after_seconds(self) -> int:
+        if self._limited_route is None or self._limited_route != self._models.get(
+            "memory_extraction"
+        ):
+            return 0
+        return max(0, math.ceil(self._retry_at - time.monotonic()))
 
     def status(self) -> dict[str, object]:
         config = self._models.get("memory_extraction")
@@ -176,14 +193,18 @@ class PersonalInformationService:
             "supported_schema_versions": ["1.1", "1.2"],
             "model_owner": "chatwaifu_runtime",
             "model_role": "memory_extraction",
-            "model_ready": config.enabled and config.provider == "openai_compatible",
+            "model_ready": not self.local_only
+            and config.enabled
+            and config.provider == "openai_compatible",
+            "local_only": self.local_only,
+            "model_retry_after_seconds": self.retry_after_seconds(),
             "provider_api_key_required_on_client": False,
             "requires_owner_session": True,
             "requires_confirmation": True,
             "max_concurrent_batches": self.MAX_CONCURRENCY,
             "active_batches": self._active_batches,
             "supports_prior_knowledge": True,
-            "runtime_processing_supported": True,
+            "runtime_processing_supported": not self.local_only,
             "supported_sync_versions": ["1.0", "1.1"],
         }
 
@@ -282,6 +303,9 @@ class PersonalInformationService:
         prompt = base_prompt
         parsed: OutputT | None = None
         for attempt in range(2):
+            if delay := self.retry_after_seconds():
+                raise InformationRateLimited(delay)
+            route = self._models.get("memory_extraction")
             try:
                 async with asyncio.timeout(max(0.001, deadline - time.monotonic())):
                     result = await self._models.complete(
@@ -289,6 +313,15 @@ class PersonalInformationService:
                     )
             except asyncio.CancelledError:
                 raise
+            except ExtractionRateLimited as error:
+                # A late 429 from an old connection must not pause a replacement route.
+                if route == self._models.get("memory_extraction"):
+                    until = time.monotonic() + error.retry_seconds
+                    self._retry_at = (
+                        max(until, self._retry_at) if self._limited_route == route else until
+                    )
+                    self._limited_route = route
+                raise InformationRateLimited(error.retry_seconds) from None
             except Exception:
                 raise InformationUnavailable("information_model_unavailable") from None
             if len(result) > 100000:

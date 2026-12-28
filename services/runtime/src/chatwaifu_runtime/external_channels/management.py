@@ -1789,6 +1789,16 @@ class ChannelManagementService:
                     retryable=False,
                 ),
             )
+        knowledge = self._external_channels.weixin_knowledge
+        if knowledge is not None and not await knowledge.delivery_allowed(turn.generation_id):
+            return DeliveryPartExecutionResult(
+                outcome=DeliveryPartOutcome.FATAL_ERROR,
+                error=_structured_error(
+                    "knowledge_context_changed",
+                    "A source changed before delivery.",
+                    retryable=False,
+                ),
+            )
         client_id = part.provider_client_id
         send_started = perf_counter()
         _log_weixin_timing(

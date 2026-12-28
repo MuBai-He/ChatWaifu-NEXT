@@ -183,6 +183,67 @@ class SQLiteKnowledgeRepository:
                 result.append(record)
         return result
 
+    async def store_pdf_pages(
+        self, owner: str, original: Citation, name: str, digest: str, pages: list[tuple[int, str]]
+    ) -> int:
+        async with self.db.transaction() as c:
+            row = await one(
+                c,
+                "SELECT payload FROM knowledge_records WHERE owner=? AND record_id=?",
+                (owner, original.record_id),
+            )
+            if row is None or not await self.eligible_in(c, owner, original):
+                raise KnowledgeConflict("source_revision_changed")
+            source = Record.model_validate_json(str(row[0]))
+            if (
+                source.kind != "source"
+                or source.origin.get("source_type") != "wechat_pdf_message"
+                or source.origin.get("pdf_name", name) != name
+            ):
+                raise KnowledgeConflict("attachment_source_required")
+            base = "pdf:" + hashlib.sha256(original.record_id.encode()).hexdigest()
+            previous = await one(
+                c,
+                "SELECT payload FROM knowledge_records WHERE owner=? AND record_id GLOB ? LIMIT 1",
+                (owner, base + ":*"),
+            )
+            if previous is not None:
+                record = Record.model_validate_json(str(previous[0]))
+                if (
+                    record.deleted
+                    or record.origin.get("pdf_digest") != digest
+                    or record.source_refs != [original]
+                ):
+                    raise KnowledgeConflict("attachment_version_conflict")
+                return len(pages)
+            for page, text in pages:
+                draft = RecordDraft(
+                    record_id=f"{base}:{page}",
+                    kind="reference",
+                    room_id=source.room_id,
+                    title=name,
+                    text=text,
+                    occurred_at=source.occurred_at,
+                    timezone=source.timezone,
+                    source_refs=[original],
+                    sender_id=source.sender_id,
+                    sender_name=source.sender_name,
+                    sent_by_owner=source.sent_by_owner,
+                    origin={
+                        "source_type": "wechat_pdf",
+                        "message_ref": original.record_id,
+                        "pdf_page": page,
+                        "pdf_digest": digest,
+                    },
+                )
+                await self._mutate(
+                    c,
+                    owner,
+                    Mutation(operation_id=uuid4(), expected_revision=0, record=draft),
+                    trusted=True,
+                )
+            return len(pages)
+
     async def apply_mutation(self, owner: str, mutation: Mutation) -> JsonObject:
         async with self.db.transaction() as c:
             return await self._mutate(c, owner, mutation, trusted=True)
@@ -218,11 +279,14 @@ class SQLiteKnowledgeRepository:
             for policy in body.policies:
                 receipts.append(await self._policy(c, owner, policy))
             for mutation in body.mutations:
+                source_type = mutation.record.origin.get("source_type")
                 if (
                     mutation.record.record_id.startswith("formal:")
-                    or mutation.record.origin.get("source_type") == "formal_memory"
+                    or source_type == "formal_memory"
                 ):
                     raise KnowledgeAccessError("formal_memory_origin_reserved")
+                if mutation.record.record_id.startswith("pdf:") or source_type == "wechat_pdf":
+                    raise KnowledgeAccessError("attachment_origin_reserved")
                 existing = await one(
                     c,
                     "SELECT payload FROM knowledge_records WHERE owner=? AND record_id=?",
@@ -637,9 +701,13 @@ class SQLiteKnowledgeRepository:
                 "INSERT INTO knowledge_versions VALUES(?,?,?,?,?)",
                 (owner, record.record_id, record.revision, payload, record.updated_at),
             )
-            await c.execute(
-                "DELETE FROM knowledge_fts WHERE owner=? AND record_id=?", (owner, record.record_id)
-            )
+            # Both IDs are UNINDEXED in FTS5. A first insert has no prior projection
+            # to remove; scanning the entire archive for each new message is quadratic.
+            if current is not None:
+                await c.execute(
+                    "DELETE FROM knowledge_fts WHERE owner=? AND record_id=?",
+                    (owner, record.record_id),
+                )
             if not record.deleted:
                 await c.execute(
                     "INSERT INTO knowledge_fts VALUES(?,?,?)",
@@ -1086,6 +1154,7 @@ class SQLiteKnowledgeRepository:
         limit: int = 100,
         collection: bool = False,
         before: tuple[int, str] | None = None,
+        prefer_phrase: bool = False,
     ) -> list[aiosqlite.Row]:
         args: list[object] = [owner]
         sql = (
@@ -1115,14 +1184,24 @@ class SQLiteKnowledgeRepository:
                 "knowledge_fts MATCH ? AND owner=?)"
             )
             args.extend([match, owner])
-        sql += " ORDER BY r.updated_at DESC, r.record_id DESC LIMIT ?"
+        # The paged list must keep the same order as its timestamp/id cursor.
+        if prefer_phrase and len(query.strip()) >= 3:
+            sql += (
+                " ORDER BY (instr(lower(json_extract(r.payload,'$.text')),?) > 0) DESC,"
+                " r.updated_at DESC, r.record_id DESC LIMIT ?"
+            )
+            args.append(query.strip().lower())
+        else:
+            sql += " ORDER BY r.updated_at DESC, r.record_id DESC LIMIT ?"
         args.append(min(500, limit))
         return await self.db.fetchall(sql, args)
 
     async def records(
         self, owner: str, *, query: str = "", kind: str | None = None, limit: int = 100
     ) -> list[Record]:
-        rows = await self._record_rows(owner, query=query, kind=kind, limit=limit)
+        rows = await self._record_rows(
+            owner, query=query, kind=kind, limit=limit, prefer_phrase=True
+        )
         result: list[Record] = []
         for row in rows:
             record = Record.model_validate_json(str(row[0]))
@@ -1131,6 +1210,82 @@ class SQLiteKnowledgeRepository:
             ):
                 result.append(record)
         return result
+
+    async def weixin_archive_candidates(self, owner: str, terms: tuple[str, ...]) -> list[Record]:
+        tokens = ['"' + token.replace('"', '""') + '"' for token in terms]
+        if not tokens:
+            return []
+        # A short partial match can outrank the only full match in a long message.
+        # Prioritize all terms before the cutoff, retaining weaker matches for fuzzy questions.
+        match = " OR ".join(tokens)
+        all_terms = " AND ".join(tokens)
+        async with self.db.transaction() as c:
+            cursor = await c.execute(
+                """
+                SELECT r.payload
+                FROM knowledge_fts
+                JOIN knowledge_records r
+                  ON r.owner=knowledge_fts.owner AND r.record_id=knowledge_fts.record_id
+                LEFT JOIN knowledge_policies p ON p.owner=r.owner AND p.room_id=r.room_id
+                WHERE knowledge_fts MATCH ? AND r.owner=? AND r.deleted=0
+                  AND coalesce(p.excluded,0)=0
+                  AND (r.kind IN ('todo','event') AND r.confirmed=1
+                       OR (r.kind='source' AND json_extract(r.payload,'$.origin.source_type') IN
+                            ('wechat_root','wechat_pdf_message'))
+                       OR (r.kind='reference'
+                           AND json_extract(r.payload,'$.origin.source_type')='wechat_pdf'))
+                ORDER BY (r.kind IN ('todo','event')) DESC,
+                    CASE WHEN ? THEN knowledge_fts.rowid IN (
+                        SELECT rowid FROM knowledge_fts WHERE knowledge_fts MATCH ? AND owner=?
+                    ) ELSE 0 END DESC,
+                    bm25(knowledge_fts), r.updated_at DESC
+                LIMIT 96
+                """,
+                (match, owner, len(tokens) > 1, all_terms, owner),
+            )
+            rows = await cursor.fetchall()
+            await cursor.close()
+            result: list[Record] = []
+            for row in rows:
+                record = Record.model_validate_json(str(row[0]))
+                if await self.eligible_in(
+                    c, owner, Citation(record_id=record.record_id, revision=record.revision)
+                ):
+                    result.append(record)
+            return result
+
+    async def save_weixin_reply(self, generation_id: UUID, citations: tuple[Citation, ...]) -> None:
+        await self.db.execute(
+            "INSERT INTO weixin_knowledge_replies VALUES(?,?)",
+            (str(generation_id), encode([item.model_dump() for item in citations])),
+        )
+
+    async def weixin_reply_citations(
+        self, generation_id: UUID, *, delivered: bool = False
+    ) -> tuple[Citation, ...]:
+        query = "SELECT citations_json FROM weixin_knowledge_replies r WHERE r.generation_id=?"
+        if delivered:
+            query += (
+                " AND EXISTS (SELECT 1 FROM channel_turns t JOIN channel_deliveries d"
+                " ON d.channel_turn_id=t.channel_turn_id"
+                " WHERE t.generation_id=r.generation_id AND d.status='delivered')"
+            )
+        row = await self.db.fetchone(query, (str(generation_id),))
+        return tuple(Citation.model_validate(v) for v in json.loads(str(row[0]))) if row else ()
+
+    async def weixin_reply_allowed(self, generation_id: UUID) -> bool:
+        async with self.db.transaction() as c:
+            row = await one(
+                c,
+                "SELECT citations_json FROM weixin_knowledge_replies WHERE generation_id=?",
+                (str(generation_id),),
+            )
+            if row is None:
+                return True
+            for value in json.loads(str(row[0])):
+                if not await self.eligible_in(c, "local", Citation.model_validate(value)):
+                    return False
+            return True
 
     async def records_page(
         self,

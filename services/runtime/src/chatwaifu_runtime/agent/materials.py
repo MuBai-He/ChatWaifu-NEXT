@@ -6,6 +6,7 @@ import sys
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
+from typing import cast
 
 # Explicit worker outcomes. Other nonzero exits include import/startup failures.
 _INVALID_INPUT = 65
@@ -24,6 +25,20 @@ async def extract_material(name: str, content: bytes) -> str:
     suffix = Path(name).suffix.lower()
     if suffix not in {".txt", ".md", ".csv", ".json", ".pdf", ".docx", ".pptx"}:
         raise ValueError("material type requires an additional extraction adapter")
+    value = await _extract(suffix, content)
+    if not isinstance(value, str):
+        raise ValueError("invalid material extraction result")
+    return value
+
+
+async def extract_pdf_pages(content: bytes) -> list[tuple[int, str]]:
+    value = await _extract(".pdf", content, "--pages")
+    if not isinstance(value, list):
+        raise ValueError("invalid PDF extraction result")
+    return [(index, str(page)) for index, page in enumerate(cast(list[object], value), 1) if page]
+
+
+async def _extract(suffix: str, content: bytes, *options: str) -> object:
     with tempfile.TemporaryDirectory(prefix="cw-material-") as temporary:
         path = Path(temporary) / ("input" + suffix)
         path.write_bytes(content)
@@ -32,6 +47,7 @@ async def extract_material(name: str, content: bytes) -> str:
             "-m",
             "chatwaifu_runtime.agent.materials",
             str(path),
+            *options,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -46,7 +62,7 @@ async def extract_material(name: str, content: bytes) -> str:
                 raise MaterialReaderUnavailable("material reader exited unexpectedly")
             try:
                 value = json.loads(output)
-                if not isinstance(value, str):
+                if not isinstance(value, list if options else str):
                     raise MaterialReaderUnavailable("invalid material reader response")
                 return value
             except (json.JSONDecodeError, UnicodeDecodeError) as error:
@@ -105,10 +121,21 @@ def pdf_pages(path: Path) -> Iterator[str]:
         raise ValueError("unreadable PDF") from error
 
 
+def archive_pdf_pages(path: Path) -> list[str]:
+    pages: list[str] = []
+    remaining = 64_000
+    for text in pdf_pages(path):
+        remaining -= len(text)
+        if remaining < 0:
+            raise MaterialLimitExceeded("PDF text exceeds the archive limit")
+        pages.append(text.strip())
+    return pages
+
+
 if __name__ == "__main__":
     path = Path(sys.argv[1])
     try:
-        value = extract(path)
+        value = archive_pdf_pages(path) if sys.argv[2:] == ["--pages"] else extract(path)
     except MaterialLimitExceeded:
         raise SystemExit(_LIMIT_EXCEEDED) from None
     except ValueError:

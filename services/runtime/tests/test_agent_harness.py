@@ -146,6 +146,33 @@ def test_initial_processing_status_matches_android_contract(
     assert {key: status.json()[key] for key in expected} == expected
 
 
+def test_mixed_handoff_keeps_denial_and_advertises_only_live_rooms(
+    harness: tuple[TestClient, RuntimeContainer, str, str],
+) -> None:
+    c, _, session, device = harness
+    path = "/v1/personal-information/processing"
+    request = {
+        "session_id": session,
+        "device_id": device,
+        "room_ids": [ROOM, "b" * 64],
+        "action": "prepare",
+    }
+    rejected = c.post(path, json=request)
+    assert rejected.status_code == 403
+    assert rejected.json()["detail"] == "processing_sources_not_available"
+    params = {"session_id": session, "include_eligible_rooms": "true"}
+    status = c.get(path, params=params).json()
+    assert status["items"] == []
+    assert status["eligible_room_ids"] == [ROOM]
+    request["room_ids"] = [ROOM]
+    assert c.post(path, json=request).status_code == 200
+    forgotten = source("source:seed", revision=1)
+    forgotten["action"] = "forget"
+    assert push(c, session, device, forgotten, epoch=1).status_code == 200
+    assert c.get(path, params=params).json()["eligible_room_ids"] == []
+    assert c.post(path, json={**request, "expected_epoch": 1}).status_code == 403
+
+
 def test_handoff_preserves_done_progress_and_fences_an_old_client(
     harness: tuple[TestClient, RuntimeContainer, str, str],
 ) -> None:
@@ -559,6 +586,38 @@ def test_failed_understanding_has_versioned_review_and_bounded_recovery(
     assert state == ("pending" if decision == "retry" else "done")
     assert payload["attempts"] == (0 if decision == "retry" else 5)
     assert payload["revision"] > item["revision"]
+
+
+def test_rate_limited_observation_resumes_with_the_same_source_and_retry_budget(
+    harness: tuple[TestClient, RuntimeContainer, str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from chatwaifu_runtime.information import service
+    from chatwaifu_runtime.providers.model_config import ExtractionRateLimited
+
+    c, r, session, device = harness
+    assert c.portal is not None
+    activate(c, session, device)
+    now = 0
+    monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=lambda: now))
+    complete = r.model_configurations.complete
+
+    async def limited(*args: object) -> str:
+        raise ExtractionRateLimited("")
+
+    monkeypatch.setattr(r.model_configurations, "complete", limited)
+    assert not c.portal.call(r.harness.run_once)
+    assert r.information.retry_after_seconds() == 300
+    pending = c.portal.call(r.harness.repository.claim)
+    assert pending is not None and pending.attempts == 0
+    assert pending.evidence.reference == "source:seed"
+    c.portal.call(r.harness.repository.release_observation, pending)
+    monkeypatch.setattr(r.model_configurations, "complete", complete)
+    assert not c.portal.call(r.harness.run_once)
+    now = 300
+    assert c.portal.call(r.harness.run_once)
+    assert c.portal.call(r.harness.repository.claim) is None
 
 
 def test_cancelled_understanding_releases_lease_without_spending_retry_budget(

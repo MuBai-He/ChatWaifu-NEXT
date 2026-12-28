@@ -56,7 +56,7 @@ from chatwaifu_runtime.information.contracts import (
     RuntimeUnderstandingResult,
     WorkSnapshot,
 )
-from chatwaifu_runtime.information.service import PersonalInformationService
+from chatwaifu_runtime.information.service import InformationRateLimited, PersonalInformationService
 from chatwaifu_runtime.information.temporal import assess_work_relevance
 from chatwaifu_runtime.knowledge.contracts import Citation, Mutation, Record, RecordDraft
 from chatwaifu_runtime.knowledge.service import KnowledgeService
@@ -387,6 +387,8 @@ class AgentHarnessService:
 
     async def handoff(self, body: ProcessingRequest) -> dict[str, object]:
         owner = await self.owner(body.session_id)
+        if self.knowledge.local_only:
+            raise PermissionError("knowledge_local_only")
         if not set(body.room_ids) <= set(await self.knowledge.repository.allowed_rooms(owner)):
             raise PermissionError("processing_sources_not_available")
         reviews: list[WorkItem] = []
@@ -1096,6 +1098,10 @@ class AgentHarnessService:
                 group.create_task(self._run(), name=f"owner-observer-{index}")
 
     async def _recheck_intents(self) -> None:
+        # The recheck path can send the complete source to the decision model
+        # independently of observation extraction. Leave its checkpoint untouched.
+        if self.knowledge.local_only:
+            return
         while True:
             try:
                 self._intent_changed.clear()
@@ -1205,7 +1211,15 @@ class AgentHarnessService:
                     self._last_reconcile = datetime.now(UTC)
                 if not progressed:
                     try:
-                        async with asyncio.timeout(await self.repository.next_delay()):
+                        # Paused inbox sources are already due. Don't poll them every 50 ms.
+                        delay = (
+                            300
+                            if self.knowledge.local_only
+                            else self.information.retry_after_seconds()
+                        )
+                        async with asyncio.timeout(
+                            min(300, delay) if delay else await self.repository.next_delay()
+                        ):
                             await self._changed.wait()
                     except TimeoutError:
                         pass
@@ -1220,6 +1234,8 @@ class AgentHarnessService:
                     pass
 
     async def run_once(self) -> bool:
+        if self.knowledge.local_only or self.information.retry_after_seconds():
+            return False
         item = await self.repository.claim()
         if item is None:
             return False
@@ -1247,6 +1263,11 @@ class AgentHarnessService:
         try:
             async with asyncio.timeout(300):
                 await self._process(item, batch)
+        except InformationRateLimited:
+            # An extraction outage is not a failed source. Leave the same versions pending.
+            for leased in batch:
+                await self.repository.release_observation(leased)
+            return False
         except asyncio.CancelledError:
             for leased in batch:
                 await self.repository.release_observation(leased)
@@ -3313,6 +3334,8 @@ class AgentHarnessService:
             await self._reconcile()
 
     async def _continue_owner_reviews(self) -> None:
+        if self.knowledge.local_only:
+            return
         for work in await self.repository.pending_owner_reviews("local"):
             decision = work.owner_decision
             if decision is None:

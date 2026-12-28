@@ -9,6 +9,7 @@ import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from time import monotonic
 from typing import TYPE_CHECKING, cast
 from uuid import UUID, uuid4
@@ -85,6 +86,7 @@ from chatwaifu_runtime.external_channels.presentation import (
 )
 from chatwaifu_runtime.external_channels.snapshots import turn_receipt, turn_snapshot
 from chatwaifu_runtime.external_channels.stickers import PresetStickerCatalog
+from chatwaifu_runtime.knowledge.weixin import WeixinKnowledge
 from chatwaifu_runtime.photo_memory.metadata import strip_image_exif
 from chatwaifu_runtime.photo_memory.observer import PhotoMemoryObserver, PhotoObservationSource
 from chatwaifu_runtime.providers.contracts import LlmInputImage
@@ -256,6 +258,7 @@ class ExternalChannelService:
         sticker_catalog: PresetStickerCatalog | None = None,
         sticker_library: StickerLibraryService | None = None,
         photo_observer: PhotoMemoryObserver | None = None,
+        weixin_knowledge: WeixinKnowledge | None = None,
         burst_scheduler: BurstScheduler | None = None,
         tool_policy: Callable[[ChannelConnectionConfiguration, str], frozenset[str]] | None = None,
         recent_image_clock: Callable[[], float] = monotonic,
@@ -270,6 +273,7 @@ class ExternalChannelService:
         self._publisher = publisher
         self._providers = {item.provider_id: item for item in providers}
         self._tool_policy = tool_policy
+        self.weixin_knowledge = weixin_knowledge
         self._qq_voice_input_enabled = qq_voice_input_enabled
         self.response_decider: (
             Callable[
@@ -770,6 +774,16 @@ class ExternalChannelService:
             allowed_skill_ids=allowed_skills,
             contextual_skill_ids=allowed_skills & frozenset({"channel.voice"}),
             source_context=source_context,
+            knowledge_reply=(
+                partial(self.weixin_knowledge.reply, source_context)
+                if self.weixin_knowledge is not None
+                and source_context.provider_id == "weixin_ilink"
+                and source_context.principal_scope == "local"
+                and source_context.chat_type == "direct"
+                and turn.input_kind is ChannelMessageKind.TEXT
+                and image_loader is None
+                else None
+            ),
             presentation_profile=profile,
             failure_recovery_text=recovery_text,
             image_loader=image_loader,
@@ -1214,9 +1228,20 @@ class ExternalChannelService:
                 return None
             # This port reads only admitted or confirmed messages from this exact route.
             # It deliberately cannot fetch arbitrary provider history or other peers.
-            return await self._repository.resolve_quoted_message(
+            quoted = await self._repository.resolve_quoted_message(
                 message.connection_id, binding.binding_id, reference
             )
+            if (
+                quoted is not None
+                and quoted.role == "assistant"
+                and self.weixin_knowledge is not None
+                and await self.weixin_knowledge.citations.weixin_reply_citations(
+                    quoted.source_generation_id
+                )
+            ):
+                # Historic rendered quotes cannot carry current archive permissions.
+                return None
+            return quoted
 
         return load
 

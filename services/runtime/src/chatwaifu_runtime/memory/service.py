@@ -193,6 +193,12 @@ class MemoryService:
     def context_revision(self, namespaces: Sequence[str]) -> tuple[int, ...]:
         return (self._context_epoch, *(self._namespace_epochs.get(ns, 0) for ns in namespaces))
 
+    def context_guard(self, character_id: str, user_scope: str) -> Callable[[], bool]:
+        """Capture the session's memory revision before asynchronous retrieval."""
+        namespaces = _namespaces(character_id, user_scope)
+        revision = self.context_revision(namespaces)
+        return lambda: self.context_revision(namespaces) == revision
+
     async def _revoke_context(self, namespaces: Sequence[str] | None = None) -> None:
         if namespaces is None:
             self._context_epoch += 1
@@ -672,6 +678,7 @@ class MemoryService:
         *,
         token_budget: int = 700,
         limit: int = 12,
+        include_knowledge: bool = True,
     ) -> MemoryContextPacket:
         packet = await self._retriever.retrieve_context(
             query,
@@ -698,7 +705,7 @@ class MemoryService:
                     "token_budget_used": packet.token_budget_used,
                 },
             )
-        if self.knowledge_recall is not None:
+        if include_knowledge and self.knowledge_recall is not None:
             epoch = self.knowledge_epoch
             try:
                 async with asyncio.timeout(2):

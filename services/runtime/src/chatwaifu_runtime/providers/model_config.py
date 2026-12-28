@@ -45,6 +45,15 @@ from chatwaifu_runtime.providers.openai_compatible import (
 from chatwaifu_runtime.providers.typesafe import TypeSafeBehaviorProvider
 
 
+class ExtractionRateLimited(RuntimeError):
+    """Only pass a bounded delay across the adapter boundary, never a provider response."""
+
+    def __init__(self, retry_after: str) -> None:
+        super().__init__("extraction_rate_limited")
+        seconds = int(retry_after) if retry_after.isdecimal() and len(retry_after) <= 9 else 300
+        self.retry_seconds = min(3600, max(60, seconds))
+
+
 class UnsupportedEmbeddingModalityError(ValueError):
     """Raised when an embedding input requests an unsupported modality."""
 
@@ -324,6 +333,19 @@ class ModelConfigurationService:
         if estimate_reference_input_tokens(request) > input_limit:
             # No silent truncation of extraction evidence or summary source text.
             raise ValueError(f"{role} mandatory input exceeds its configured reference budget")
+        # Reasoning tokens and visible output share one completion budget on Luna.
+        luna = (
+            role == "memory_extraction"
+            and effective_config.base_url.rstrip("/") == "https://api.openai.com/v1"
+            and effective_config.model == "gpt-6-luna"
+        )
+        options: dict[str, object] = (
+            {"reasoning_effort": "low", "store": False} if luna else {"temperature": 0}
+        )
+        if effective_config.budget.max_output_tokens is not None:
+            options["max_completion_tokens" if luna else "max_tokens"] = (
+                effective_config.budget.max_output_tokens
+            )
         headers = {"Content-Type": "application/json"}
         if key := self._secrets.get(role):
             headers["Authorization"] = f"Bearer {key}"
@@ -344,14 +366,11 @@ class ModelConfigurationService:
                         {"role": "user", "content": user},
                     ],
                     "stream": False,
-                    "temperature": 0,
-                    **(
-                        {"max_tokens": effective_config.budget.max_output_tokens}
-                        if effective_config.budget.max_output_tokens is not None
-                        else {}
-                    ),
+                    **options,
                 },
             )
+            if role == "memory_extraction" and response.status_code == 429:
+                raise ExtractionRateLimited(response.headers.get("retry-after", "").strip())
             response.raise_for_status()
             payload = cast(object, response.json())
         if meter is not None and isinstance(payload, dict):

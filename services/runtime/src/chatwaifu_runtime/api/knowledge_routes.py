@@ -1,5 +1,8 @@
 """Versioned sync and knowledge APIs; each invocation resolves a trusted private owner."""
 
+from base64 import b64decode
+from binascii import Error as Base64Error
+from hashlib import sha256
 from typing import cast
 from uuid import UUID
 
@@ -7,6 +10,7 @@ from chatwaifu_protocol.base import JsonObject
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import Field
 
+from chatwaifu_runtime.agent.materials import MaterialReaderUnavailable, extract_pdf_pages
 from chatwaifu_runtime.knowledge.contracts import (
     Citation,
     Contract,
@@ -54,6 +58,66 @@ async def push(request: Request, response: Response, body: PushRequest) -> JsonO
         raise HTTPException(403, "private_owner_required") from None
     except KnowledgeConflict as error:
         raise HTTPException(409, str(error)) from None
+
+
+class PdfImport(Contract):
+    session_id: UUID
+    original: Citation
+    name: str = Field(min_length=5, max_length=256)
+    data: str = Field(min_length=1, max_length=5_600_000, repr=False)
+
+
+@sync_router.post("/attachment/pdf")
+async def import_pdf(request: Request, response: Response) -> JsonObject:
+    app = service(request, response)
+    if not app.enabled:
+        raise HTTPException(404, "knowledge_disabled")
+    payload = bytearray()
+    async for block in request.stream():
+        if len(payload) + len(block) > 5_601_024:
+            raise HTTPException(413, "attachment_too_large")
+        payload.extend(block)
+    try:
+        body = PdfImport.model_validate_json(payload)
+        pdf = b64decode(body.data, validate=True)
+        if len(pdf) > 4 * 1024 * 1024:
+            raise HTTPException(413, "attachment_too_large")
+        if (
+            not pdf.startswith(b"%PDF-")
+            or not body.name.lower().endswith(".pdf")
+            or any(character in body.name for character in "/\\\r\n")
+        ):
+            raise ValueError("invalid PDF")
+    except (ValueError, Base64Error):
+        raise HTTPException(422, "invalid_pdf") from None
+    try:
+        owner = await app.owner(body.session_id)
+        source = await app.read_current(owner, body.original)
+        if (
+            source is None
+            or source.kind != "source"
+            or source.origin.get("source_type") != "wechat_pdf_message"
+            or source.origin.get("pdf_name", body.name) != body.name
+        ):
+            raise HTTPException(409, "attachment_source_unavailable")
+        try:
+            pages = await extract_pdf_pages(pdf)
+        except MaterialReaderUnavailable:
+            raise HTTPException(503, "pdf_reader_unavailable") from None
+        except (ValueError, TimeoutError):
+            raise HTTPException(422, "pdf_text_unavailable") from None
+        if not pages:
+            raise HTTPException(422, "pdf_text_unavailable")
+        count = await app.repository.store_pdf_pages(
+            owner, body.original, body.name, sha256(pdf).hexdigest(), pages
+        )
+        if app.on_change is not None:
+            app.on_change()
+        return {"status": "searchable", "pages": count}
+    except KnowledgeAccessError:
+        raise HTTPException(403, "private_owner_required") from None
+    except KnowledgeConflict:
+        raise HTTPException(409, "attachment_source_changed") from None
 
 
 @sync_router.get("/pull")
