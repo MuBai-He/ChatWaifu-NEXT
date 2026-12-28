@@ -6,6 +6,8 @@ on:
     paths:
       - ".github/workflows/ci-rust.yml"
       - "apps/desktop/**"
+      - "crates/**"
+      - "tools/ci/change_scope.py"
       - "apps/web/**"
       - "services/runtime/**"
       - "packages/model-worker-sdk-python/**"
@@ -35,6 +37,8 @@ on:
     paths:
       - ".github/workflows/ci-rust.yml"
       - "apps/desktop/**"
+      - "crates/**"
+      - "tools/ci/change_scope.py"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -51,6 +55,8 @@ concurrency:
 
 jobs:
   rust:
+    outputs:
+      windows_host: ${{ steps.scope.outputs.windows_host }}
     strategy:
       fail-fast: false
       matrix:
@@ -59,6 +65,15 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+      - name: Select Windows host checks
+        id: scope
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 tools/ci/change_scope.py
       - name: Install Linux Tauri build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -114,3 +129,17 @@ jobs:
       - name: Verify isolated Desktop frontend artifact
         if: github.event_name != 'pull_request'
         run: uv run python tools/verify_product_artifacts.py --product desktop
+
+  windows-host:
+    needs: rust
+    if: github.event_name == 'pull_request' && needs.rust.outputs.windows_host == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: "1.98.0"
+          components: clippy
+      - run: cargo clippy --locked -p chatwaifu-appcontainer-host --all-targets -- -D warnings
+      - run: cargo test --locked -p chatwaifu-appcontainer-host

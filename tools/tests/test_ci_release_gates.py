@@ -1,8 +1,10 @@
 import os
 import subprocess
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -16,6 +18,15 @@ def test_rust_ci_builds_the_real_tauri_application_on_every_platform() -> None:
     assert "uv build --package chatwaifu-runtime" in workflow
     assert "tools/verify_product_artifacts.py --product desktop" in workflow
     assert "branches: [main]" in workflow
+    sample = "crates/windows-appcontainer-host/src/platform/windows/launch.rs"
+    config = yaml.load(workflow, Loader=yaml.BaseLoader)
+    for trigger in ("push", "pull_request"):
+        assert any(fnmatchcase(sample, path) for path in config["on"][trigger]["paths"])
+    job = config["jobs"]["windows-host"]
+    assert job["runs-on"] == "windows-latest"
+    assert "cargo test --locked -p chatwaifu-appcontainer-host" in [
+        step.get("run") for step in job["steps"]
+    ]
     assert '"apps/desktop/**"' in workflow
     assert '"apps/web/**"' in workflow
     assert '"services/runtime/**"' in workflow

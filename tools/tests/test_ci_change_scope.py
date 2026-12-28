@@ -13,31 +13,45 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.mark.parametrize(
-    ("paths", "python", "javascript", "neural"),
+    ("paths", "python", "javascript", "neural", "windows_host"),
     [
-        (["apps/web/src/App.tsx", "docs/review.md"], False, False, False),
-        (["uv.lock"], True, False, False),
-        (["services/runtime/pyproject.toml"], True, False, False),
-        (["workers/tts-neural/uv.lock"], True, False, True),
-        (["workers/tts-neural/src/worker.py"], False, False, True),
-        (["packages/model-worker-sdk-python/src/sdk.py"], False, False, True),
-        (["packages/protocol-python/src/events.py"], False, False, True),
-        (["apps/web/package.json"], False, True, False),
-        (["pnpm-lock.yaml"], False, True, False),
-        (["pnpm-workspace.yaml", ".npmrc", "patches/foo.patch"], False, True, False),
-        (["requirements/production.txt"], True, False, False),
-        (["workers/requirements-test.in"], True, False, False),
-        ([".github/workflows/security.yml"], True, True, True),
-        (["tools/ci/change_scope.py"], True, True, True),
-        ([".github/workflows/ci-python.yml"], False, False, True),
-        (["Cargo.lock"], False, False, False),
+        (["apps/web/src/App.tsx", "docs/review.md"], False, False, False, False),
+        (["uv.lock"], True, False, False, False),
+        (["services/runtime/pyproject.toml"], True, False, False, False),
+        (["workers/tts-neural/uv.lock"], True, False, True, False),
+        (["workers/tts-neural/src/worker.py"], False, False, True, False),
+        (["packages/model-worker-sdk-python/src/sdk.py"], False, False, True, False),
+        (["packages/protocol-python/src/events.py"], False, False, True, False),
+        (["apps/web/package.json"], False, True, False, False),
+        (["pnpm-lock.yaml"], False, True, False, False),
+        (["pnpm-workspace.yaml", ".npmrc", "patches/foo.patch"], False, True, False, False),
+        (["requirements/production.txt"], True, False, False, False),
+        (["workers/requirements-test.in"], True, False, False, False),
+        ([".github/workflows/security.yml"], True, True, True, True),
+        (["tools/ci/change_scope.py"], True, True, True, True),
+        ([".github/workflows/ci-python.yml"], False, False, True, False),
+        (["Cargo.lock"], False, False, False, True),
+        (
+            ["crates/windows-appcontainer-host/src/platform/windows/acl.rs"],
+            False,
+            False,
+            False,
+            True,
+        ),
+        (["Cargo.toml"], False, False, False, True),
+        (["rust-toolchain.toml"], False, False, False, True),
+        ([".github/workflows/ci-rust.yml"], False, False, False, True),
+        (["apps/desktop/src-tauri/src/lib.rs"], False, False, False, False),
     ],
 )
-def test_scopes(paths: list[str], python: bool, javascript: bool, neural: bool) -> None:
+def test_scopes(
+    paths: list[str], python: bool, javascript: bool, neural: bool, windows_host: bool
+) -> None:
     assert scope_for_paths(paths) == {
         "python_dependencies": python,
         "javascript_dependencies": javascript,
         "neural_worker": neural,
+        "windows_host": windows_host,
     }
 
 
@@ -85,6 +99,7 @@ def test_full_events_emit_all_outputs(tmp_path: Path, event: str) -> None:
         "python_dependencies=true",
         "javascript_dependencies=true",
         "neural_worker=true",
+        "windows_host=true",
     }
 
 

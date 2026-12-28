@@ -40,8 +40,12 @@ uv run python tools/product_release.py set-version --product web --version 0.2.1
 uv run python tools/product_release.py verify --product web --tag web-v0.2.1
 ```
 
-The updater synchronizes the required package/Tauri/Cargo mirrors. Runtime, protocol, and worker
+The updater synchronizes the selected package version. Desktop changes also update the Tauri
+configuration, the host manifest and its entry in `Cargo.lock`. Runtime, protocol, and worker
 component versions remain independent.
+
+Changes to the AppContainer host or shared Cargo inputs also run the host tests on a Windows
+runner for pull requests. Pushes to main run the full platform matrix.
 
 Tauri development and builds always invoke the Desktop Vite profile and consume
 `apps/web/dist/desktop`. The ordinary `build` command remains the unsigned no-bundle developer host.
