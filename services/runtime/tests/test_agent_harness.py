@@ -339,12 +339,19 @@ def test_duplicate_owner_quotes_keep_only_independent_surviving_evidence(
             assert record.deleted and not record.text
 
 
+@pytest.mark.parametrize("uncited", [False, True])
 def test_lookup_must_add_independent_evidence_before_automatic_acceptance(
-    harness: tuple[TestClient, RuntimeContainer, str, str], monkeypatch: pytest.MonkeyPatch
+    harness: tuple[TestClient, RuntimeContainer, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    uncited: bool,
 ) -> None:
     c, runtime, session, device = harness
     assert c.portal
     runtime.knowledge.enabled = True
+    if uncited:
+        background = source("source:elsewhere", "喝茶的杯子")
+        background["record"].update(room_id="d" * 64, occurred_at=1)
+        assert push(c, session, device, background).status_code == 200
     activate(c, session, device)
     analyze = runtime.model_configurations.complete
     requests: list[dict[str, Any]] = []
@@ -358,13 +365,83 @@ def test_lookup_must_add_independent_evidence_before_automatic_acceptance(
 
     monkeypatch.setattr(runtime.model_configurations, "complete", incomplete)
     assert c.portal.call(runtime.harness.run_once)
-    assert len(requests) == 1
+    assert len(requests) == (2 if uncited else 1)
     saved = c.portal.call(runtime.harness.repository.work_items, "local")
     assert len(saved) == 1 and saved[0].acceptance == "pending"
     assert saved[0].state == "proposed" and not saved[0].task_id
     assert not c.portal.call(
         runtime.knowledge.repository.get, "local", "harness:" + saved[0].work_item_id
     )
+
+
+def test_paused_extraction_keeps_due_sources_unclaimed(
+    harness: tuple[TestClient, RuntimeContainer, str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c, runtime, session, device = harness
+    assert c.portal
+    activate(c, session, device)
+    config = runtime.model_configurations.get
+
+    def disabled(role: ModelRole):
+        return config(role).model_copy(update={"enabled": False})
+
+    monkeypatch.setattr(runtime.model_configurations, "get", disabled)
+    assert not c.portal.call(runtime.harness.run_once)
+    pending = c.portal.call(runtime.harness.repository.claim)
+    assert pending and pending.attempts == 0 and pending.revision == 2
+
+
+def test_interrupted_long_source_resumes_after_the_last_completed_page(
+    harness: tuple[TestClient, RuntimeContainer, str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c, runtime, session, device = harness
+    assert c.portal
+    msg = source("source:long", "字" * 10399 + "🍵" + "最后")
+    assert push(c, session, device, msg).status_code == 200
+    activate(c, session, device, [{"kind": "knowledge", "reference": "source:seed", "revision": 1}])
+    pages: list[str] = []
+
+    async def read_page(request: Any, **kwargs: Any) -> Any:
+        from chatwaifu_runtime.information.contracts import RuntimeUnderstandingResult
+
+        pages.append("".join(r.text for r in request.records if not r.context_only))
+        if len(pages) == 2:
+            raise ValueError("temporary test failure")
+        return RuntimeUnderstandingResult(items=[])
+
+    monkeypatch.setattr(runtime.information, "understand", read_page)
+    with pytest.raises(ValueError, match="temporary test failure"):
+        c.portal.call(runtime.harness.run_once)
+    db = runtime.database
+    assert not c.portal.call(db.fetchall, "SELECT reference FROM harness_processing_receipts")
+    c.portal.call(db.execute, "UPDATE harness_observations SET available_at=0")
+    assert c.portal.call(runtime.harness.run_once)
+    assert pages == ["字" * 10399, "🍵最后", "🍵最后"]
+    assert [
+        row[0]
+        for row in c.portal.call(db.fetchall, "SELECT reference FROM harness_processing_receipts")
+    ] == ["source:long"]
+
+
+def test_lost_lease_cannot_apply_or_acknowledge_a_model_response(
+    harness: tuple[TestClient, RuntimeContainer, str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c, runtime, session, device = harness
+    assert c.portal
+    activate(c, session, device)
+    repository = runtime.harness.repository
+    save = repository.save_work
+
+    async def late(*args: Any, **kwargs: Any) -> bool:
+        await runtime.database.execute("UPDATE harness_observations SET lease_until=0")
+        return await save(*args, **kwargs)
+
+    monkeypatch.setattr(repository, "save_work", late)
+    assert not c.portal.call(runtime.harness.run_once)
+    assert not c.portal.call(repository.work_items, "local")
+    assert not c.portal.call(runtime.database.fetchall, "SELECT 1 FROM harness_processing_receipts")
+    pending = c.portal.call(repository.claim)
+    assert pending and pending.attempts == 0
 
 
 def test_history_limits_fresh_evidence_and_never_imports_future_or_sensitive_context(
@@ -1114,8 +1191,9 @@ def test_missing_facts_use_bounded_shared_context_with_real_evidence(
     monkeypatch.setattr(r.model_configurations, "complete", complete)
     c.portal.call(r.database.execute, "UPDATE harness_observations SET available_at=0", ())
     if revoke_context:
-        with pytest.raises(ValueError, match="understanding_context_changed"):
-            c.portal.call(r.harness.run_once)
+        assert not c.portal.call(r.harness.run_once)
+        pending = c.portal.call(r.harness.repository.claim)
+        assert pending and pending.attempts == 0
         assert len(calls) == 2
         assert c.portal.call(r.harness.repository.work_items, "local") == []
         return
@@ -2359,12 +2437,13 @@ def test_changed_source_requeues_its_unprocessed_coalesced_neighbors(
         await r.database.execute(
             "UPDATE harness_observations SET available_at=0 WHERE state='pending'"
         )
-        with pytest.raises(ValueError, match="source_batch_changed"):
-            await r.harness.run_once()
+        assert not await r.harness.run_once()
         pending = await r.database.fetchall(
-            "SELECT state FROM harness_observations WHERE reference='source:neighbor'"
+            "SELECT state,json_extract(payload,'$.attempts') FROM harness_observations "
+            "WHERE reference='source:neighbor'"
         )
-        assert pending[0][0] == "pending"
+        assert tuple(pending[0]) == ("pending", 0)
+        assert not await r.harness.repository.work_items("local")
         receipts = await r.harness.repository.progress("local", 0)
         assert not any(row["reference"] == "source:neighbor" for row in receipts)
         await r.database.execute(

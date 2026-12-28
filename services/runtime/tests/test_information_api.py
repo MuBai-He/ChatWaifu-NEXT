@@ -661,6 +661,7 @@ async def test_parallel_rooms_are_bounded_and_cancellation_releases_room() -> No
     replacement = asyncio.Event()
     release = asyncio.Event()
     calls = 0
+    route_revision = datetime.now(UTC)
 
     class Models:
         def get(self, role: Literal["memory_extraction"]) -> ModelRoleConfig:
@@ -669,7 +670,7 @@ async def test_parallel_rooms_are_bounded_and_cancellation_releases_room() -> No
                 provider="openai_compatible",
                 model="fixture",
                 base_url="https://fixture.invalid/v1",
-                updated_at=datetime.now(UTC),
+                updated_at=route_revision,
             )
 
         async def complete(

@@ -21,8 +21,13 @@ from chatwaifu_protocol.harness import (
     WorkItem,
 )
 
-from chatwaifu_runtime.agent.harness_ports import ActivityWrite
-from chatwaifu_runtime.knowledge.contracts import Record
+from chatwaifu_runtime.agent.harness_ports import (
+    ActivityWrite,
+    ExtractionPage,
+    ObservationChanged,
+    ObservationFence,
+)
+from chatwaifu_runtime.knowledge.contracts import Citation, Record
 from chatwaifu_runtime.knowledge.errors import KnowledgeConflict
 from chatwaifu_runtime.persistence.database import Database
 from chatwaifu_runtime.persistence.harness_reminders import native_receipt_in, project_reminder_in
@@ -1175,7 +1180,11 @@ class SQLiteHarnessRepository:
                     break
                 other = Observation.model_validate_json(row[0])
                 other = other.model_copy(
-                    update={"state": "running", "revision": other.revision + 1}
+                    update={
+                        "state": "running",
+                        "revision": other.revision + 1,
+                        "policy_epoch": item.policy_epoch,
+                    }
                 )
                 await c.execute(
                     "UPDATE harness_observations SET state='running',lease_until=?,payload=? "
@@ -1186,67 +1195,136 @@ class SQLiteHarnessRepository:
                 size += cost
         return result
 
-    async def next_delay(self) -> float:
+    # Claims and wake-ups must agree. A stopped model can still admit trusted
+    # adapter notifications, which never need to run extraction.
+    _runnable = """
+        FROM harness_observations o
+        WHERE o.state='pending'
+        AND NOT EXISTS (SELECT 1 FROM knowledge_policies p WHERE p.owner=o.owner
+            AND p.room_id=o.room_id AND p.excluded=1)
+        AND NOT EXISTS (SELECT 1 FROM harness_observations r WHERE r.owner=o.owner
+            AND r.room_id=o.room_id AND r.state='running')
+        AND (json_extract(o.payload,'$.ingestion_mode')!='historical' OR NOT EXISTS (
+            SELECT 1 FROM harness_observations h WHERE h.state='running'
+              AND json_extract(h.payload,'$.ingestion_mode')='historical'))
+    """
+    _provider_only = """
+        AND EXISTS (SELECT 1 FROM knowledge_records k WHERE k.owner=o.owner
+            AND k.record_id=o.reference AND k.revision=o.revision AND NOT k.deleted
+            AND json_extract(k.payload,'$.origin.source_type')='provider_change'
+            AND json_extract(k.payload,'$.origin._trusted_adapter')=1)
+    """
+
+    async def next_delay(self, *, provider_only: bool = False) -> float:
         rows = await self.db.fetchall(
-            "SELECT min(o.available_at) FROM harness_observations o "
-            "WHERE o.state='pending' AND NOT EXISTS (SELECT 1 FROM knowledge_policies p "
-            "WHERE p.owner=o.owner AND p.room_id=o.room_id AND p.excluded=1) "
-            "AND NOT EXISTS(SELECT 1 FROM ha"
-            "rness_observations r WHERE r.owner=o.owner AND r.room_i"
-            "d=o.room_id AND r.state='running') AND (json_extract(o."
-            "payload,'$.ingestion_mode')!='historical' OR NOT EXISTS"
-            "(SELECT 1 FROM harness_observations h WHERE h.state='ru"
-            "nning' AND json_extract(h.payload,'$.ingestion_mode')='"
-            "historical'))"
+            "SELECT min(o.available_at) "
+            + self._runnable
+            + (self._provider_only if provider_only else "")
         )
         value = rows[0][0] if rows else None
         return max(0.05, min(300, (int(value) - now_ms()) / 1000)) if value is not None else 300
 
-    async def claim(self) -> Observation | None:
+    async def claim(self, *, provider_only: bool = False) -> Observation | None:
         now = now_ms()
         async with self.db.transaction() as c:
             await c.execute(
-                (
-                    "UPDATE harness_observations SET state='pending' WHERE "
-                    "state='running' AND lease_until<=?"
-                ),
+                "UPDATE harness_observations SET state='pending' WHERE "
+                "state='running' AND lease_until<=?",
                 (now,),
             )
             rows = await fetch_rows(
                 c,
-                (
-                    "SELECT observation_id,payload FROM harness_observations o WHERE "
-                    "state='pending' AND available_at<=? AND NOT EXISTS "
-                    "(SELECT 1 FROM knowledge_policies p WHERE p.owner=o.owner "
-                    "AND p.room_id=o.room_id AND p.excluded=1) AND (json_extract(pa"
-                    "yload,'$.ingestion_mode')!='"
-                    "historical' OR NOT EXISTS(SE"
-                    "LECT 1 FROM harness_observat"
-                    "ions h WHERE h.state='runnin"
-                    "g' AND json_extract(h.payloa"
-                    "d,'$.ingestion_mode')='histo"
-                    "rical')) AND NOT EXISTS(SELE"
-                    "CT 1 FROM "
-                    "harness_observations r WHERE r.room_id=o.room_id AND "
-                    "r.owner=o.owner AND r.state='running') ORDER BY CASE "
-                    "json_extract(payload,'$.ingestion_mode') WHEN 'historical' THEN "
-                    "1 ELSE 0 END,json_extract(payload,'$.occurred_at'),available_at,"
-                    "observation_id LIMIT 1"
-                ),
+                "SELECT o.payload,coalesce((SELECT policy_epoch FROM knowledge_owners "
+                "WHERE owner=o.owner),0) "
+                + self._runnable
+                + (self._provider_only if provider_only else "")
+                + """ AND o.available_at<=?
+                     ORDER BY CASE json_extract(o.payload,'$.ingestion_mode') WHEN 'historical'
+                     THEN 1 ELSE 0 END,json_extract(o.payload,'$.occurred_at'),o.available_at,
+                     o.observation_id LIMIT 1""",
                 (now,),
             )
             if not rows:
                 return None
-            item = Observation.model_validate_json(rows[0][1])
-            item = item.model_copy(update={"state": "running", "revision": item.revision + 1})
+            item = Observation.model_validate_json(rows[0][0])
+            item = item.model_copy(
+                update={
+                    "state": "running",
+                    "revision": item.revision + 1,
+                    "policy_epoch": rows[0][1],
+                }
+            )
             await c.execute(
-                (
-                    "UPDATE harness_observations SET "
-                    "state='running',lease_until=?,payload=? WHERE observation_id=?"
-                ),
-                (now + 360000, item.model_dump_json(), rows[0][0]),
+                "UPDATE harness_observations SET "
+                "state='running',lease_until=?,payload=? WHERE observation_id=?",
+                (now + 360000, item.model_dump_json(), str(item.observation_id)),
             )
             return item
+
+    @staticmethod
+    async def _check_in(c: aiosqlite.Connection, fence: ObservationFence) -> None:
+        from chatwaifu_runtime.persistence.sqlite_knowledge import SQLiteKnowledgeRepository
+
+        owner = fence.leases[0].owner
+        seen: set[tuple[str, str, int]] = set()
+        for ref in fence.sources:
+            key = (ref.kind, ref.reference, ref.revision)
+            if key in seen:
+                continue
+            seen.add(key)
+            if ref.kind != "knowledge" or not await SQLiteKnowledgeRepository.eligible_in(
+                c, owner, Citation(record_id=ref.reference, revision=ref.revision)
+            ):
+                raise ObservationChanged("source_batch_changed")
+        for item in fence.leases:
+            if item.owner != owner or not await fetch_rows(
+                c,
+                """SELECT 1 FROM harness_observations o JOIN knowledge_owners k ON k.owner=o.owner
+                   WHERE o.owner=? AND o.observation_id=? AND o.state='running' AND o.lease_until>?
+                     AND coalesce(json_extract(o.payload,'$.revision'),1)=?
+                     AND k.policy_epoch=?""",
+                (owner, str(item.observation_id), now_ms(), item.revision, item.policy_epoch),
+            ):
+                raise ObservationChanged("observation_lease_changed")
+
+    async def check_observation(self, fence: ObservationFence) -> None:
+        async with self.db.transaction() as c:
+            await self._check_in(c, fence)
+
+    async def page_done(self, item: Observation, page: ExtractionPage) -> bool:
+        async with self.db.transaction() as c:
+            await self._check_in(c, ObservationFence((item,), (item.evidence,)))
+            rows = await fetch_rows(
+                c,
+                """SELECT 1 FROM harness_extraction_pages
+                   WHERE observation_id=? AND plan=? AND page=? AND total=?
+                   AND start_char=? AND end_char=?""",
+                (
+                    str(item.observation_id),
+                    page.plan,
+                    page.number,
+                    page.total,
+                    page.start,
+                    page.end,
+                ),
+            )
+            return bool(rows)
+
+    async def finish_page(self, item: Observation, page: ExtractionPage) -> None:
+        async with self.db.transaction() as c:
+            await self._check_in(c, ObservationFence((item,), (item.evidence,)))
+            await c.execute(
+                """INSERT OR IGNORE INTO harness_extraction_pages
+                   (observation_id,plan,page,total,start_char,end_char) VALUES(?,?,?,?,?,?)""",
+                (
+                    str(item.observation_id),
+                    page.plan,
+                    page.number,
+                    page.total,
+                    page.start,
+                    page.end,
+                ),
+            )
 
     async def settle(
         self, item: Observation, failed: bool = False, *, terminal: bool = False
@@ -1257,15 +1335,18 @@ class SQLiteHarnessRepository:
         async with self.db.transaction() as c:
             active = await fetch_rows(
                 c,
-                "SELECT coalesce(p.excluded,0) FROM knowledge_records r LEFT JOIN "
+                "SELECT coalesce(p.excluded,0),k.policy_epoch FROM knowledge_records r JOIN "
+                "knowledge_owners k ON k.owner=r.owner LEFT JOIN "
                 "knowledge_policies p ON r.owner=p.owner AND r.room_id=p.room_id "
                 "WHERE r.owner=? AND r.record_id=? AND r.revision=? AND r.deleted=0",
                 (item.owner, item.evidence.reference, item.evidence.revision),
             )
             if not active:
                 state = "superseded"
-            elif active[0][0]:
+            elif active[0][0] or active[0][1] != item.policy_epoch:
                 state = "pending"
+                attempts = item.attempts
+                failed = False
             updated = item.model_copy(
                 update={
                     "completed_at": now if state == "done" else None,
@@ -1407,8 +1488,13 @@ class SQLiteHarnessRepository:
         *,
         activity: ActivityWrite | None = None,
         target_update: WorkItem | None = None,
+        fence: ObservationFence | None = None,
     ) -> bool:
         async with self.db.transaction() as c:
+            if fence is not None:
+                if fence.leases[0].owner != item.owner:
+                    raise ObservationChanged("observation_owner_changed")
+                await self._check_in(c, fence)
             if target_update is not None:
                 if (
                     target_update.work_item_id != item.target_id

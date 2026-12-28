@@ -1669,6 +1669,14 @@ MIGRATIONS = (
             reason TEXT NOT NULL,
             retry_at INTEGER
         );
+        CREATE TABLE harness_extraction_pages (
+            observation_id TEXT NOT NULL REFERENCES harness_observations(observation_id)
+                ON DELETE CASCADE,
+            plan TEXT NOT NULL, page INTEGER NOT NULL, total INTEGER NOT NULL,
+            start_char INTEGER NOT NULL, end_char INTEGER NOT NULL,
+            PRIMARY KEY(observation_id,plan,page),
+            CHECK(page>=0 AND page<total AND start_char>=0 AND end_char>start_char)
+        );
         -- A common two-character term must not materialize every matching
         -- message in the archive just to rank a few confirmed records.
         CREATE VIRTUAL TABLE knowledge_confirmed_fts

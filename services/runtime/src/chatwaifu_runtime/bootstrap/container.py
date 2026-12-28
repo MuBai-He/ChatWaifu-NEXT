@@ -304,7 +304,7 @@ class RuntimeContainer:
             )
             if settings.knowledge.enabled
             else None,
-            models=self.model_configurations,
+            models=None if settings.knowledge.local_only else self.model_configurations,
         )
         self.playback = PlaybackService(
             self.database,

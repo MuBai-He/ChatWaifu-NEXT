@@ -250,6 +250,10 @@ class PersonalInformationService:
             "supported_sync_versions": ["1.0", "1.1"],
         }
 
+    @property
+    def extraction_revision(self) -> str:
+        return self._models.get("memory_extraction").updated_at.isoformat()
+
     async def analyze(
         self, body: AnalyzeInformationRequest, *, runtime_owned: bool = False
     ) -> AnalyzeInformationResponse:
@@ -262,10 +266,15 @@ class PersonalInformationService:
         context: list[KnowledgeExcerpt] | None = None,
         *,
         allow_queries: bool = True,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> RuntimeUnderstandingResult:
         async with self._admit(body, runtime_owned=True):
             return await self._parse(
-                body, RuntimeUnderstandingResult, context=context, allow_queries=allow_queries
+                body,
+                RuntimeUnderstandingResult,
+                context=context,
+                allow_queries=allow_queries,
+                before_send=before_send,
             )
 
     @asynccontextmanager
@@ -326,6 +335,7 @@ class PersonalInformationService:
         *,
         context: list[KnowledgeExcerpt] | None = None,
         allow_queries: bool = True,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> OutputT:
         if _requires_private_review(body, context):
             raise SensitiveInformation("sensitive_source")
@@ -355,10 +365,14 @@ class PersonalInformationService:
                 )
         prompt = base_prompt
         parsed: OutputT | None = None
+        route = self._models.get("memory_extraction")
         for attempt in range(2):
             if delay := self.retry_after_seconds():
                 raise InformationRateLimited(delay)
-            route = self._models.get("memory_extraction")
+            if before_send is not None:
+                await before_send()
+            if self._models.get("memory_extraction") != route:
+                raise InformationRateLimited(1)
             invocation = uuid4()
             trace = replace(
                 model_trace.get() or ModelTrace(owner="local"),

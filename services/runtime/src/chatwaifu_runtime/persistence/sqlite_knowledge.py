@@ -650,8 +650,9 @@ class SQLiteKnowledgeRepository:
                 source = await one(
                     c,
                     (
-                        "SELECT revision,deleted,kind FROM knowledge_records WHERE "
-                        "owner=? AND record_id=?"
+                        "SELECT r.revision,r.deleted,r.kind FROM knowledge_records r "
+                        "LEFT JOIN knowledge_policies p ON p.owner=r.owner AND p.room_id=r.room_id "
+                        "WHERE r.owner=? AND r.record_id=? AND coalesce(p.excluded,0)=0"
                     ),
                     (owner, citation.record_id),
                 )
@@ -1197,8 +1198,9 @@ class SQLiteKnowledgeRepository:
         async with self.db.transaction() as c:
             return await self.eligible_in(c, owner, citation, historical=historical)
 
+    @staticmethod
     async def eligible_in(
-        self, c: aiosqlite.Connection, owner: str, citation: Citation, *, historical: bool = False
+        c: aiosqlite.Connection, owner: str, citation: Citation, *, historical: bool = False
     ) -> bool:
         row = await one(
             c,

@@ -43,8 +43,11 @@ from chatwaifu_protocol.skills import SkillInvocation
 from chatwaifu_runtime.agent.behavior import BehaviorDecisionService
 from chatwaifu_runtime.agent.harness_ports import (
     ActivityWrite,
+    ExtractionPage,
     HarnessMetricsRepository,
     HarnessRepository,
+    ObservationChanged,
+    ObservationFence,
 )
 from chatwaifu_runtime.agent.tasks import AgentTaskService
 from chatwaifu_runtime.agent.verification import CompletionGate, verified_step_data
@@ -1271,14 +1274,15 @@ class AgentHarnessService:
                 if not progressed:
                     try:
                         # Paused inbox sources are already due. Don't poll them every 50 ms.
-                        delay = (
-                            300
-                            if self.knowledge.local_only
-                            else self.information.retry_after_seconds()
-                        )
-                        async with asyncio.timeout(
-                            min(300, delay) if delay else await self.repository.next_delay()
-                        ):
+                        delay = 300.0
+                        if not self.knowledge.local_only:
+                            retry = self.information.retry_after_seconds()
+                            paused = bool(retry) or not self.information.status()["model_ready"]
+                            delay = min(
+                                retry or (30 if paused else 300),
+                                await self.repository.next_delay(provider_only=paused),
+                            )
+                        async with asyncio.timeout(delay):
                             await self._changed.wait()
                     except TimeoutError:
                         pass
@@ -1293,9 +1297,13 @@ class AgentHarnessService:
                     pass
 
     async def run_once(self) -> bool:
-        if self.knowledge.local_only or self.information.retry_after_seconds():
+        if self.knowledge.local_only:
             return False
-        item = await self.repository.claim()
+        paused = (
+            bool(self.information.retry_after_seconds())
+            or not self.information.status()["model_ready"]
+        )
+        item = await self.repository.claim(provider_only=paused)
         if item is None:
             return False
         leased = [item]
@@ -1337,7 +1345,7 @@ class AgentHarnessService:
             with model_scope(trace):
                 async with asyncio.timeout(300):
                     await self._process(item, batch)
-        except InformationRateLimited:
+        except (InformationRateLimited, ObservationChanged):
             for candidate in leased:
                 await self.repository.release_observation(candidate)
             return False
@@ -1375,10 +1383,13 @@ class AgentHarnessService:
         return True
 
     async def _understand(
-        self, body: AnalyzeInformationRequest, *, source_evidence: list[EvidenceRef]
+        self, body: AnalyzeInformationRequest, *, fence: ObservationFence
     ) -> RuntimeUnderstandingResult:
+        source_evidence = list(fence.sources)
         async with asyncio.timeout(300):
-            first = await self.information.understand(body)
+            first = await self.information.understand(
+                body, before_send=lambda: self.repository.check_observation(fence)
+            )
             if not first.queries or self.lookup_context is None:
                 return first
             owner = await self.owner(body.session_id)
@@ -1387,7 +1398,7 @@ class AgentHarnessService:
             as_of = max(m.message_time_ms for m in body.records if not m.context_only)
             questions: set[str] = set()
             budget = 6000
-            evidence_limit = min(10, max(0, 30 - len(seen)))
+            evidence_limit = 10
             for query in first.queries[:3]:
                 question = query.question.strip()
                 if (
@@ -1400,7 +1411,7 @@ class AgentHarnessService:
                     continue
                 questions.add(question.casefold())
                 if not await self.eligible(owner, source_evidence):
-                    raise ValueError("source_batch_changed")
+                    raise ObservationChanged("source_batch_changed")
                 found = await self.lookup_context(body.session_id, question, min(budget, 2400))
                 for item in found:
                     ref = item.evidence
@@ -1433,16 +1444,29 @@ class AgentHarnessService:
             if not await self.eligible(
                 owner, source_evidence + [item.evidence for item in context]
             ):
-                raise ValueError("understanding_context_changed")
-            result = await self.information.understand(body, context, allow_queries=False)
+                raise ObservationChanged("understanding_context_changed")
+            supplemented = ObservationFence(
+                fence.leases, (*fence.sources, *(item.evidence for item in context))
+            )
+            result = await self.information.understand(
+                body,
+                context,
+                allow_queries=False,
+                before_send=lambda: self.repository.check_observation(supplemented),
+            )
             if not await self.eligible(owner, [item.evidence for item in context]):
-                raise ValueError("understanding_context_changed")
+                raise ObservationChanged("understanding_context_changed")
+            # Retrieval alone is not supporting evidence. An unresolved lookup
+            # must not silently turn a provisional item into an action or a fact.
+            grounded = bool(result.items) and all(item.context_refs for item in result.items)
             await self.repository.record(
                 owner,
                 "understanding.lookup",
                 str(body.request_id),
-                "completed",
-                "已按缺失事实补查相关资料。",
+                "completed" if grounded else "needs_context",
+                "已按缺失事实补查相关资料。"
+                if grounded
+                else "补查未得到可核对的引用，已保留待审事项。",
                 [item.evidence for item in context],
                 details={
                     "queries": len(questions),
@@ -1451,7 +1475,7 @@ class AgentHarnessService:
                 },
                 dedup_key="understanding-lookup:" + str(body.request_id),
             )
-            return result
+            return result if grounded else first
 
     async def _process(
         self,
@@ -1464,7 +1488,7 @@ class AgentHarnessService:
         if source is None or not await self.knowledge.repository.eligible(
             observation.owner, Citation(record_id=ref.reference, revision=ref.revision)
         ):
-            raise ValueError("source_batch_changed")
+            raise ObservationChanged("source_batch_changed")
         if (
             source.origin.get("source_type") == "provider_change"
             and source.origin.get("_trusted_adapter") is True
@@ -1524,7 +1548,28 @@ class AgentHarnessService:
                     }
                 )
             )
+            # Store only immutable coverage, never a second copy of the text.
+            # The observation UUID identifies owner, source and revision.
+            revision = self.information.extraction_revision
+            plan = hashlib.sha256(
+                f"utf16:2600x4:v1:{observation.policy_epoch}:{revision}".encode()
+            ).hexdigest()
+            end = 0
             for offset in range(0, len(pieces), 4):
+                if revision != self.information.extraction_revision:
+                    raise ObservationChanged("extraction_route_changed")
+                chunk = pieces[offset : offset + 4]
+                start_at = end
+                end += sum(len(piece.text) for piece in chunk)
+                page = ExtractionPage(
+                    plan,
+                    offset // 4,
+                    (len(pieces) + 3) // 4,
+                    start_at,
+                    end,
+                )
+                if await self.repository.page_done(observation, page):
+                    continue
                 await self._process(
                     observation.model_copy(
                         update={
@@ -1533,11 +1578,15 @@ class AgentHarnessService:
                             )
                         }
                     ),
-                    parts=pieces[offset : offset + 4],
+                    batch=[observation],
+                    parts=chunk,
                 )
+                if revision != self.information.extraction_revision:
+                    raise ObservationChanged("extraction_route_changed")
+                await self.repository.finish_page(observation, page)
             return
         if not self.information.status()["model_ready"]:
-            raise ValueError("information_model_not_ready")
+            raise InformationRateLimited(30)
         session = await self.session()
         records = await self.knowledge.repository.source_window(
             observation.owner, source.room_id, source.occurred_at
@@ -1545,7 +1594,8 @@ class AgentHarnessService:
         if parts is not None:
             records = [record for record in records if record.record_id != source.record_id] + parts
         fresh = {source.record_id}
-        for item in batch or []:
+        others = batch if batch and parts is None else []
+        for item in others:
             original = await self.knowledge.repository.get(
                 item.owner, item.evidence.reference, item.evidence.revision
             )
@@ -1690,6 +1740,21 @@ class AgentHarnessService:
             for ref in prior.evidence:
                 inherited[ref.reference] = ref
             background_budget += len(prior.details.encode("utf-16-le")) // 2
+        source_evidence = merge_evidence(
+            [
+                EvidenceRef(kind="knowledge", reference=r.record_id, revision=r.revision)
+                for r in allowed.values()
+            ],
+            list(inherited.values()),
+        )
+        leases = tuple(batch or [observation])
+        known_ids = {item.id for item in known}
+        known_refs = [
+            ref for work in current if work.work_item_id in known_ids for ref in work.evidence
+        ]
+        # The 30-citation limit is for one proposal. Access checks must cover
+        # every record delivered as context, including other open matters.
+        fence = ObservationFence(leases, (*source_evidence, *known_refs))
         result = await self._understand(
             AnalyzeInformationRequest(
                 schema_version="1.2",
@@ -1701,17 +1766,12 @@ class AgentHarnessService:
                 prior_knowledge=background,
                 context_incomplete=parts is not None or len(records) > len(messages),
             ),
-            source_evidence=merge_evidence(
-                [
-                    EvidenceRef(kind="knowledge", reference=r.record_id, revision=r.revision)
-                    for r in allowed.values()
-                ],
-                list(inherited.values()),
-            ),
+            fence=fence,
         )
-        for candidate in batch or [observation]:
-            if not await self.eligible(candidate.owner, [candidate.evidence]):
-                raise ValueError("source_batch_changed")
+        if result.items:
+            additional = [ref for suggestion in result.items for ref in suggestion.context_refs]
+            fence = ObservationFence(leases, (*fence.sources, *additional))
+        await self.repository.check_observation(fence)
         for suggestion in result.items:
             if await self.repository.suppressed(observation.owner, suggestion.details):
                 continue
@@ -1732,7 +1792,7 @@ class AgentHarnessService:
             evidence = merge_evidence(evidence, list(inherited.values()))
             evidence = merge_evidence(evidence, suggestion.context_refs)
             if not await self.eligible(observation.owner, evidence):
-                raise ValueError("source_batch_changed")
+                raise ObservationChanged("source_batch_changed")
             existing = (
                 await self.repository.work_item(suggestion.target_id)
                 if suggestion.target_id
@@ -1860,7 +1920,9 @@ class AgentHarnessService:
                                 "updated_at": datetime.now(UTC),
                             }
                         )
-                        if not await self.repository.save_work(changed, prior.revision):
+                        if not await self.repository.save_work(
+                            changed, prior.revision, fence=fence
+                        ):
                             raise ValueError("memory_evidence_changed")
                         prior = changed
                 if prior.acceptance != "pending" and prior.state not in {"rejected", "cancelled"}:
@@ -2008,7 +2070,9 @@ class AgentHarnessService:
                 task_id=existing.task_id if existing else None,
                 updated_at=datetime.now(UTC),
             )
-            if not await self.repository.save_work(work, migration.revision if migration else 0):
+            if not await self.repository.save_work(
+                work, migration.revision if migration else 0, fence=fence
+            ):
                 continue
             if low_risk:
                 await self.publish_work(work)
