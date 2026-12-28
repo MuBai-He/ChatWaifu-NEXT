@@ -281,6 +281,64 @@ def test_runtime_extracts_grounded_memory_once_and_keeps_native_receipts(
     assert any(e.evidence.reference == record.record_id for e in packet.knowledge_evidence)
 
 
+def test_duplicate_owner_quotes_keep_only_independent_surviving_evidence(
+    harness: tuple[TestClient, RuntimeContainer, str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c, runtime, session, device = harness
+    assert c.portal
+    origin = {"source_type": "wechat_root"}
+    for index in range(2):
+        item = source(f"source:duplicate{index}", text="我喜欢乌龙茶")
+        item["record"]["origin"] = origin
+        assert push(c, session, device, item).status_code == 200
+    activate(c, session, device, [{"kind": "knowledge", "reference": "source:seed", "revision": 1}])
+
+    async def repeated(role: str, system: str, user: str) -> str:
+        rows = json.loads(user)["records"]
+        return json.dumps(
+            {
+                "items": [
+                    {
+                        "title": "茶饮",
+                        "kind": "memory",
+                        "importance": "low",
+                        "reason": "自述",
+                        "source_refs": [row["ref"]],
+                        "involvement": "self",
+                        "details": row["text"],
+                        "sensitivity": "private",
+                        "confidence": 0.97,
+                    }
+                    for row in rows
+                    if not row["context_only"]
+                ]
+            },
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(runtime.model_configurations, "complete", repeated)
+    assert c.portal.call(runtime.harness.run_once)
+    visible = c.portal.call(runtime.harness.repository.work_items, "local")
+    assert len(visible) == 1 and len(visible[0].evidence) == 2
+    key = "harness:" + visible[0].work_item_id
+    epoch = 0
+    for removed in range(2):
+        revoke = source(f"source:duplicate{removed}", text="", revision=1)
+        revoke["record"].update(origin=origin, sender_id=None, sent_by_owner=False)
+        revoke["action"] = "withdraw"
+        result = push(c, session, device, revoke, epoch=1, policy_epoch=epoch)
+        assert result.status_code == 200, result.text
+        epoch = result.json()["policy_epoch"]
+        record = c.portal.call(runtime.knowledge.repository.get, "local", key)
+        assert record is not None
+        if removed == 0:
+            assert not record.deleted and [r.record_id for r in record.source_refs] == [
+                "source:duplicate1"
+            ]
+        else:
+            assert record.deleted and not record.text
+
+
 def test_lookup_must_add_independent_evidence_before_automatic_acceptance(
     harness: tuple[TestClient, RuntimeContainer, str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1712,7 +1712,7 @@ class AgentHarnessService:
         for candidate in batch or [observation]:
             if not await self.eligible(candidate.owner, [candidate.evidence]):
                 raise ValueError("source_batch_changed")
-        for index, suggestion in enumerate(result.items):
+        for suggestion in result.items:
             if await self.repository.suppressed(observation.owner, suggestion.details):
                 continue
             if any(
@@ -1754,23 +1754,6 @@ class AgentHarnessService:
                 ),
                 None,
             )
-            identifier = (
-                migration.work_item_id
-                if migration
-                else "work:" + str(uuid5(observation.observation_id, str(index)))
-            )
-            prior = await self.repository.work_item(identifier)
-            if prior is not None and migration is None:
-                if prior.acceptance != "pending" and prior.state not in {"rejected", "cancelled"}:
-                    await self.publish_work(prior)
-                if (
-                    observation.ingestion_mode != "historical"
-                    and not result.queries
-                    and parts is None
-                    and prior.task_id is None
-                ):
-                    await self._dispatch(prior, source, session)
-                continue
             grounded = next(
                 (
                     record
@@ -1826,6 +1809,71 @@ class AgentHarnessService:
                 observation.owner, "identity:" + str(identity["predicate"])
             ):
                 low_risk = False
+            if low_risk and grounded is not None:
+                # A self-contained owner quote does not inherit every message
+                # used as background for the other proposals in this batch.
+                evidence = [
+                    EvidenceRef(
+                        kind="knowledge", reference=grounded.record_id, revision=grounded.revision
+                    )
+                ]
+                fact_key = json.dumps(
+                    [observation.owner, source.room_id, identity, canonical_fact],
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
+                identifier = "work:" + str(uuid5(NAMESPACE_URL, "owner-quote:" + fact_key))
+            else:
+                # Response position is not identity. Reordering two suggestions
+                # after an interruption must not swap their effects.
+                proposal_key = json.dumps(
+                    [
+                        sorted(suggestion.source_refs),
+                        suggestion.kind,
+                        suggestion.operation,
+                        suggestion.target_id,
+                        suggestion.expected_revision,
+                        suggestion.title,
+                        suggestion.details,
+                    ],
+                    ensure_ascii=False,
+                )
+                identifier = "work:" + str(uuid5(NAMESPACE_URL, "proposal:" + proposal_key))
+            if migration:
+                identifier = migration.work_item_id
+            prior = await self.repository.work_item(identifier)
+            if prior is not None and migration is None:
+                if (
+                    low_risk
+                    and prior.state == "open"
+                    and prior.acceptance == "policy"
+                    and prior.kind == "memory"
+                    and prior.memory_identity == identity
+                    and prior.details == canonical_fact
+                ):
+                    combined = merge_evidence(prior.evidence, evidence)
+                    if combined != prior.evidence and await self.eligible(prior.owner, combined):
+                        changed = prior.model_copy(
+                            update={
+                                "revision": prior.revision + 1,
+                                "evidence": combined,
+                                "updated_at": datetime.now(UTC),
+                            }
+                        )
+                        if not await self.repository.save_work(changed, prior.revision):
+                            raise ValueError("memory_evidence_changed")
+                        prior = changed
+                if prior.acceptance != "pending" and prior.state not in {"rejected", "cancelled"}:
+                    await self.publish_work(prior)
+                if (
+                    not low_risk
+                    and observation.ingestion_mode != "historical"
+                    and not result.queries
+                    and parts is None
+                    and prior.task_id is None
+                ):
+                    await self._dispatch(prior, source, session)
+                continue
             if existing is not None:
                 evidence = merge_evidence(evidence, existing.evidence)
             state = "open" if low_risk else "proposed"
@@ -2119,7 +2167,7 @@ class AgentHarnessService:
             await self.knowledge.repository.get(work.owner, ref.reference, ref.revision)
             for ref in work.evidence
         ]
-        owner_statement = any(
+        owner_statement = bool(originals) and all(
             original is not None
             and original.sent_by_owner
             and original.text.strip() == work.details.strip()

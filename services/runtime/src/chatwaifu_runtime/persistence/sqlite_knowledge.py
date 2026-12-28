@@ -12,6 +12,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import aiosqlite
 from chatwaifu_protocol.base import JsonObject, JsonValue
+from chatwaifu_protocol.harness import WorkItem
 from chatwaifu_protocol.memory import MemoryRecord
 
 from chatwaifu_runtime.knowledge.contracts import (
@@ -819,6 +820,97 @@ class SQLiteKnowledgeRepository:
         await self._save_receipt(c, owner, operation, digest, result)
         return result
 
+    async def _keep_verified_quote(
+        self, c: aiosqlite.Connection, owner: str, child: Record, withdrawn_id: str
+    ) -> bool:
+        """Re-anchor only exact, independently supported policy quotes in this room."""
+        if (
+            child.kind != "memory"
+            or child.origin.get("source_type") != "agent_harness"
+            or child.origin.get("acceptance") != "policy"
+            or not child.origin.get("memory_identity")
+            or child.origin.get("subject_policy") != "owner_statement"
+            or len(child.source_refs) < 2
+            or not child.text
+        ):
+            return False
+        row = await one(
+            c,
+            "SELECT w.payload FROM harness_work_items w JOIN harness_projections p "
+            "ON p.owner=w.owner AND p.work_item_id=w.work_item_id AND p.work_revision=w.revision "
+            "WHERE p.owner=? AND p.record_id=? AND p.record_revision=?",
+            (owner, child.record_id, child.revision),
+        )
+        if row is None:
+            return False
+        work = WorkItem.model_validate_json(str(row[0]))
+        if (
+            work.kind != "memory"
+            or work.state != "open"
+            or work.acceptance != "policy"
+            or work.details != child.text
+            or work.task_id is not None
+        ):
+            return False
+        remaining = [ref for ref in child.source_refs if ref.record_id != withdrawn_id]
+        if not remaining:
+            return False
+        timestamps: list[int] = []
+        for ref in remaining:
+            current = await one(
+                c,
+                "SELECT payload FROM knowledge_records WHERE owner=? AND record_id=? "
+                "AND revision=?",
+                (owner, ref.record_id, ref.revision),
+            )
+            if not current or not await self.eligible_in(c, owner, ref):
+                return False
+            original = Record.model_validate_json(str(current[0]))
+            if (
+                original.kind != "source"
+                or original.room_id != child.room_id
+                or not original.sent_by_owner
+                or original.text.strip() != child.text
+            ):
+                return False
+            timestamps.append(original.occurred_at)
+        evidence = [e for e in work.evidence if e.reference != withdrawn_id]
+        if [(e.reference, e.revision) for e in evidence] != [
+            (r.record_id, r.revision) for r in remaining
+        ]:
+            return False
+        updated = work.model_copy(update={"revision": work.revision + 1, "evidence": evidence})
+        await c.execute(
+            "UPDATE harness_work_items SET revision=?,payload=? WHERE owner=? AND work_item_id=?",
+            (updated.revision, updated.model_dump_json(), owner, work.work_item_id),
+        )
+        draft = RecordDraft.model_validate(
+            child.model_dump(exclude={"revision", "updated_at", "deleted"})
+            | {
+                "source_refs": remaining,
+                "occurred_at": max(timestamps),
+                "origin": {**child.origin, "work_revision": updated.revision},
+            }
+        )
+        receipt = await self._mutate(
+            c,
+            owner,
+            Mutation(
+                operation_id=uuid5(NAMESPACE_URL, f"{child.record_id}:v{updated.revision}"),
+                expected_revision=child.revision,
+                record=draft,
+            ),
+            trusted=True,
+        )
+        if receipt["status"] != "accepted":
+            raise KnowledgeConflict("independent_source_changed")
+        await c.execute(
+            "UPDATE harness_projections SET work_revision=?,record_revision=? "
+            "WHERE owner=? AND work_item_id=?",
+            (updated.revision, receipt["revision"], owner, work.work_item_id),
+        )
+        return True
+
     async def _scrub_forgotten(
         self,
         c: aiosqlite.Connection,
@@ -843,6 +935,10 @@ class SQLiteKnowledgeRepository:
             )
             for descendant in descendants:
                 child = Record.model_validate_json(str(descendant[0]))
+                if retain_source and await self._keep_verified_quote(
+                    c, owner, child, record.record_id
+                ):
+                    continue
                 draft = RecordDraft.model_validate(
                     child.model_dump(exclude={"revision", "deleted", "updated_at"})
                 )
