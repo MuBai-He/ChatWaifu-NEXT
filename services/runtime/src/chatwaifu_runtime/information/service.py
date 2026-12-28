@@ -204,6 +204,7 @@ class PersonalInformationService:
             "max_concurrent_batches": self.MAX_CONCURRENCY,
             "active_batches": self._active_batches,
             "supports_prior_knowledge": True,
+            "supports_source_withdrawal": True,
             "runtime_processing_supported": not self.local_only,
             "supported_sync_versions": ["1.0", "1.1"],
         }

@@ -70,8 +70,22 @@ class Record(RecordDraft):
 class Mutation(Contract):
     operation_id: UUID
     expected_revision: int = Field(ge=0)
-    action: Literal["upsert", "forget"] = "upsert"
+    action: Literal["upsert", "forget", "withdraw"] = "upsert"
     record: RecordDraft
+
+    @model_validator(mode="after")
+    def withdrawal_is_only_a_marker(self) -> Self:
+        if self.action == "withdraw" and (
+            self.record.kind != "source"
+            or self.record.origin != {"source_type": "wechat_root"}
+            or self.record.title
+            or self.record.text
+            or self.record.sender_name
+            or self.record.sender_id
+            or self.record.confirmed
+        ):
+            raise ValueError("invalid_source_withdrawal")
+        return self
 
 
 class PolicyMutation(Contract):

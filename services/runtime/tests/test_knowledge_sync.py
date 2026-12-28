@@ -1,11 +1,13 @@
 """Owner admission and durable sync semantics through actual Runtime HTTP/SQLite."""
 
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 from uuid import uuid4
 
 import pytest
+from chatwaifu_runtime.bootstrap.container import RuntimeContainer
 from chatwaifu_runtime.config.settings import Settings
 from chatwaifu_runtime.main import create_app
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx2 import Response
 
@@ -287,6 +289,94 @@ def test_forgetting_scrubs_old_sync_versions_and_retry_receipts(sync: SyncFixtur
             "/v1/knowledge/records/source:one", params={"session_id": s, "revision": 1}
         ).status_code
         == 404
+    )
+
+
+def test_withdrawal_hides_evidence_and_derivatives_but_preserves_private_archive(
+    sync: SyncFixture,
+) -> None:
+    c, session, device, push = sync
+    origin = {"source_type": "wechat_root"}
+    source = mutation(text="合成海崖标记", origin=origin)
+    child = mutation(
+        "memory:summary",
+        kind="memory",
+        title="合成派生结果",
+        confirmed=True,
+        source_refs=[{"record_id": "source:one", "revision": 1}],
+    )
+    assert push(source, child).status_code == 200
+    withdrawal = {**mutation(text="", origin=origin), "action": "withdraw"}
+    stale = push(withdrawal)
+    assert stale.status_code == 200, stale.text
+    assert stale.json()["receipts"][0]["status"] == "conflict"
+    assert stale.json()["receipts"][0]["revision"] == 1
+    assert "合成海崖" not in stale.text
+    withdrawal.update(expected_revision=1, operation_id=str(uuid4()))
+    reply = push(withdrawal)
+    assert reply.status_code == 200, reply.text
+    epoch = reply.json()["policy_epoch"]
+    ack = reply.json()["receipts"][0]
+    assert ack["status"] == "accepted" and ack["record"]["deleted"]
+    assert ack["revision"] == 2 and ack["record"]["text"] == ""
+    assert push(withdrawal).json()["receipts"][0] == ack
+    assert (
+        push({**withdrawal, "operation_id": str(uuid4())}, epoch=epoch).json()["receipts"][0][
+            "revision"
+        ]
+        == 2
+    )
+    for key in ("source:one", "memory:summary"):
+        for rev in ({}, {"revision": 1}):
+            assert (
+                c.get(
+                    f"/v1/knowledge/records/{key}", params={"session_id": session, **rev}
+                ).status_code
+                == 404
+            )
+    history = c.get(
+        "/v1/personal-information/sync/pull", params={"session_id": session, "device_id": device}
+    )
+    assert "合成海崖" not in history.text and "合成派生" not in history.text
+    assert "合成海崖" not in push(source).text
+    assert "合成派生" not in push(child).text
+    assert c.get("/v1/personal-information/status").json()["supports_source_withdrawal"]
+    assert c.portal
+    db = cast(RuntimeContainer, cast(FastAPI, c.app).state.container).database
+    row = c.portal.call(
+        db.fetchone,
+        "SELECT json_extract(payload,'$.text') FROM knowledge_versions "
+        "WHERE owner='local' AND record_id='source:one' AND revision=1",
+    )
+    assert row[0] == "合成海崖标记"
+    assert not c.portal.call(
+        db.fetchall,
+        "SELECT record_id FROM knowledge_fts WHERE record_id IN ('source:one','memory:summary')",
+    )
+    assert push({**mutation(revision=2), "action": "forget"}, epoch=epoch).status_code == 200
+    assert not c.portal.call(
+        db.fetchall, "SELECT 1 FROM knowledge_versions WHERE payload LIKE '%合成海崖%'"
+    )
+
+
+def test_withdrawal_can_precede_upload_without_overwriting_other_objects(sync: SyncFixture) -> None:
+    _, _, _, push = sync
+    tombstone = {**mutation(text="", origin={"source_type": "wechat_root"}), "action": "withdraw"}
+    invalid = {**tombstone, "record": {**tombstone["record"], "text": "不得携带正文"}}
+    assert push(invalid).status_code == 422
+    result = push(tombstone).json()
+    assert result["receipts"][0]["record"]["deleted"]
+    assert (
+        push(mutation(), epoch=result["policy_epoch"]).json()["receipts"][0]["discarded"]
+        == "forgotten_source"
+    )
+    mismatched = {
+        **tombstone,
+        "operation_id": str(uuid4()),
+        "record": {**tombstone["record"], "room_id": "room:other"},
+    }
+    assert (
+        push(mismatched, epoch=result["policy_epoch"]).json()["receipts"][0]["status"] == "blocked"
     )
 
 

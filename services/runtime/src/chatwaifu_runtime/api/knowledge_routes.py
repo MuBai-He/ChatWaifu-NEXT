@@ -275,6 +275,11 @@ async def record(
 
         if not await app.repository.eligible(
             owner, Citation(record_id=record_id, revision=current.revision)
+        ) or (
+            item.revision != current.revision
+            and not await app.repository.eligible(
+                owner, Citation(record_id=record_id, revision=item.revision), historical=True
+            )
         ):
             raise HTTPException(403, "source_excluded")
         return {

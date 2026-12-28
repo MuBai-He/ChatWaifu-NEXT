@@ -100,7 +100,7 @@ class KnowledgeService:
             body.policies
             or (
                 changed
-                and any(m.action == "forget" or m.expected_revision > 0 for m in body.mutations)
+                and any(m.action != "upsert" or m.expected_revision > 0 for m in body.mutations)
             )
         ):
             self.on_invalidate()

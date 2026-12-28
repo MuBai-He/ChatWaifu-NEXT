@@ -323,7 +323,8 @@ class SQLiteKnowledgeRepository:
                     )
                     if processing and processing[2] == "runtime":
                         if (
-                            body.schema_version == "1.1"
+                            not record.deleted
+                            and body.schema_version == "1.1"
                             and int(processing[1]) != body.processing_epoch
                         ):
                             raise KnowledgeConflict("processing_epoch_changed")
@@ -512,6 +513,41 @@ class SQLiteKnowledgeRepository:
         current = Record.model_validate_json(str(row["payload"])) if row else None
         revision = current.revision if current else 0
         result: JsonObject = {"operation_id": operation, "record_id": draft.record_id}
+        withdrawn = mutation.action == "withdraw"
+        if withdrawn:
+            # A recall is a privacy barrier even if the earlier upload was never
+            # acknowledged. Never echo its text or create a human edit conflict.
+            if current and (
+                current.room_id != draft.room_id
+                or current.kind != "source"
+                or (not current.deleted and current.origin.get("source_type") != "wechat_root")
+            ):
+                result.update({"status": "blocked", "reason": "identity_cannot_change"})
+            elif current and current.deleted:
+                result.update(
+                    {
+                        "status": "accepted",
+                        "record": current.model_dump(mode="json"),
+                        "revision": revision,
+                        "content_changed": False,
+                    }
+                )
+            elif revision != mutation.expected_revision:
+                result.update(
+                    {
+                        "status": "conflict",
+                        "reason": "source_revision_changed",
+                        "revision": revision,
+                        "current": Record(
+                            **draft.model_dump(), revision=revision, updated_at=current.updated_at
+                        ).model_dump(mode="json")
+                        if current
+                        else None,
+                    }
+                )
+            if "status" in result:
+                await self._save_receipt(c, owner, operation, digest, result)
+                return result
         if current is not None and current.deleted and mutation.action != "forget":
             result.update(
                 {
@@ -622,21 +658,25 @@ class SQLiteKnowledgeRepository:
             record = Record(
                 **draft.model_dump(),
                 revision=revision + 1,
-                deleted=mutation.action == "forget",
+                deleted=mutation.action != "upsert",
                 updated_at=now_ms(),
             )
             if record.deleted:
                 record = record.model_copy(
                     update={
                         "text": "",
-                        "title": "已遗忘",
-                        "origin": {},
+                        "title": "已撤回" if withdrawn else "已遗忘",
+                        "origin": {"source_type": "wechat_root", "withdrawn": True}
+                        if withdrawn
+                        else {},
                         "source_refs": [],
                         "sender_id": None,
                         "sender_name": "",
                     }
                 )
-                await self._scrub_forgotten(c, owner, record, cascade=cascade_forget)
+                await self._scrub_forgotten(
+                    c, owner, record, cascade=cascade_forget, retain_source=withdrawn
+                )
             if not trusted and record.kind != "source":
                 prior = current
                 origin = {
@@ -774,7 +814,13 @@ class SQLiteKnowledgeRepository:
         return result
 
     async def _scrub_forgotten(
-        self, c: aiosqlite.Connection, owner: str, record: Record, *, cascade: bool = True
+        self,
+        c: aiosqlite.Connection,
+        owner: str,
+        record: Record,
+        *,
+        cascade: bool = True,
+        retain_source: bool = False,
     ) -> None:
         if cascade:
             descendants = await c.execute_fetchall(
@@ -810,21 +856,14 @@ class SQLiteKnowledgeRepository:
                     cascade_forget=False,
                 )
         await forget_source_in(c, owner, record.record_id)
-        versions = await c.execute_fetchall(
-            ("SELECT revision,payload FROM knowledge_versions WHERE owner=? AND record_id=?"),
-            (owner, record.record_id),
-        )
-        for version in versions:
-            old = Record.model_validate_json(str(version[1]))
-            tombstone = record.model_copy(
-                update={"revision": int(version[0]), "updated_at": old.updated_at}
-            )
+        # WeChat recall revokes every live projection; only the private source
+        # archive retains historical bytes until the owner explicitly forgets it.
+        if not retain_source:
             await c.execute(
-                (
-                    "UPDATE knowledge_versions SET payload=? WHERE owner=? AND "
-                    "record_id=? AND revision=?"
-                ),
-                (tombstone.model_dump_json(), owner, record.record_id, int(version[0])),
+                "UPDATE knowledge_versions SET payload=json_set(?, '$.revision', revision,"
+                " '$.updated_at',json_extract(payload,'$.updated_at')) "
+                "WHERE owner=? AND record_id=?",
+                (record.model_dump_json(), owner, record.record_id),
             )
         await c.execute(
             (
@@ -1034,8 +1073,10 @@ class SQLiteKnowledgeRepository:
         else:
             row = await self.db.fetchone(
                 (
-                    "SELECT payload FROM knowledge_versions WHERE owner=? AND "
-                    "record_id=? AND revision=?"
+                    "SELECT CASE WHEN r.deleted THEN r.payload ELSE v.payload END "
+                    "FROM knowledge_versions v JOIN knowledge_records r "
+                    "ON r.owner=v.owner AND r.record_id=v.record_id WHERE v.owner=? AND "
+                    "v.record_id=? AND v.revision=?"
                 ),
                 (owner, record_id, revision),
             )
