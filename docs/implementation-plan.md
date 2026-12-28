@@ -2693,8 +2693,9 @@ Key architecture and invariants:
   fall back silently to the latest photo on search miss.
 - **Concurrency and lifecycle**: Query budget is strictly bounded (<= 1.5s). Fingerprints are
   snapshotted before and after `await` to prevent cross-route pollution.
-- **Stale vector and degraded retrieval policy**: For text embeddings, same-dimensional old vectors
-  participate in retrieval per user-accepted tradeoff, while dimension mismatches are skipped.
+- **Compatible vector policy (ADR 0038, revised 2026-12-27)**: Compare only the active
+  fingerprint for structured memory and the active space for photos. Keep lexical search
+  available when no compatible projection exists.
 - **Owner-approved manual rebuild UX**: Automatic background rebuild on save or startup is eliminated;
   manual "重建索引" button in Model Settings triggers singleflight cross-domain (memory and photo) rebuild.
   Saving changes to embedding provider/model/baseURL presents a warning modal with exact text; choosing

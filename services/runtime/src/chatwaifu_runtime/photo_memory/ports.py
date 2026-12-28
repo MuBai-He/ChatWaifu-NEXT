@@ -132,6 +132,7 @@ class PhotoSemanticPersistencePort(Protocol):
         scope: str,
         character_id: str,
         representation: str,
+        vector_space_id: str,
     ) -> int: ...
 
     async def delete_embedding(self, photo_id: UUID) -> None: ...

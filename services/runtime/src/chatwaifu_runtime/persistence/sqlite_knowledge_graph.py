@@ -66,23 +66,34 @@ class SQLiteKnowledgeGraph:
                 " AND r.room_id=p.room_id WHERE r.owner=knowledge_jobs.owner AND "
                 "r.record_id=knowledge_jobs.record_id AND p.excluded=1)"
             )
-            rows = list(
-                await c.execute_fetchall(
-                    (
-                        "SELECT j.*,r.payload FROM knowledge_jobs j JOIN "
-                        "knowledge_records r ON r.owner=j.owner AND "
-                        "r.record_id=j.record_id WHERE j.state='pending' AND "
-                        "j.next_attempt<=? AND (j.action='remove' OR (r.deleted=0 AND "
-                        "r.revision=j.revision)) ORDER BY CASE WHEN j.action='remove' "
-                        "THEN 0 ELSE 1 END,j.historical,j.created_at DESC LIMIT 100"
-                    ),
-                    (now,),
-                )
-            )
+            # Filter whole-room barriers and daily quotas *before* limiting the page.
+            # Cleanup itself must remain runnable even when history is disabled.
             day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+            rows = await c.execute_fetchall(
+                """
+                SELECT j.*, r.payload FROM knowledge_jobs j
+                JOIN knowledge_records r ON r.owner=j.owner AND r.record_id=j.record_id
+                WHERE j.state='pending' AND j.next_attempt<=? AND (
+                    j.action='remove' OR (
+                        r.deleted=0 AND r.revision=j.revision
+                        AND (j.owner, r.room_id) NOT IN (
+                            SELECT d.owner, dr.room_id FROM knowledge_jobs d
+                            JOIN knowledge_records dr
+                              ON dr.owner=d.owner AND dr.record_id=d.record_id
+                            WHERE d.action='remove' AND d.state IN ('pending','leased','failed')
+                        )
+                        AND (NOT j.historical OR (? AND (?<=0 OR j.owner NOT IN (
+                            SELECT owner FROM knowledge_owners
+                            WHERE history_day=? AND history_used>=?
+                        ))))
+                    )
+                )
+                ORDER BY CASE WHEN j.action='remove' THEN 0 ELSE 1 END,
+                         j.historical, j.created_at DESC LIMIT 100
+                """,
+                (now, self.history_enabled, self.history_limit, day, self.history_limit),
+            )
             for row in rows:
-                if row["historical"] and row["action"] != "remove" and not self.history_enabled:
-                    continue
                 owner = str(row["owner"])
                 state = await self.sources.ensure_owner_in(c, owner)
                 if str(state["history_day"]) != day:
@@ -90,13 +101,6 @@ class SQLiteKnowledgeGraph:
                         "UPDATE knowledge_owners SET history_day=?,history_used=0 WHERE owner=?",
                         (day, owner),
                     )
-                elif (
-                    row["historical"]
-                    and row["action"] != "remove"
-                    and self.history_limit > 0
-                    and int(state["history_used"]) >= self.history_limit
-                ):
-                    continue
                 if row["action"] == "index":
                     record = Record.model_validate_json(str(row["payload"]))
                     if not await self.sources.eligible_in(
@@ -110,18 +114,6 @@ class SQLiteKnowledgeGraph:
                             ),
                             (row["job_id"],),
                         )
-                        continue
-                    pending_removal = await one(
-                        c,
-                        (
-                            "SELECT 1 FROM knowledge_jobs j JOIN knowledge_records r ON "
-                            "r.owner=j.owner AND r.record_id=j.record_id WHERE j.owner=? AND "
-                            "r.room_id=? AND j.action='remove' AND j.state IN "
-                            "('pending','leased','failed') LIMIT 1"
-                        ),
-                        (owner, record.room_id),
-                    )
-                    if pending_removal:
                         continue
                 lease = str(uuid4())
                 epoch = int(state["policy_epoch"])

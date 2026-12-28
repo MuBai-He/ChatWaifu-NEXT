@@ -2,7 +2,7 @@
 
 This is intentionally a focused guard, not a claim that every architecture rule
 can be proven statically. It protects the boundaries made explicit in the current
-hardening slice: heavy model SDKs stay out of Runtime, conversation and Runtime
+hardening slice: heavy model SDKs stay out of Runtime, conversation, memory and Runtime
 Skills use repository ports, and Web never embeds direct provider integrations.
 """
 
@@ -93,6 +93,7 @@ def forbidden_python_imports(runtime_root: Path = RUNTIME_ROOT) -> list[Violatio
     violations: list[Violation] = []
     persistence_isolated_domains = (
         runtime_root / "conversation",
+        runtime_root / "memory",
         runtime_root / "runtime_skills",
     )
     for path in runtime_root.rglob("*.py"):

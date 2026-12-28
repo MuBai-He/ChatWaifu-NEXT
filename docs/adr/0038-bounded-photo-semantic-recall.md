@@ -60,12 +60,12 @@ polluting `MemoryRecord` or `memory_embeddings`.
    - Route and fingerprint changes snapshot the model fingerprint before and after each `await`.
      In-flight embeddings computed under an obsolete model route are discarded safely.
 
-5. **Stale Vector Policy and Degraded Retrieval Tradeoff**:
-   - For the current TEXT representation (`photo_description_v1`), old-model embeddings of the SAME
-     dimension participate in semantic search rather than being excluded or paused.
-   - The user explicitly accepted the degraded retrieval tradeoff: comparing vectors from different
-     embedding models may cause lower similarity accuracy, false positives, or false negatives, but
-     preserves immediate recall availability without forced downtime.
+5. **Compatible vector spaces (owner revision, 2026-12-27)**:
+   - This supersedes the previous same-dimension fallback. Structured memories require the
+     current model fingerprint. Photo descriptions require the current vector space ID.
+     Equal dimensions alone do not establish compatible coordinates.
+   - Queries recheck the route after asynchronous work. A miss leaves the existing lexical
+     retrieval path available. Switching routes and querying do not purge or rebuild indexes.
    - Embeddings with mismatched vector dimensions or non-finite values are safely skipped during cosine
      ranking without crashing the search.
    - Future multimodal expansion is reserved via typed discriminated `PhotoEmbeddingInput` (TEXT vs IMAGE);
@@ -77,7 +77,7 @@ polluting `MemoryRecord` or `memory_embeddings`.
      re-indexing across both structured memory (`memory_records`) and retained photos (`photo_assets`).
    - Upon saving changes to embedding `provider`, `model`, or `base_url`, a warning modal is presented with
      EXACT text:
-     `embedding 模型已更换，现有索引仍由旧模型生成。不重建可能导致漏检、错误匹配或相关度下降；向量维度不兼容的条目将无法参与语义检索。建议重建索引。`
+     `记忆和照片只会使用与当前模型兼容的向量。没有兼容向量时，仍可按文字搜索。重建索引可让新模型检索已有内容。`
    - Modal actions provide "重建索引" and "稍后". Choosing "稍后" or dismissing via Escape closes the modal
      with zero rebuild calls, leaving normal retrieval enabled.
    - Modifying non-route attributes (`api_key`, `timeout_seconds`, `context_window`), saving unchanged
@@ -93,8 +93,8 @@ polluting `MemoryRecord` or `memory_embeddings`.
 - Ambiguity and miss policies reduce false recall and incorrect image grounding.
 - Decoupling embeddings from core photo storage ensures zero data loss or database corruption if
   an embedding model provider is swapped or unavailable.
-- Stale vector participation avoids artificial retrieval pause while giving users full manual control
-  over index rebuild timing.
+- Semantic recall may be incomplete until compatible vectors exist. The owner retains control
+  over manual rebuild timing. A rebuild can replace previous projections.
 - Automated tests pass across backend and web UI; live real-model WeChat acceptance remains pending
   (Issue #24 deferred).
 

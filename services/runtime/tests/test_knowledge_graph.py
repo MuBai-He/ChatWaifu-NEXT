@@ -305,8 +305,9 @@ async def test_excluded_relation_cannot_be_corrected_back_into_visibility(
         )
 
 
+@pytest.mark.parametrize("renewal_error", [False, True])
 async def test_revoked_episode_does_not_stop_worker_or_publish_late_result(
-    graph: GraphFixture, monkeypatch: pytest.MonkeyPatch
+    graph: GraphFixture, monkeypatch: pytest.MonkeyPatch, renewal_error: bool
 ) -> None:
     import asyncio
 
@@ -319,6 +320,8 @@ async def test_revoked_episode_does_not_stop_worker_or_publish_late_result(
 
     async def renew(job: JsonObject) -> bool:
         await revoke.wait()
+        if renewal_error and not stopped.is_set():
+            raise OSError("transient renewal failure")
         return await original_renew(job)
 
     monkeypatch.setattr(jobs, "renew", renew)
@@ -428,6 +431,32 @@ async def test_external_worker_shutdown_still_propagates(
     row = await jobs.db.fetchone("SELECT state,error_code FROM knowledge_jobs")
     assert row is not None
     assert tuple(row) == ("pending", "cancelled")
+
+
+async def test_failed_removal_does_not_hide_another_rooms_ready_job(graph: GraphFixture) -> None:
+    sources, jobs = graph
+    other = message("independent")
+    other.record.room_id = "room:two"
+    await sources.push("local", body(other))
+    await sources.push("local", body(*(message(str(n)) for n in range(100))))
+    # A previous deletion needs repair. All 100 newer entries must stay fenced.
+    await jobs.db.execute(
+        "UPDATE knowledge_jobs SET created_at=0 WHERE record_id='source:independent'"
+    )
+    await jobs.db.execute(
+        "INSERT INTO knowledge_jobs (job_id,owner,record_id,revision,policy_epoch,"
+        "action,state,historical,created_at) "
+        "VALUES ('cleanup','local','source:0',0,0,'remove','failed',0,0)"
+    )
+    job = await jobs.claim()
+    assert job and Record.model_validate(job["record"]).room_id == "room:two"
+    assert await jobs.publish(job, Projection())
+    assert await jobs.claim() is None
+    await jobs.retry_failed("local")
+    cleanup = await jobs.claim()
+    assert cleanup and cleanup["action"] == "remove"
+    assert await jobs.complete_removal(cleanup)
+    assert await jobs.claim() is not None
 
 
 async def test_explicit_unlimited_history_bypasses_daily_cap(graph: GraphFixture) -> None:

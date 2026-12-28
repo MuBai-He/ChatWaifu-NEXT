@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import math
 from collections.abc import Callable, Coroutine, Sequence
@@ -14,12 +13,10 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from chatwaifu_protocol.photo_memory import SavedPhoto
 from chatwaifu_runtime.config.settings import StorageConfig
 from chatwaifu_runtime.persistence.database import Database
 from chatwaifu_runtime.persistence.sqlite_photo_memory import SQLitePhotoMemoryRepository
 from chatwaifu_runtime.persistence.sqlite_photo_semantic import SQLitePhotoSemanticAdapter
-from chatwaifu_runtime.photo_memory.models import PhotoSaveCandidate
 from chatwaifu_runtime.photo_memory.ports import (
     DocumentRepresentationKind,
     EmbeddingDescriptor,
@@ -38,17 +35,8 @@ from chatwaifu_runtime.photo_memory.semantic import (
     validate_embedding_vector,
 )
 from chatwaifu_runtime.providers.model_config import UnsupportedEmbeddingModalityError
-from PIL import Image
 
-
-def make_test_png(color: tuple[int, int, int] | None = None) -> bytes:
-    if color is None:
-        u = uuid4().int
-        color = (u % 256, (u >> 8) % 256, (u >> 16) % 256)
-    img = Image.new("RGB", (1, 1), color)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
+from services.runtime.tests.photo_support import seed_photo
 
 
 def _make_unit_vector(dim: int, seed: int) -> list[float]:
@@ -141,97 +129,6 @@ async def test_db(tmp_path: Path):
         await db.close()
 
 
-async def _seed_source_chain(
-    db: Database,
-    scope: str = "local",
-    character_id: str = "ayachi_nene",
-    caption: str = "my photo caption",
-) -> tuple[str, str, str]:
-    conn_id = str(uuid4())
-    gen_id = str(uuid4())
-    session_id = str(uuid4())
-    turn_id = str(uuid4())
-    binding_id = str(uuid4())
-    channel_turn_id = str(uuid4())
-    now = datetime.now(UTC).isoformat()
-    sc_json = json.dumps(
-        {"connection_id": conn_id, "principal_scope": scope, "chat_type": "direct"}
-    )
-
-    async with db.transaction() as conn:
-        await conn.execute(
-            """
-            INSERT INTO channel_connections (
-                connection_id, provider_id, name, character_id, principal_scope,
-                enabled, access_token_hash, created_at, updated_at
-            ) VALUES (?, 'weixin_ilink', 'test-conn', ?, ?, 1, 'hash', ?, ?)
-            """,
-            (conn_id, character_id, scope, now, now),
-        )
-        await conn.execute(
-            """
-            INSERT INTO sessions (
-                session_id, character_id, state,
-                conversation_state, revision, next_sequence,
-                created_at, updated_at
-            ) VALUES (?, ?, 'ready', 'idle', 0, 1, ?, ?)
-            """,
-            (session_id, character_id, now, now),
-        )
-        await conn.execute(
-            """
-            INSERT INTO turns (
-                turn_id, session_id, role, committed_text,
-                created_at, generation_id, source_context_json
-            ) VALUES (?, ?, 'user', ?, ?, ?, ?)
-            """,
-            (turn_id, session_id, caption, now, gen_id, sc_json),
-        )
-        await conn.execute(
-            """
-            INSERT INTO generations (
-                generation_id, session_id, turn_id, state, backend_kind, started_at
-            ) VALUES (?, ?, ?, 'completed', 'local', ?)
-            """,
-            (gen_id, session_id, turn_id, now),
-        )
-        await conn.execute(
-            """
-            INSERT INTO channel_bindings (
-                binding_id, connection_id, conversation_key,
-                sender_key, session_id, created_at, updated_at
-            ) VALUES (?, ?, 'conv-key', 'sender-key', ?, ?, ?)
-            """,
-            (binding_id, conn_id, session_id, now, now),
-        )
-        await conn.execute(
-            """
-            INSERT INTO channel_turns (
-                channel_turn_id, connection_id, binding_id, external_message_id,
-                content_sha256, conversation_key, sender_key, principal_scope,
-                session_id, turn_id, generation_id, status, accepted_at,
-                created_at, updated_at
-            ) VALUES (
-                ?, ?, ?, 'ext-msg', 'hash', 'conv-key', 'sender-key',
-                ?, ?, ?, ?, 'completed', ?, ?, ?
-            )
-            """,
-            (
-                channel_turn_id,
-                conn_id,
-                binding_id,
-                scope,
-                session_id,
-                turn_id,
-                gen_id,
-                now,
-                now,
-                now,
-            ),
-        )
-    return conn_id, gen_id, session_id
-
-
 async def _create_active_generation_for_recall(
     db: Database, scope: str = "local", character_id: str = "ayachi_nene"
 ) -> UUID:
@@ -280,48 +177,6 @@ async def _create_active_generation_for_recall(
     return generation_id
 
 
-async def _seed_photo(
-    db: Database,
-    repo: SQLitePhotoMemoryRepository,
-    scope: str = "local",
-    character_id: str = "ayachi_nene",
-    title: str = "海边落日",
-    description: str = "远处的红色灯塔，前景有两只蓝色小船",
-    keywords: tuple[str, ...] = ("灯塔", "小船", "海边"),
-    caption: str = "今天天气很好",
-    data: bytes | None = None,
-) -> SavedPhoto:
-    if data is None:
-        data = make_test_png()
-    conn_id, gen_id, _ = await _seed_source_chain(
-        db, scope=scope, character_id=character_id, caption=caption
-    )
-    settings = await repo.get_settings(scope, character_id)
-    if not settings.retention_enabled:
-        settings = await repo.update_settings(
-            scope, character_id, retention_enabled=True, expected_revision=settings.revision
-        )
-    saved = await repo.save(
-        scope,
-        character_id,
-        PhotoSaveCandidate(
-            data=data,
-            mime_type="image/png",
-            width=1,
-            height=1,
-            title=title,
-            description=description,
-            confidence=0.95,
-            keywords=keywords,
-            source_connection_id=UUID(conn_id),
-            generation_id=UUID(gen_id),
-        ),
-        expected_revision=settings.revision,
-    )
-    assert saved is not None
-    return saved
-
-
 # ---------------------------------------------------------------------------
 # Test 1: Migration 26 schema, representation, vector_space_id, route_generation
 # ---------------------------------------------------------------------------
@@ -347,7 +202,7 @@ async def test_migration_26_schema_and_triggers(test_db: Database) -> None:
     assert "photo_assets_after_delete_embeddings" in triggers
 
     repo = SQLitePhotoMemoryRepository(test_db)
-    photo = await _seed_photo(test_db, repo)
+    photo = await seed_photo(test_db, repo)
     adapter = SQLitePhotoSemanticAdapter(test_db)
     inserted = await adapter.upsert_embedding(
         "local",
@@ -379,7 +234,7 @@ async def test_search_operation_strictly_bounded_timeout(test_db: Database) -> N
     provider = FakeNeuralEmbeddingProvider()
     provider.hang_seconds = 5.0  # Provider hangs 5 seconds
 
-    photo = await _seed_photo(test_db, repo)
+    photo = await seed_photo(test_db, repo)
     # Manually insert indexed projection so pre-check passes
     await adapter.upsert_embedding(
         "local",
@@ -433,7 +288,7 @@ async def test_route_switch_interleaving_a_b_a_active_generation_fence(test_db: 
     adapter = SQLitePhotoSemanticAdapter(test_db)
     provider = FakeNeuralEmbeddingProvider(vector_space_id="model_a_space")
 
-    photo = await _seed_photo(test_db, repo)
+    photo = await seed_photo(test_db, repo)
     service = PhotoSemanticService(adapter, provider)
 
     # Generation 1 (Route A)
@@ -550,7 +405,7 @@ async def test_independent_accepted_negative_examples_score_below_threshold(
     recall_service = PhotoRecallService(repo, semantic_service=service)
 
     # Seed the 4 official benchmark descriptions
-    p1 = await _seed_photo(
+    p1 = await seed_photo(
         test_db,
         repo,
         title="照片",
@@ -561,7 +416,7 @@ async def test_independent_accepted_negative_examples_score_below_threshold(
         ),
         keywords=("city", "architecture"),
     )
-    p2 = await _seed_photo(
+    p2 = await seed_photo(
         test_db,
         repo,
         title="照片",
@@ -572,7 +427,7 @@ async def test_independent_accepted_negative_examples_score_below_threshold(
         ),
         keywords=("birthday", "cake"),
     )
-    p3 = await _seed_photo(
+    p3 = await seed_photo(
         test_db,
         repo,
         title="照片",
@@ -582,7 +437,7 @@ async def test_independent_accepted_negative_examples_score_below_threshold(
         ),
         keywords=("cat", "pet"),
     )
-    p4 = await _seed_photo(
+    p4 = await seed_photo(
         test_db,
         repo,
         title="照片",
@@ -680,7 +535,7 @@ async def test_positive_semantic_recall_with_generic_titles(test_db: Database) -
 
     service.start()
 
-    p1 = await _seed_photo(
+    p1 = await seed_photo(
         test_db,
         repo,
         title="照片",
@@ -691,7 +546,7 @@ async def test_positive_semantic_recall_with_generic_titles(test_db: Database) -
         ),
         keywords=("city",),
     )
-    p2 = await _seed_photo(
+    p2 = await seed_photo(
         test_db,
         repo,
         title="照片",
@@ -784,7 +639,7 @@ async def test_unrelated_ordinary_chats_make_zero_provider_calls(test_db: Databa
     service = PhotoSemanticService(adapter, provider)
     recall_service = PhotoRecallService(repo, semantic_service=service)
 
-    await _seed_photo(test_db, repo, caption="灯塔与海边小船")
+    await seed_photo(test_db, repo, caption="灯塔与海边小船")
     generation_id = await _create_active_generation_for_recall(test_db)
 
     result = await recall_service.recall(
@@ -827,7 +682,7 @@ async def test_multimodal_contract_and_image_modality_fails_closed() -> None:
 async def test_mixed_representations_not_fused_or_compared(test_db: Database) -> None:
     repo = SQLitePhotoMemoryRepository(test_db)
     adapter = SQLitePhotoSemanticAdapter(test_db)
-    photo = await _seed_photo(test_db, repo)
+    photo = await seed_photo(test_db, repo)
 
     # Insert vector under visual representation
     await adapter.upsert_embedding(
@@ -896,7 +751,7 @@ async def test_photos_never_enter_memory_records_or_memory_embeddings(test_db: D
     provider = FakeNeuralEmbeddingProvider()
     service = PhotoSemanticService(adapter, provider)
 
-    photo = await _seed_photo(
+    photo = await seed_photo(
         test_db, repo, title="特别红屋顶", description="红色的屋顶与钟楼", keywords=("红屋顶",)
     )
     service.start()
@@ -999,8 +854,8 @@ async def test_ambiguity_gap_threshold_boundary(test_db: Database) -> None:
     provider = FakeNeuralEmbeddingProvider(dim=2048)
     service = PhotoSemanticService(adapter, provider)
 
-    p1 = await _seed_photo(test_db, repo, title="照片A")
-    p2 = await _seed_photo(test_db, repo, title="照片B")
+    p1 = await seed_photo(test_db, repo, title="照片A")
+    p2 = await seed_photo(test_db, repo, title="照片B")
 
     service.start()
     v_base = _make_unit_vector(2048, 5001)
@@ -1060,7 +915,7 @@ async def test_ambiguity_gap_threshold_boundary(test_db: Database) -> None:
 @pytest.mark.asyncio
 async def test_manual_policy_no_startup_query_or_route_change_backfill(test_db: Database) -> None:
     repo = SQLitePhotoMemoryRepository(test_db)
-    await _seed_photo(test_db, repo)
+    await seed_photo(test_db, repo)
     provider = FakeNeuralEmbeddingProvider()
     service = PhotoSemanticService(SQLitePhotoSemanticAdapter(test_db), provider)
     service.start()
@@ -1075,7 +930,7 @@ async def test_manual_policy_no_startup_query_or_route_change_backfill(test_db: 
 @pytest.mark.asyncio
 async def test_incremental_capacity_and_shutdown_are_bounded(test_db: Database) -> None:
     repo = SQLitePhotoMemoryRepository(test_db)
-    photo = await _seed_photo(test_db, repo)
+    photo = await seed_photo(test_db, repo)
     provider = FakeNeuralEmbeddingProvider()
     entered = asyncio.Event()
     released = asyncio.Event()
@@ -1099,7 +954,7 @@ async def test_incremental_capacity_and_shutdown_are_bounded(test_db: Database) 
 @pytest.mark.asyncio
 async def test_restart_epoch_can_replace_prior_high_generation(test_db: Database) -> None:
     repo = SQLitePhotoMemoryRepository(test_db)
-    photo = await _seed_photo(test_db, repo)
+    photo = await seed_photo(test_db, repo)
     adapter = SQLitePhotoSemanticAdapter(test_db)
     provider = FakeNeuralEmbeddingProvider(dim=3)
     desc = provider.describe()
@@ -1133,7 +988,7 @@ async def test_four_photo_incremental_batch_preserves_capacity_and_route_fence(
     test_db: Database, cancel_on_second: bool
 ) -> None:
     repo = SQLitePhotoMemoryRepository(test_db)
-    photos = tuple([await _seed_photo(test_db, repo) for _ in range(4)])
+    photos = tuple([await seed_photo(test_db, repo) for _ in range(4)])
     provider = FakeNeuralEmbeddingProvider(dim=8)
     entered = asyncio.Event()
     release = asyncio.Event()

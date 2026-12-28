@@ -66,7 +66,17 @@ class KnowledgeIndexer:
             nonlocal lease_lost
             while True:
                 await asyncio.sleep(self.lease_interval)
-                if not await self.jobs.renew(job):
+                try:
+                    renewed = await self.jobs.renew(job)
+                except Exception as error:
+                    # An uncertain lease cannot authorize more work. Release only our
+                    # own active ticket; fail() is a no-op after a successful commit.
+                    logging.getLogger(__name__).warning(
+                        "knowledge_lease_renewal_failed",
+                        extra={"error_code": type(error).__name__, "job_id": job["job_id"]},
+                    )
+                    renewed = False
+                if not renewed:
                     lease_lost = True
                     episode.cancel()
                     return
@@ -93,7 +103,4 @@ class KnowledgeIndexer:
             return True
         finally:
             heartbeat.cancel()
-            try:
-                await heartbeat
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(heartbeat, return_exceptions=True)

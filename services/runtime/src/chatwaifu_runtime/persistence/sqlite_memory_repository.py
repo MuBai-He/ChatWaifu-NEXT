@@ -385,6 +385,21 @@ class SQLiteMemoryRepository(MemoryRepository):
             if stale is not None:
                 raise ValueError("memory evidence predates scope reset")
 
+    @staticmethod
+    async def _supersede_active(
+        connection: aiosqlite.Connection,
+        target: UUID,
+        changed_at: datetime,
+        expected_pin: bool | None,
+    ) -> None:
+        async with connection.execute(
+            "UPDATE memory_records SET state='superseded', updated_at=? "
+            "WHERE memory_id=? AND state='active' AND (? IS NULL OR pinned=?)",
+            (changed_at.isoformat(), str(target), expected_pin, expected_pin),
+        ) as cursor:
+            if cursor.rowcount != 1:
+                raise RuntimeError("memory target changed; refresh before correcting it")
+
     async def save_proposal_and_record_atomically(
         self,
         *,
@@ -392,6 +407,7 @@ class SQLiteMemoryRepository(MemoryRepository):
         record: MemoryRecord,
         sources: Sequence[MemorySource],
         supersede_target: UUID | None = None,
+        expected_target_pin: bool | None = None,
     ) -> None:
         if not sources:
             raise ValueError("memory records require at least one source")
@@ -430,13 +446,8 @@ class SQLiteMemoryRepository(MemoryRepository):
 
             if not rec_exists:
                 if supersede_target is not None:
-                    await connection.execute(
-                        (
-                            "\n                        UPDATE memory_records SET state = "
-                            "'superseded', updated_at = ?\n                        WHERE "
-                            "memory_id = ? AND state = 'active'\n                        "
-                        ),
-                        (record.created_at.isoformat(), str(supersede_target)),
+                    await self._supersede_active(
+                        connection, supersede_target, record.created_at, expected_target_pin
                     )
                 await connection.execute(
                     (
@@ -517,14 +528,13 @@ class SQLiteMemoryRepository(MemoryRepository):
         self, memory_id: UUID, pinned: bool, changed_at: datetime
     ) -> MemoryRecord | None:
         async with self._database.transaction() as connection:
-            await connection.execute(
-                (
-                    "\n                UPDATE memory_records SET pinned = ?, updated_at = ?\n"
-                    "                WHERE memory_id = ? AND state = 'active'\n              "
-                    "  "
-                ),
+            async with connection.execute(
+                "UPDATE memory_records SET pinned=?, updated_at=? "
+                "WHERE memory_id=? AND state='active'",
                 (int(pinned), changed_at.isoformat(), str(memory_id)),
-            )
+            ) as cursor:
+                if cursor.rowcount != 1:
+                    return None
         return await self.get(memory_id)
 
     async def save_proposal(self, proposal: MemoryProposal) -> None:
@@ -580,6 +590,7 @@ class SQLiteMemoryRepository(MemoryRepository):
         record: MemoryRecord,
         sources: Sequence[MemorySource],
         supersede_target: UUID | None = None,
+        expected_target_pin: bool | None = None,
         decided_at: datetime,
     ) -> bool:
         if not sources:
@@ -600,13 +611,8 @@ class SQLiteMemoryRepository(MemoryRepository):
             if not updated:
                 return False
             if supersede_target is not None:
-                await connection.execute(
-                    (
-                        "\n                    UPDATE memory_records SET state = "
-                        "'superseded', updated_at = ?\n                    WHERE memory_id = "
-                        "? AND state = 'active'\n                    "
-                    ),
-                    (record.created_at.isoformat(), str(supersede_target)),
+                await self._supersede_active(
+                    connection, supersede_target, record.created_at, expected_target_pin
                 )
             await connection.execute(
                 (

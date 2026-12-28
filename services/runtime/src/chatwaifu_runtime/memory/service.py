@@ -459,57 +459,13 @@ class MemoryService:
             raise RuntimeError("memory proposal is not permitted by policy")
 
         draft = proposal.candidate
-        if proposal.target_memory_id is not None:
-            target = await self._repository.get(proposal.target_memory_id)
-            if target is None:
-                raise KeyError("memory target not found")
-            await self._assert_visible(session_id, target.namespace)
-            await self._revoke_context([target.namespace])
-        evidence: list[MemoryEventEvidence] = []
-        for event_id in proposal.evidence_event_ids:
-            item = await self._repository.event_evidence(event_id)
-            if item is None:
-                raise ValueError(f"memory evidence event does not exist: {event_id}")
-            await self._assert_visible(item.session_id, draft.namespace)
-            evidence.append(item)
-        record = MemoryRecord(
-            **draft.model_dump(),
-            memory_id=uuid4(),
-            source_event_ids=[item.event_id for item in evidence],
-            origin_proposal_id=proposal.proposal_id,
-            valid_from=draft.observed_at,
-            state="active",
-            supersedes=proposal.target_memory_id,
-            pinned=draft.kind == "core",
-            created_at=now,
-            updated_at=now,
-        )
-        sources = [
-            MemorySource(
-                source_id=uuid4(),
-                memory_id=record.memory_id,
-                source_event_id=item.event_id,
-                session_id=item.session_id,
-                turn_id=item.turn_id,
-                source_kind=(
-                    "assistant_spoken"
-                    if item.event_type == "assistant.spoken_text_committed"
-                    else "assistant_delivered"
-                    if item.event_type == "channel.delivery_plan_completed"
-                    else "user_turn"
-                    if item.event_type == "user.turn_committed"
-                    else "memory_management"
-                ),
-                created_at=now,
-                channel_attribution=item.channel_attribution,
-            )
-            for item in evidence
-        ]
+        record, sources, target_pin = await self._prepare_record(session_id, proposal, draft, now)
         accepted_ok = await self._repository.accept_proposal_atomically(
             proposal_id=proposal_id,
             record=record,
             sources=sources,
             supersede_target=proposal.target_memory_id,
+            expected_target_pin=target_pin,
             decided_at=now,
         )
         if not accepted_ok:
@@ -517,47 +473,7 @@ class MemoryService:
 
         if self.knowledge_supersede is not None:
             await self.knowledge_supersede(session_id, proposal.proposal_id, draft)
-        try:
-            await self._semantic_index.upsert(record)
-        except Exception as error:
-            logger.warning(
-                "memory semantic indexing failed",
-                extra={"memory_id": str(record.memory_id), "error": type(error).__name__},
-            )
-        try:
-            await self._temporal_graph.upsert(record)
-        except Exception as error:
-            logger.warning(
-                "memory temporal graph indexing failed",
-                extra={"memory_id": str(record.memory_id), "error": type(error).__name__},
-            )
-        if proposal.target_memory_id:
-            try:
-                await self._semantic_index.delete(proposal.target_memory_id)
-                await self._temporal_graph.delete(proposal.target_memory_id)
-            except Exception:
-                pass
-            await self._emit(
-                session_id,
-                evidence[0].turn_id if evidence else None,
-                "memory.superseded",
-                {
-                    "memory_id": str(proposal.target_memory_id),
-                    "superseded_by": str(record.memory_id),
-                },
-                causation_id=evidence[0].event_id if evidence else None,
-            )
-        await self._emit(
-            session_id,
-            evidence[0].turn_id if evidence else None,
-            "memory.committed",
-            {
-                "memory_id": str(record.memory_id),
-                "kind": record.kind,
-                "policy": "explicit",
-            },
-            causation_id=evidence[0].event_id if evidence else None,
-        )
+        await self._publish_commit(session_id, record, sources[0])
         return proposal.model_copy(
             update={
                 "status": "accepted",
@@ -590,35 +506,20 @@ class MemoryService:
         extracted = replace(
             extracted, draft=extracted.draft.model_copy(update={"subject_id": current.subject_id})
         )
+        corrected_id = uuid4()
         proposal = await self._process_candidate(
             session_id,
             None,
             management_event.event_id,
             extracted,
             target_override=memory_id,
+            memory_id_override=corrected_id,
         )
         if proposal.status != "accepted":
             raise RuntimeError("sensitive corrections require proposal confirmation")
-        records = await self._repository.list_records(
-            include_tombstoned=True, namespace=current.namespace
-        )
-        corrected = next(
-            (
-                record
-                for record in records
-                if record.supersedes == memory_id and record.state == "active"
-            ),
-            None,
-        )
-        if corrected is None:
-            raise RuntimeError("corrected memory record was not created")
-        if current.pinned and not corrected.pinned:
-            pinned = await self._repository.set_pinned(corrected.memory_id, True, datetime.now(UTC))
-            if pinned is None:
-                raise RuntimeError("corrected memory record could not preserve pinned state")
-            await self._semantic_index.upsert(pinned)
-            await self._temporal_graph.upsert(pinned)
-            corrected = pinned
+        corrected = await self._repository.get(corrected_id)
+        if corrected is None or corrected.state != "active":
+            raise RuntimeError("corrected memory is no longer active")
         return corrected
 
     async def set_pinned(self, session_id: UUID, memory_id: UUID, pinned: bool) -> MemoryRecord:
@@ -1320,22 +1221,8 @@ class MemoryService:
                 memory_id_override=memory_id_override,
                 source_id_override=source_id_override,
             )
-            await self._emit(
-                session_id,
-                turn_id,
-                "memory.proposed",
-                {
-                    "proposal_id": str(proposal.proposal_id),
-                    "operation": proposal.operation,
-                    "status": proposal.status,
-                    "kind": draft.kind,
-                    "sensitivity": draft.sensitivity.value,
-                },
-                causation_id=source_event_id,
-            )
-            return proposal
-
-        await self._repository.save_proposal(proposal)
+        else:
+            await self._repository.save_proposal(proposal)
         await self._emit(
             session_id,
             turn_id,
@@ -1436,12 +1323,41 @@ class MemoryService:
             await self._assert_conversational_target(
                 primary_evidence, draft, proposal.target_memory_id
             )
+        record, sources, target_pin = await self._prepare_record(
+            session_id,
+            proposal,
+            draft,
+            datetime.now(UTC),
+            memory_id_override=memory_id_override,
+            source_id_override=source_id_override,
+        )
+        await self._repository.save_proposal_and_record_atomically(
+            proposal=proposal,
+            record=record,
+            sources=sources,
+            supersede_target=proposal.target_memory_id,
+            expected_target_pin=target_pin,
+        )
+        await self._publish_commit(session_id, record, sources[0])
+        return record
+
+    async def _prepare_record(
+        self,
+        session_id: UUID,
+        proposal: MemoryProposal,
+        draft: MemoryRecordDraft,
+        now: datetime,
+        *,
+        memory_id_override: UUID | None = None,
+        source_id_override: UUID | None = None,
+    ) -> tuple[MemoryRecord, list[MemorySource], bool | None]:
+        target = None
+        if proposal.target_memory_id is not None:
             target = await self._repository.get(proposal.target_memory_id)
             if target is None:
                 raise KeyError("memory target not found")
             await self._assert_visible(session_id, target.namespace)
             await self._revoke_context([target.namespace])
-        now = datetime.now(UTC)
         evidence: list[MemoryEventEvidence] = []
         for event_id in proposal.evidence_event_ids:
             item = await self._repository.event_evidence(event_id)
@@ -1449,6 +1365,11 @@ class MemoryService:
                 raise ValueError(f"memory evidence event does not exist: {event_id}")
             await self._assert_visible(item.session_id, draft.namespace)
             evidence.append(item)
+        target_pin = (
+            target.pinned
+            if target is not None and evidence[0].event_type == "memory.proposed"
+            else None
+        )
         record = MemoryRecord(
             **draft.model_dump(),
             memory_id=memory_id_override or uuid4(),
@@ -1457,7 +1378,7 @@ class MemoryService:
             valid_from=draft.observed_at,
             state="active",
             supersedes=proposal.target_memory_id,
-            pinned=draft.kind == "core",
+            pinned=draft.kind == "core" or target_pin is True,
             created_at=now,
             updated_at=now,
         )
@@ -1486,12 +1407,11 @@ class MemoryService:
             )
             for item in evidence
         ]
-        await self._repository.save_proposal_and_record_atomically(
-            proposal=proposal,
-            record=record,
-            sources=sources,
-            supersede_target=proposal.target_memory_id,
-        )
+        return record, sources, target_pin
+
+    async def _publish_commit(
+        self, session_id: UUID, record: MemoryRecord, source: MemorySource
+    ) -> None:
         try:
             await self._semantic_index.upsert(record)
         except Exception as error:
@@ -1506,34 +1426,36 @@ class MemoryService:
                 "memory temporal graph indexing failed",
                 extra={"memory_id": str(record.memory_id), "error": type(error).__name__},
             )
-        if proposal.target_memory_id:
+        if record.supersedes:
             try:
-                await self._semantic_index.delete(proposal.target_memory_id)
-                await self._temporal_graph.delete(proposal.target_memory_id)
-            except Exception:
-                pass
+                await self._semantic_index.delete(record.supersedes)
+                await self._temporal_graph.delete(record.supersedes)
+            except Exception as error:
+                logger.warning(
+                    "memory superseded index cleanup failed",
+                    extra={"memory_id": str(record.supersedes), "error": type(error).__name__},
+                )
             await self._emit(
                 session_id,
-                evidence[0].turn_id if evidence else None,
+                source.turn_id,
                 "memory.superseded",
                 {
-                    "memory_id": str(proposal.target_memory_id),
+                    "memory_id": str(record.supersedes),
                     "superseded_by": str(record.memory_id),
                 },
-                causation_id=evidence[0].event_id if evidence else None,
+                causation_id=source.source_event_id,
             )
         await self._emit(
             session_id,
-            evidence[0].turn_id if evidence else None,
+            source.turn_id,
             "memory.committed",
             {
                 "memory_id": str(record.memory_id),
                 "kind": record.kind,
                 "policy": "explicit",
             },
-            causation_id=evidence[0].event_id if evidence else None,
+            causation_id=source.source_event_id,
         )
-        return record
 
     async def _emit(
         self,

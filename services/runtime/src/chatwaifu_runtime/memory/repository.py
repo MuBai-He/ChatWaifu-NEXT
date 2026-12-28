@@ -120,6 +120,7 @@ class MemoryRepository(Protocol):
         record: MemoryRecord,
         sources: Sequence[MemorySource],
         supersede_target: UUID | None = None,
+        expected_target_pin: bool | None = None,
     ) -> None: ...
 
     async def tombstone(self, memory_id: UUID, changed_at: datetime) -> bool: ...
@@ -143,6 +144,7 @@ class MemoryRepository(Protocol):
         record: MemoryRecord,
         sources: Sequence[MemorySource],
         supersede_target: UUID | None = None,
+        expected_target_pin: bool | None = None,
         decided_at: datetime,
     ) -> bool: ...
 

@@ -9,7 +9,7 @@ import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Literal, cast
 from uuid import UUID, uuid4
 
 from chatwaifu_protocol.agent import (
@@ -28,7 +28,7 @@ from chatwaifu_protocol.channel_settings import ChannelRuntimePolicy
 from chatwaifu_protocol.channels import ChannelInboundTextMessage
 from chatwaifu_protocol.harness import EvidenceRef, KnowledgeExcerpt
 from chatwaifu_protocol.memory import MemoryRecordDraft
-from chatwaifu_protocol.skills import SkillInvocation
+from chatwaifu_protocol.skills import SkillInvocation, SkillRunSnapshot
 from pydantic import SecretStr
 
 from chatwaifu_runtime import __version__
@@ -65,6 +65,7 @@ from chatwaifu_runtime.conversation.models import (
     GenerationAccepted,
 )
 from chatwaifu_runtime.conversation.service import ConversationService
+from chatwaifu_runtime.diagnostics.ports import InteractionDiagnosticsReader
 from chatwaifu_runtime.eventing.hub import EventHub
 from chatwaifu_runtime.eventing.publisher import EventPublisher
 from chatwaifu_runtime.external_channels.adapters.qq_napcat.catalog import catalog_versions
@@ -112,7 +113,6 @@ from chatwaifu_runtime.knowledge.memory_graph import KnowledgeMemoryGraph
 from chatwaifu_runtime.knowledge.retrieval import KnowledgeRetrieval
 from chatwaifu_runtime.knowledge.service import KnowledgeService
 from chatwaifu_runtime.knowledge.skill import KnowledgeSearchSkill
-from chatwaifu_runtime.memory.semantic_index import SQLiteSemanticMemoryIndex
 from chatwaifu_runtime.memory.service import MemoryService
 from chatwaifu_runtime.memory.spoken_observer import SpokenMemoryObserver
 from chatwaifu_runtime.persistence.database import Database
@@ -143,6 +143,7 @@ from chatwaifu_runtime.persistence.sqlite_personal_assistant import SQLiteAssist
 from chatwaifu_runtime.persistence.sqlite_photo_memory import SQLitePhotoMemoryRepository
 from chatwaifu_runtime.persistence.sqlite_photo_semantic import SQLitePhotoSemanticAdapter
 from chatwaifu_runtime.persistence.sqlite_runtime_skills import SQLiteRuntimeSkillRepository
+from chatwaifu_runtime.persistence.sqlite_semantic_memory import SQLiteSemanticMemoryIndex
 from chatwaifu_runtime.persistence.sqlite_spoken_memory import SQLiteSpokenMemoryRepository
 from chatwaifu_runtime.persistence.sqlite_sticker_library import SqliteStickerLibraryRepository
 from chatwaifu_runtime.persistence.sqlite_sticker_usage import SQLiteStickerUsageRepository
@@ -234,7 +235,9 @@ class RuntimeContainer:
         )
         self.event_hub = EventHub(settings.runtime.event_queue_size)
         self.event_store = EventStore(self.database)
-        self.interaction_diagnostics = SQLiteInteractionDiagnosticsReader(self.database)
+        self.interaction_diagnostics: InteractionDiagnosticsReader = (
+            SQLiteInteractionDiagnosticsReader(self.database)
+        )
         self.event_publisher = EventPublisher(self.event_store, self.event_hub)
         self.sessions = SessionService(self.database, self.event_store, self.event_hub)
         self.activity = ActivityTracker()
@@ -1670,6 +1673,32 @@ class RuntimeContainer:
             return False
         return not await self.channel_proactive_repository.is_channel_session(session_id)
 
+    async def _invoke_device_skill(
+        self, accepted: GenerationAccepted, skill_id: Literal["home.light", "rk.music"]
+    ) -> SkillRunSnapshot | None:
+        # Both device paths share the same generation and cancellation lifecycle.
+        # Keep the existing call IDs for deduplication across upgrades.
+        prefix = "home-voice" if skill_id == "home.light" else "rk-music"
+        run = None
+        try:
+            run = await self.runtime_skills.invoke(
+                accepted.session_id,
+                SkillInvocation(skill_id=skill_id, capability="resolve", arguments={}),
+                principal="character_agent",
+                origin="agent",
+                turn_id=accepted.turn_id,
+                generation_id=accepted.generation_id,
+                provider_tool_call_id=f"{prefix}-{accepted.generation_id}",
+                allow_confirmation=False,
+            )
+            return await self.runtime_skills.wait_for_terminal(run.skill_run_id)
+        except asyncio.CancelledError:
+            if run is not None:
+                await cancel_skill_run_safely(self.runtime_skills, run.skill_run_id)
+            raise
+        except (KeyError, ValueError, PermissionError):
+            return None
+
     async def _resolve_device_command(
         self,
         accepted: GenerationAccepted,
@@ -1698,28 +1727,8 @@ class RuntimeContainer:
             start_opening(feeling)
         if not await self.home_lights.recognizes(context, turn):
             return None
-        run = None
-        try:
-            run = await self.runtime_skills.invoke(
-                accepted.session_id,
-                SkillInvocation(
-                    skill_id="home.light",
-                    capability="resolve",
-                    arguments={},
-                ),
-                principal="character_agent",
-                origin="agent",
-                turn_id=accepted.turn_id,
-                generation_id=accepted.generation_id,
-                provider_tool_call_id=f"home-voice-{accepted.generation_id}",
-                allow_confirmation=False,
-            )
-            done = await self.runtime_skills.wait_for_terminal(run.skill_run_id)
-        except asyncio.CancelledError:
-            if run is not None:
-                await cancel_skill_run_safely(self.runtime_skills, run.skill_run_id)
-            raise
-        except (KeyError, ValueError, PermissionError):
+        done = await self._invoke_device_skill(accepted, "home.light")
+        if done is None:
             return DeviceTurnReply("当前入口无法操作家居设备，请检查家居授权。")
         if done.result is not None and isinstance(done.result.data, dict):
             reply = done.result.data.get("reply")
@@ -1752,24 +1761,8 @@ class RuntimeContainer:
         return users[-1].text if origin in {"local_text", "voice"} else None
 
     async def _resolve_music_command(self, accepted: GenerationAccepted) -> DeviceTurnReply:
-        run = None
-        try:
-            run = await self.runtime_skills.invoke(
-                accepted.session_id,
-                SkillInvocation(skill_id="rk.music", capability="resolve", arguments={}),
-                principal="character_agent",
-                origin="agent",
-                turn_id=accepted.turn_id,
-                generation_id=accepted.generation_id,
-                provider_tool_call_id=f"rk-music-{accepted.generation_id}",
-                allow_confirmation=False,
-            )
-            result = await self.runtime_skills.wait_for_terminal(run.skill_run_id)
-        except asyncio.CancelledError:
-            if run is not None:
-                await cancel_skill_run_safely(self.runtime_skills, run.skill_run_id)
-            raise
-        except (KeyError, ValueError, PermissionError):
+        result = await self._invoke_device_skill(accepted, "rk.music")
+        if result is None:
             return DeviceTurnReply("当前会话无法控制鲁班猫音乐。")
         if result.result is not None and isinstance(result.result.data, dict):
             reply = result.result.data.get("reply")
