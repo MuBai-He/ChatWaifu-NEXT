@@ -491,9 +491,25 @@ class AgentHarnessService:
             )
 
     async def validate_task(self, task: AgentTask) -> None:
-        if not self.tasks.model_export_allowed(task):
-            raise PermissionError("knowledge_local_only")
         grant = task.authorization
+        if grant.expires_at <= datetime.now(UTC):
+            raise PermissionError("task_authorization_expired")
+        if not await self.tasks.context_export_allowed(task):
+            # The direct owner reminder only waits for a local device receipt.
+            # It cannot authorize a model turn, a channel publication, or a provider read.
+            if not (
+                task.state == AgentTaskState.WAITING_EVENT
+                and task.wait_condition
+                and task.wait_condition.kind == "device"
+                and task.work_item_id
+                and task.channel_binding is None
+                and grant.intent_id is None
+                and not grant.evidence_refs
+                and not grant.source_room_ids
+                and grant.allowed_skill_ids == ["work.manage"]
+                and grant.source_ref.startswith("owner-instruction:")
+            ):
+                raise PermissionError("knowledge_local_only")
         mode = "unattended" if grant.intent_id is not None else "explicit_task"
         enabled = {item.skill_id: item for item in self.tasks.skills.list() if item.enabled}
         if any(
@@ -507,6 +523,17 @@ class AgentHarnessService:
                 work is None
                 or work.owner != task.scope
                 or not await self.eligible(task.scope, work.evidence)
+                or (
+                    self.knowledge.local_only
+                    and (
+                        work.room_id != "owner:instructions"
+                        or work.task_id != task.task_id
+                        or work.acceptance != "human"
+                        or not all(
+                            ref.reference.startswith("runtime-effect:") for ref in work.evidence
+                        )
+                    )
+                )
             ):
                 raise PermissionError("task_evidence_revoked")
         if grant.intent_id is None:
@@ -641,6 +668,15 @@ class AgentHarnessService:
                 else task.authorization.tasklist_ids
             )
             account, collection = arguments.get("account_id"), arguments.get("collection_id")
+            # prepare_operation can pin a unique authorized destination. Never
+            # let an unattended request fall back to a mutable account default.
+            if intent is not None and (
+                not account
+                or not collection
+                or not scopes
+                or f"{account}/{collection}" not in scopes
+            ):
+                raise PermissionError("calendar_outside_task_grant")
             if (
                 scopes is not None
                 and account is not None
@@ -854,12 +890,9 @@ class AgentHarnessService:
         work = await self.repository.work_item(identifier)
         if work is None or (work.state == "cancelled" and not work.details):
             return
-        snapshot = step.get("snapshot")
-        result = snapshot.get("result") if isinstance(snapshot, dict) else None
-        data = result.get("data") if isinstance(result, dict) else None
-        if not isinstance(data, dict) or data.get("verified") is not True:
+        receipt = verified_step_data(step)
+        if not receipt:
             return
-        receipt: JsonObject = cast(JsonObject, data)
         if receipt.get("state") == "deleted" and receipt.get("item_id"):
             for previous in work.bindings:
                 original = previous.get("item")
@@ -900,7 +933,7 @@ class AgentHarnessService:
                         if audit_only
                         else {
                             "state": "waiting",
-                            "acceptance": "policy",
+                            "acceptance": "human" if work.acceptance == "human" else "policy",
                             "waiting_reason": "外部操作已核验，正在整理结果和提醒。",
                         }
                     ),
@@ -936,6 +969,13 @@ class AgentHarnessService:
     async def validate_completion(
         self, task: AgentTask, steps: list[JsonObject]
     ) -> CompletionGate | None:
+        delivery = (
+            task.state == AgentTaskState.WAITING_EVENT
+            and task.wait_condition is not None
+            and task.wait_condition.kind == "device"
+        )
+        if delivery and (not task.work_item_id or not task.authorization.allow_writes):
+            return CompletionGate("提醒任务缺少事项或授权，请核对。")
         if task.work_item_id is None:
             return None
         work = await self.repository.work_item(task.work_item_id)
@@ -945,6 +985,13 @@ class AgentHarnessService:
             or not await self.eligible(task.scope, work.evidence)
         ):
             return CompletionGate("Current work evidence requires review")
+        if delivery and (
+            work.kind not in {"todo", "event"}
+            or work.task_id != task.task_id
+            or work.remind_at is None
+            or work.reminder_policy == "none"
+        ):
+            return CompletionGate("当前提醒已变更，不能沿用旧的设备回执。")
         if work.kind not in {"todo", "event"}:
             return None
         if not task.authorization.allow_writes:
@@ -952,23 +999,21 @@ class AgentHarnessService:
         if "agenda.manage" not in task.authorization.allowed_skill_ids:
             if any(
                 step.get("skill_id") == "work.manage"
-                and step.get("ok") is True
-                and step.get("work_item_id") in {None, work.work_item_id}
+                and verified_step_data(step).get("work_item_id") == work.work_item_id
                 for step in steps
             ):
                 return await self._device_gate(task, work)
+            if delivery:
+                return CompletionGate("尚未核对本次提醒的保存记录。")
             return None
         for step in reversed(steps):
-            if (
-                step.get("work_item_id") != work.work_item_id
-                or step.get("skill_id") not in {"agenda.manage", "work.match"}
-                or step.get("ok") is not True
-            ):
+            if step.get("work_item_id") != work.work_item_id or step.get("skill_id") not in {
+                "agenda.manage",
+                "work.match",
+            }:
                 continue
-            snapshot = step.get("snapshot")
-            result = snapshot.get("result") if isinstance(snapshot, dict) else None
-            data = result.get("data") if isinstance(result, dict) else None
-            if not isinstance(data, dict) or data.get("verified") is not True:
+            data = verified_step_data(step)
+            if not data:
                 continue
             if work.operation in {"cancel", "delete"}:
                 if data.get("state") == "deleted":
@@ -1033,22 +1078,33 @@ class AgentHarnessService:
             changed = logical.model_copy(
                 update={
                     "state": "waiting",
-                    "acceptance": "policy",
+                    "acceptance": "human" if logical.acceptance == "human" else "policy",
                     "task_id": task.task_id,
                     "revision": logical.revision + 1,
                     "waiting_reason": "外部操作已核验，等待提醒计划同步。",
                 }
             )
-            if await self.repository.save_work(changed, logical.revision):
-                logical = changed
+            if not await self.repository.save_work(changed, logical.revision):
+                return CompletionGate("提醒事项已变化，请核对当前版本。")
+            logical = changed
         await self.publish_work(logical, producer=task.task_id)
         occurrence = await self.repository.reminder(logical)
-        if occurrence is None:
+        if occurrence is None or occurrence.get("state") == "cancelled":
             return CompletionGate("提醒规则需要重新核对。")
+        if (
+            task.state == AgentTaskState.WAITING_EVENT
+            and task.wait_condition is not None
+            and task.wait_condition.kind == "device"
+            and (task.wait_condition.reference != occurrence.get("occurrence_id"))
+        ):
+            return CompletionGate("提醒已改期或更换设备，请核对当前计划。")
+        device = WaitCondition(kind="device", reference=str(occurrence["occurrence_id"]))
+        if not occurrence.get("primary_device_id"):
+            return CompletionGate("尚未指定主提醒设备，请核对设备设置。", device)
         if occurrence.get("state") in {"blocked", "outcome_unknown"}:
             return CompletionGate(
                 "设备通知或提醒呈现仍需核对",
-                WaitCondition(kind="device", reference=str(occurrence["occurrence_id"])),
+                device,
             )
         intent = (
             await self.repository.intent(task.authorization.intent_id)
@@ -1056,22 +1112,30 @@ class AgentHarnessService:
             else None
         )
         if (
-            intent
-            and intent.schedule
-            and intent.schedule.kind == "remind"
-            and occurrence.get("state") not in {"presented", "dismissed", "snoozed", "completed"}
-        ):
-            return CompletionGate(
-                "等待主提醒设备呈现这次到期提醒",
-                WaitCondition(kind="device", reference=str(occurrence["occurrence_id"])),
-            )
+            (intent and intent.schedule and intent.schedule.kind == "remind")
+            or work.remind_at <= datetime.now(UTC)
+        ) and not occurrence.get("presented_at"):
+            return CompletionGate("等待主提醒设备呈现这次到期提醒", device)
         received = occurrence.get("accepted_work_revision")
         required = occurrence.get("work_revision")
-        if isinstance(received, int) and isinstance(required, int) and received >= required:
-            return None
+        if (
+            occurrence.get("accepted_at")
+            and type(received) is int
+            and type(required) is int
+            and received == required
+        ):
+            return CompletionGate(
+                "事项已核对，主提醒设备已呈现提醒。"
+                if occurrence.get("presented_at")
+                else "事项已核对，主提醒设备已确认接收计划。",
+                device,
+                delivery_verified=True,
+            )
         return CompletionGate(
-            "等待主提醒设备接收计划;日历操作已核验，不会重复写入。",
-            WaitCondition(kind="device", reference=str(occurrence["occurrence_id"])),
+            "日历操作已核验，等待主提醒设备接收计划。"
+            if logical.bindings
+            else "提醒已保存，等待主提醒设备接收计划。",
+            device,
         )
 
     async def start(self) -> None:
@@ -3028,6 +3092,8 @@ class AgentHarnessService:
         task = await self.tasks.repository.get(work.task_id)
         if task is None or task.state != AgentTaskState.WAITING_INPUT:
             return
+        if not await self.tasks.context_export_allowed(task):
+            return
         if any(
             step.get("state") != "settled" and step.get("side_effect") != "read"
             for step in await self.tasks.repository.steps(task.task_id)
@@ -3073,6 +3139,8 @@ class AgentHarnessService:
     async def _external_command(
         self, item: WorkItem, target: WorkItem, body: WorkItemAction
     ) -> WorkItem:
+        if self.knowledge.local_only:
+            raise PermissionError("knowledge_local_only")
         if target.action_scope != "single":
             raise ValueError("recurring_series_scope_unsupported")
         if target.kind == "event" and body.action == "complete":
@@ -3540,6 +3608,8 @@ class AgentHarnessService:
         await self._continue_work_commands()
         await self.reconcile_schedules()
         for dependent in await self.repository.dependent_tasks("local"):
+            if not await self.tasks.context_export_allowed(dependent):
+                continue
             reference = dependent.wait_condition.reference if dependent.wait_condition else None
             prior = await self.tasks.repository.get(UUID(reference)) if reference else None
             if prior is None or prior.state not in _TERMINAL:
@@ -3591,7 +3661,8 @@ class AgentHarnessService:
                         update={
                             "state": state,
                             "waiting_reason": reason,
-                            "revision": work.revision + 1,
+                            # Progress text does not change the device plan or proposed edits.
+                            "revision": work.revision + int(work.state != state),
                         }
                     )
                     await self.repository.save_work(
@@ -3657,7 +3728,7 @@ class AgentHarnessService:
                                 )
                             ),
                             "task_id": task.task_id,
-                            "acceptance": "policy",
+                            "acceptance": "human" if work.acceptance == "human" else "policy",
                             "bindings": bindings[-16:],
                             "start_date": work.start_date,
                             "end_date": work.end_date,
@@ -3691,9 +3762,14 @@ class AgentHarnessService:
                     else "open"
                     if verified
                     else "blocked",
-                    "acceptance": "pending"
-                    if work.kind in {"memory", "decision"} and work.acceptance == "pending"
-                    else "policy",
+                    "acceptance": "policy"
+                    if verified
+                    and work.acceptance == "pending"
+                    and work.kind not in {"memory", "decision"}
+                    else work.acceptance,
+                    "waiting_reason": None
+                    if verified
+                    else task.blocked_reason or work.waiting_reason,
                     "bindings": bindings[-16:],
                     "reconciled_task_revision": task.revision,
                     "target_applied_revision": (
@@ -3705,18 +3781,21 @@ class AgentHarnessService:
             # Ready-state bookkeeping is not a change to an event or todo's
             # business basis. Preserve the revision held by queued proposals when
             # only successful execution progress or its accounting has advanced.
+            progress_fields = {
+                "revision",
+                "reconciled_task_revision",
+                "updated_at",
+                "state",
+                "waiting_reason",
+            }
             progress_only = (
                 task.state == AgentTaskState.SUCCEEDED
                 and work.kind in {"todo", "event"}
                 and work.target_id is None
                 and work.state in {"waiting", "open"}
                 and changed.state == "open"
-                and changed.model_dump(
-                    exclude={"revision", "reconciled_task_revision", "updated_at", "state"}
-                )
-                == work.model_dump(
-                    exclude={"revision", "reconciled_task_revision", "updated_at", "state"}
-                )
+                and changed.model_dump(exclude=progress_fields)
+                == work.model_dump(exclude=progress_fields)
             )
             if progress_only:
                 changed = changed.model_copy(

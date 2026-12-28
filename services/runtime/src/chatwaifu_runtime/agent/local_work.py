@@ -156,7 +156,7 @@ class LocalWorkSkills:
                 update={
                     "revision": work.revision + 1,
                     "state": "waiting" if work.remind_at else "open",
-                    "acceptance": "policy" if task else "human",
+                    "acceptance": "policy" if task and work.acceptance != "human" else "human",
                     "task_id": task.task_id if task else work.task_id,
                     "waiting_reason": "等待主提醒设备接收计划。" if work.remind_at else None,
                 }

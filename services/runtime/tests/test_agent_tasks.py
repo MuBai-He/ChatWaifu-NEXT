@@ -793,3 +793,79 @@ async def test_recovery_of_preflight_denial_is_not_a_verified_success(
         assert step["verification_state"] == "not_applicable"
     finally:
         await container.stop()
+
+
+async def test_local_only_keeps_old_knowledge_steps_out_of_status_recovery_and_resume(
+    runtime_settings: Settings,
+) -> None:
+    from chatwaifu_runtime.agent.task_skills import TaskSkills
+    from chatwaifu_runtime.runtime_skills.errors import SkillExecutionError
+
+    settings = runtime_settings.model_copy(
+        update={"knowledge": runtime_settings.knowledge.model_copy(update={"local_only": True})}
+    )
+    container = RuntimeContainer(settings)
+    await container.start()
+    try:
+        service = container.agent_tasks
+        await service.stop()
+        session = await container.sessions.create_session("default")
+        owner = session.session_id
+        request = AgentTaskCreate(
+            session_id=owner,
+            goal="核对文件",
+            authorization=TaskAuthorization(
+                allowed_skill_ids=["workspace.files"],
+                resource_roots=["notes"],
+                source_ref="owner",
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+            ),
+        )
+        plain = await service.create(request)
+        old = await service.create(request)
+        # Replacing a grant does not rewrite the earlier tool journal or continuation.
+        await service.repository.begin_step(
+            old.task_id,
+            "old",
+            {
+                "step_key": "old",
+                "state": "settled",
+                "ok": True,
+                "skill_id": "knowledge.search",
+                "side_effect": "read",
+            },
+        )
+        await service.repository.begin_step(
+            old.task_id,
+            "pending",
+            {
+                "step_key": "pending",
+                "state": "unknown",
+                "ok": False,
+                "skill_id": "agenda.manage",
+                "side_effect": "write",
+            },
+        )
+        old = await service.update_checkpoint(old.task_id, continuation="保护内容")
+        skills = TaskSkills(service)
+        assert "task" in await skills.status(str(owner), {"task_id": str(plain.task_id)})
+        with pytest.raises(SkillExecutionError, match="本地"):
+            await skills.status(str(owner), {"task_id": str(old.task_id)})
+        checked: list[UUID] = []
+
+        async def recover(current: AgentTask, step: JsonObject) -> JsonObject:
+            checked.append(current.task_id)
+            return {"execution_state": "not_started"}
+
+        service.operation_recoverer = recover
+        assert not await service.recover_uncertain(old.task_id, audit_only=True)
+        with pytest.raises(PermissionError, match="knowledge_local_only"):
+            await service.action(
+                old.task_id, owner, AgentTaskAction(action="resume", expected_revision=old.revision)
+            )
+        await service.action(
+            old.task_id, owner, AgentTaskAction(action="cancel", expected_revision=old.revision)
+        )
+        assert not checked
+    finally:
+        await container.stop()

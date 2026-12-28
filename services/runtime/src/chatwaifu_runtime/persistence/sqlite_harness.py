@@ -197,7 +197,15 @@ async def project_work_in(
         primary = device
     receipt = record.origin.get("device_reminder")
     if device is not None and isinstance(receipt, dict):
-        await native_receipt_in(c, owner, device, cast(JsonObject, receipt))
+        # The edited record is not committed yet. Only its previous plan can have a receipt.
+        await native_receipt_in(
+            c,
+            owner,
+            device,
+            cast(JsonObject, receipt),
+            record_id=record.record_id,
+            revision=record.revision - 1,
+        )
     if (
         current
         and current.kind in {"memory", "decision", "reference"}

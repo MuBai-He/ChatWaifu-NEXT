@@ -1342,13 +1342,12 @@ class RuntimeContainer:
         if task_id is None:
             return None
         task = await self.agent_tasks.repository.get(task_id)
-        if task is None:
-            raise PermissionError("task no longer current")
-        return (
-            frozenset(task.authorization.tasklist_ids)
-            if task.authorization.tasklist_ids is not None
-            else None
-        )
+        if task is None or task.authorization.expires_at <= datetime.now(UTC):
+            raise PermissionError("task list authorization expired")
+        grant = task.authorization
+        if grant.intent_id is not None or grant.tasklist_ids is not None:
+            return frozenset(grant.tasklist_ids or [])
+        return None
 
     async def _task_calendar_scope(self) -> frozenset[str] | None:
         task_id = authorized_task.get()
@@ -1357,9 +1356,12 @@ class RuntimeContainer:
         task = await self.agent_tasks.repository.get(task_id)
         if task is None or task.authorization.expires_at <= datetime.now(UTC):
             raise PermissionError("task calendar authorization expired")
-        return (
-            frozenset(task.authorization.calendar_ids) if task.authorization.calendar_ids else None
-        )
+        grant = task.authorization
+        # Legacy explicit tasks may omit this restriction. An unattended task
+        # with only a task-list grant has no calendar access, including reads.
+        if grant.intent_id is not None or grant.calendar_ids:
+            return frozenset(grant.calendar_ids)
+        return None
 
     async def _task_capability_gap(self, task: AgentTask, missing: str) -> UUID | None:
         if task.scope != "local" or not (await self.agent_development.repository.policy()).enabled:
@@ -1595,7 +1597,7 @@ class RuntimeContainer:
             raise TaskContextChanged("knowledge_context_changed")
 
     async def _agent_task_context(self, task: AgentTask) -> tuple[str, str]:
-        if not self.agent_tasks.model_export_allowed(task):
+        if not await self.agent_tasks.context_export_allowed(task):
             raise PermissionError("knowledge_local_only")
         session = await self.sessions.get_session(task.session_id)
         if session is None:

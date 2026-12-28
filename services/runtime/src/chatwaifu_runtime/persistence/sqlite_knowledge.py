@@ -579,7 +579,12 @@ class SQLiteKnowledgeRepository:
             ) == draft.origin.get("involvement")
             if unchanged:
                 await native_receipt_in(
-                    c, owner, device, cast(JsonObject, draft.origin["device_reminder"])
+                    c,
+                    owner,
+                    device,
+                    cast(JsonObject, draft.origin["device_reminder"]),
+                    record_id=current.record_id,
+                    revision=current.revision,
                 )
                 result.update(
                     {

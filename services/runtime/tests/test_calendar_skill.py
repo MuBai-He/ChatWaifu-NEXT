@@ -115,9 +115,10 @@ async def test_existing_calendar_binding_survives_title_change_but_cannot_be_rep
     )
     task = SimpleNamespace(
         work_item_id=work.work_item_id,
-        authorization=SimpleNamespace(calendar_ids=[account + "/calendar"]),
+        authorization=SimpleNamespace(calendar_ids=[account + "/calendar"], intent_id=uuid4()),
     )
     harness = SimpleNamespace(
+        knowledge=SimpleNamespace(local_only=False),
         owner=AsyncMock(return_value="local"),
         eligible=AsyncMock(return_value=True),
         repository=repository,
@@ -137,6 +138,18 @@ async def test_existing_calendar_binding_survives_title_change_but_cannot_be_rep
     }
     token = authorized_task.set(task_id)
     try:
+        harness.knowledge.local_only = True
+        with pytest.raises(SkillExecutionError) as local:
+            await matcher(str(uuid4()), arguments)
+        assert local.value.structured.code == "knowledge_local_only"
+        harness.knowledge.local_only = False
+        task.authorization.calendar_ids = ["calendar"]
+        with pytest.raises(SkillExecutionError) as incomplete:
+            await matcher(str(uuid4()), arguments)
+        assert incomplete.value.structured.code == "work_match_needs_review"
+        accounts.inspect_event.assert_not_called()
+        repository.bind_work.assert_not_called()
+        task.authorization.calendar_ids = [account + "/calendar"]
         result = await matcher(str(uuid4()), arguments)
         assert result["verified"] is True
         accounts.query.assert_not_called()

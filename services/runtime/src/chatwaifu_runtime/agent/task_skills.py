@@ -44,7 +44,7 @@ class TaskSkills:
 
     async def status(self, session_id: str, arguments: JsonObject) -> JsonObject:
         task = await self.tasks.get(UUID(str(arguments["task_id"])), UUID(session_id))
-        if not self.tasks.model_export_allowed(task):
+        if not await self.tasks.context_export_allowed(task):
             raise SkillExecutionError("knowledge_local_only", "请在本地事项页查看进度。")
         return {"task": task.model_dump(mode="json")}
 
