@@ -330,7 +330,7 @@ def test_history_limits_fresh_evidence_and_never_imports_future_or_sensitive_con
     for _ in range(8):
         if not c.portal.call(runtime.harness.run_once):
             break
-    new = []
+    new: list[str] = []
     for request in requests:
         rows = request["records"]
         recent = [row for row in rows if not row["context_only"]]

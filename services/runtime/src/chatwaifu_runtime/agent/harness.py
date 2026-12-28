@@ -1407,7 +1407,7 @@ class AgentHarnessService:
                     key = (ref.kind, ref.reference, ref.revision)
                     if (
                         key in seen
-                        or (item.occurred_at is not None and item.occurred_at > as_of)
+                        or item.occurred_at > as_of
                         or contains_sensitive_text(item.text)
                         or len(item.text) > budget
                         or len(context) >= evidence_limit

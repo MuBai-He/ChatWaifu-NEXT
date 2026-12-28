@@ -35,7 +35,7 @@ async def extract_pdf_pages(content: bytes) -> list[tuple[int, str]]:
     value = await _extract(".pdf", content, "--pages")
     if not isinstance(value, list):
         raise ValueError("invalid PDF extraction result")
-    return [(index, str(page)) for index, page in enumerate(cast(list[object], value), 1) if page]
+    return [(index, page) for index, page in enumerate(cast(list[str], value), 1) if page]
 
 
 async def _extract(suffix: str, content: bytes, *options: str) -> object:
@@ -62,9 +62,14 @@ async def _extract(suffix: str, content: bytes, *options: str) -> object:
                 raise MaterialReaderUnavailable("material reader exited unexpectedly")
             try:
                 value = json.loads(output)
-                if not isinstance(value, list if options else str):
-                    raise MaterialReaderUnavailable("invalid material reader response")
-                return value
+                if options:
+                    if isinstance(value, list) and all(
+                        isinstance(page, str) for page in cast(list[object], value)
+                    ):
+                        return cast(list[str], value)
+                elif isinstance(value, str):
+                    return value
+                raise MaterialReaderUnavailable("invalid material reader response")
             except (json.JSONDecodeError, UnicodeDecodeError) as error:
                 raise MaterialReaderUnavailable("invalid material reader response") from error
         except BaseException:

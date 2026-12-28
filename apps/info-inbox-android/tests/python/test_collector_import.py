@@ -47,8 +47,8 @@ class ImportedHistoryTests(unittest.TestCase):
         self.src.execute("CREATE TABLE rcontact(username,nickname,conRemark,type)")
         self.addCleanup(self.src.close)
 
-    def add(self, key, text="合成资料", when=1700000000000):
-        data = [None] * len(self.columns)
+    def add(self, key: int, text: str = "合成资料", when: int = 1700000000000) -> None:
+        data: list[int | str | None] = [None] * len(self.columns)
         for name, value in [
             ("msgId", key),
             ("msgSvrId", key + 10000),
@@ -59,10 +59,10 @@ class ImportedHistoryTests(unittest.TestCase):
             ("content", text),
         ]:
             data[self.columns.index(name)] = value
-        self.src.execute("INSERT INTO message VALUES(" + ",".join("?" for x in data) + ")", data)
+        self.src.execute("INSERT INTO message VALUES(" + ",".join("?" for _ in data) + ")", data)
         self.src.commit()
 
-    def collect(self, full=False):
+    def collect(self, full: bool = False) -> None:
         script = (ROOT / "assets/collector.sh").read_text()
         sql = script.split('cat > "$SQL_FILE" <<SQL\n', 1)[1].split("\nSQL\n", 1)[0]
         sql = (
@@ -87,7 +87,8 @@ class ImportedHistoryTests(unittest.TestCase):
             db.row_factory = sqlite3.Row
             db.executescript("""
                 ATTACH ':memory:' AS appstate;
-                CREATE TABLE appstate.knowledge_sources(space,account_id,msg_id,content,source_json,ids);
+                CREATE TABLE appstate.knowledge_sources(
+                    space,account_id,msg_id,content,source_json,ids);
                 CREATE TABLE appstate.knowledge_shadow(space,id,revision,conflict_id,payload);
                 CREATE TABLE appstate.knowledge_outbox(space,id,action);
                 CREATE TABLE appstate.knowledge_rooms(space,desired);
@@ -96,7 +97,8 @@ class ImportedHistoryTests(unittest.TestCase):
                 CREATE TABLE appstate.conversation_exclusions(account_id,talker);
                 UPDATE messages SET type=34 WHERE msg_id=4;
                 UPDATE messages SET talker='private' WHERE msg_id=5;
-                INSERT INTO appstate.conversation_exclusions SELECT account_id,talker FROM messages WHERE msg_id=5;
+                INSERT INTO appstate.conversation_exclusions
+                    SELECT account_id,talker FROM messages WHERE msg_id=5;
                 INSERT INTO appstate.knowledge_sources
                     SELECT 'owner',account_id,msg_id,content,
                     json_object('talker',talker,'is_send',is_send,'created_at',created_at),
@@ -110,8 +112,12 @@ class ImportedHistoryTests(unittest.TestCase):
             """)
             sql = (ROOT / "assets/knowledge-progress.sql").read_text()
             progress = db.execute(sql, {"space": "owner"}).fetchone()
-            self.assertEqual((progress["allowed"], progress["confirmed"], progress["waiting"]), (3, 1, 1))
-            self.assertEqual((progress["voice"], progress["queued"], progress["acknowledgements"]), (1, 1, 1))
+            self.assertEqual(
+                (progress["allowed"], progress["confirmed"], progress["waiting"]), (3, 1, 1)
+            )
+            self.assertEqual(
+                (progress["voice"], progress["queued"], progress["acknowledgements"]), (1, 1, 1)
+            )
             db.execute("UPDATE messages SET is_send=0 WHERE msg_id=2")
             changed = db.execute(sql, {"space": "owner"}).fetchone()
             self.assertEqual((changed["waiting"], changed["confirmed"]), (2, 0))

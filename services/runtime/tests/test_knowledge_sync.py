@@ -4,6 +4,7 @@ from typing import Any, Protocol, cast
 from uuid import uuid4
 
 import pytest
+from chatwaifu_protocol.base import JsonObject
 from chatwaifu_runtime.bootstrap.container import RuntimeContainer
 from chatwaifu_runtime.config.settings import Settings
 from chatwaifu_runtime.main import create_app
@@ -146,12 +147,14 @@ def test_local_only_keeps_phone_archive_searchable_without_model_calls(
         tools = HarnessSkills(runtime.harness, runtime.harness_review)
         tools.review_query = runtime.harness_review.list
         monkeypatch.setattr(runtime.harness, "resources", forbidden)
-        assert c.portal.call(tools.query, sid, {}) == {
+        args: JsonObject = {}
+        assert c.portal.call(tools.query, sid, args) == {
             "available": False,
             "reason": "knowledge_local_only",
         }
         with pytest.raises(SkillExecutionError, match="本地"):
-            c.portal.call(tools.manage, sid, {"action": "review"})
+            args["action"] = "review"
+            c.portal.call(tools.manage, sid, args)
         assert calls == []
 
 
@@ -396,7 +399,7 @@ def test_withdrawal_hides_evidence_and_derivatives_but_preserves_private_archive
         "SELECT json_extract(payload,'$.text') FROM knowledge_versions "
         "WHERE owner='local' AND record_id='source:one' AND revision=1",
     )
-    assert row[0] == "合成海崖标记"
+    assert row is not None and row[0] == "合成海崖标记"
     assert not c.portal.call(
         db.fetchall,
         "SELECT record_id FROM knowledge_fts WHERE record_id IN ('source:one','memory:summary')",
@@ -409,7 +412,10 @@ def test_withdrawal_hides_evidence_and_derivatives_but_preserves_private_archive
 
 def test_withdrawal_can_precede_upload_without_overwriting_other_objects(sync: SyncFixture) -> None:
     _, _, _, push = sync
-    tombstone = {**mutation(text="", origin={"source_type": "wechat_root"}), "action": "withdraw"}
+    tombstone: dict[str, Any] = {
+        **mutation(text="", origin={"source_type": "wechat_root"}),
+        "action": "withdraw",
+    }
     invalid = {**tombstone, "record": {**tombstone["record"], "text": "不得携带正文"}}
     assert push(invalid).status_code == 422
     result = push(tombstone).json()
