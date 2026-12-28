@@ -400,9 +400,15 @@ async def test_measured_model_usage_is_coroutine_local_and_missing_usage_is_unkn
     metrics = SQLiteHarnessMetricsRepository(db)
     models.usage_observer = metrics.record_usage
     original = httpx2.AsyncClient
+    stream_attempts = 0
 
     async def send(request: httpx2.Request) -> httpx2.Response:
+        nonlocal stream_attempts
         body = json.loads(request.content)
+        if body["messages"][-1]["content"] == "stream":
+            stream_attempts += 1
+            if stream_attempts == 1:
+                return httpx2.Response(503)
         if body["messages"][-1]["content"] == "cancel":
             raise asyncio.CancelledError()
         if body.get("stream"):
@@ -467,6 +473,8 @@ async def test_measured_model_usage_is_coroutine_local_and_missing_usage_is_unkn
         a = await metrics.snapshot("owner:a")
         cost = cast(dict[str, object], a["model_cost"])
         assert cost["invocations"] == 4 and cost["reported_total_tokens"] == 30
+        assert stream_attempts == 2 and cost["http_attempts"] == 5
+        assert cost["invocations_without_http_count"] == 0
         assert cost["invocations_without_total_tokens"] == 2 and cost["cancelled_invocations"] == 1
         assert cost["amount"] is None and a["wrong_target_writes"] is None
         assert "private secret prompt" not in str([tuple(row) for row in rows])

@@ -56,6 +56,7 @@ class ModelUsageSample:
     synthetic: bool
     observed_at: int
     failure_code: str | None = None
+    http_attempts: int | None = None
 
 
 UsageSink = Callable[[ModelUsageSample], Awaitable[None]]
@@ -71,6 +72,7 @@ class ModelMeter:
         self.trace = model_trace.get() or ModelTrace(owner="")
         self.synthetic = synthetic
         self.usage: LlmUsage | None = None
+        self.http_attempts = 0
         self.started = 0.0
 
     async def __aenter__(self) -> ModelMeter:
@@ -98,6 +100,7 @@ class ModelMeter:
                 self.usage,
                 self.synthetic,
                 time.time_ns() // 1000000,
+                http_attempts=self.http_attempts,
                 failure_code=model_failure_code(error)
                 if error is not None and isinstance(error, Exception)
                 else None,

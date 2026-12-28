@@ -17,6 +17,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx2
 from chatwaifu_protocol.base import JsonObject
 
+from chatwaifu_runtime.providers.admission import check_model_send
 from chatwaifu_runtime.providers.contracts import (
     LlmFinishReason,
     LlmImageInputUnavailableError,
@@ -32,6 +33,7 @@ from chatwaifu_runtime.providers.contracts import (
     LlmToolCallRequested,
     LlmUsage,
 )
+from chatwaifu_runtime.providers.metering import ModelMeter
 
 logger = logging.getLogger(__name__)
 MAX_TOOL_CALLS_PER_RESPONSE = 8
@@ -68,7 +70,9 @@ class OpenAiCompatibleLlmProvider:
         self._sleeper = sleeper
         self._request_usage = bool(request_usage)
 
-    async def stream(self, request: LlmRequest) -> AsyncGenerator[LlmStreamEvent]:
+    async def stream(
+        self, request: LlmRequest, *, meter: ModelMeter | None = None
+    ) -> AsyncGenerator[LlmStreamEvent]:
         started_at = monotonic()
         deadline = started_at + self._timeout
         max_attempts = 3
@@ -87,7 +91,7 @@ class OpenAiCompatibleLlmProvider:
 
             try:
                 async with contextlib.aclosing(
-                    self._stream_once(request, attempt_timeout=remaining_timeout)
+                    self._stream_once(request, attempt_timeout=remaining_timeout, meter=meter)
                 ) as attempt_stream:
                     async for event in attempt_stream:
                         emitted_any_event = True
@@ -151,7 +155,11 @@ class OpenAiCompatibleLlmProvider:
                     await asyncio.sleep(backoff)
 
     async def _stream_once(
-        self, request: LlmRequest, *, attempt_timeout: float | None = None
+        self,
+        request: LlmRequest,
+        *,
+        attempt_timeout: float | None = None,
+        meter: ModelMeter | None = None,
     ) -> AsyncGenerator[LlmStreamEvent]:
         messages = build_messages(request)
         headers = {"Content-Type": "application/json"}
@@ -194,14 +202,18 @@ class OpenAiCompatibleLlmProvider:
                 if connect_remaining <= 0:
                     raise TimeoutError("OpenAI-compatible request timeout budget exhausted")
                 async with asyncio.timeout(connect_remaining):
+                    payload = build_chat_completions_payload(
+                        self._model, request, messages, request_usage=self._request_usage
+                    )
+                    await check_model_send()
+                    if meter is not None:
+                        meter.http_attempts += 1
                     response = await stack.enter_async_context(
                         client.stream(
                             "POST",
                             openai_compatible_endpoint(self._base_url, "chat/completions"),
                             headers=headers,
-                            json=build_chat_completions_payload(
-                                self._model, request, messages, request_usage=self._request_usage
-                            ),
+                            json=payload,
                         )
                     )
                     if response.status_code >= 400:

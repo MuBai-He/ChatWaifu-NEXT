@@ -31,8 +31,9 @@ class SQLiteHarnessMetricsRepository:
                 "INSERT OR IGNORE INTO harness_model_usage ("
                 "request_id,owner,task_id,work_item_id,observation_id,role,model,duration_ms,"
                 "state,prompt_tokens,completion_tokens,total_tokens,reasoning_tokens,synthetic,"
-                "observed_at,job_id,batch_id,purpose,failure_code,cached_prompt_tokens) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "observed_at,job_id,batch_id,purpose,failure_code,"
+                "cached_prompt_tokens,http_attempts) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     str(sample.request_id),
                     trace.owner,
@@ -55,6 +56,7 @@ class SQLiteHarnessMetricsRepository:
                     or ("graph" if trace.job_id else "task" if trace.task_id else sample.role),
                     sample.failure_code,
                     stored_tokens(usage.cached_prompt_tokens) if usage else None,
+                    sample.http_attempts,
                 ),
             )
 
@@ -83,7 +85,8 @@ class SQLiteHarnessMetricsRepository:
             "SELECT COUNT(*),SUM(duration_ms),SUM(prompt_tokens),SUM(completion_tokens),"
             "SUM(total_tokens),SUM(reasoning_tokens),SUM(total_tokens IS NULL),"
             "SUM(state='failed'),SUM(state='cancelled'),SUM(cached_prompt_tokens),"
-            "SUM(validation='invalid'),SUM(validation='no_facts') FROM harness_model_usage "
+            "SUM(validation='invalid'),SUM(validation='no_facts'),SUM(http_attempts),"
+            "SUM(http_attempts IS NULL) FROM harness_model_usage "
             "WHERE owner=? AND synthetic=0 " + where,
             (owner, *parameters),
         )
@@ -106,7 +109,9 @@ class SQLiteHarnessMetricsRepository:
             "pricing": "not_configured",
             "unit": "runtime_model_invocation",
             "coverage": "scoped_model_invocations" if owner else "unattributed_invocations",
-            "http_attempts": None,
+            "http_attempts": None if row[13] else int(row[12] or 0),
+            "known_http_attempts": int(row[12] or 0),
+            "invocations_without_http_count": int(row[13] or 0),
         }
 
     async def snapshot(self, owner: str, work_item_id: str | None = None) -> JsonObject:

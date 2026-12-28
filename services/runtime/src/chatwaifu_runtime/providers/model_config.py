@@ -462,6 +462,8 @@ class ModelConfigurationService:
                 self.extraction_pause() is not None or self.get(role) != admitted_route
             ):
                 raise ModelRouteFailure("route_paused", 60)
+            if meter is not None:
+                meter.http_attempts += 1
             response = await client.post(
                 openai_compatible_endpoint(effective_config.base_url, "chat/completions"),
                 headers=headers,
@@ -606,6 +608,8 @@ class ModelConfigurationService:
         if key := self._secrets.get("embedding"):
             headers["Authorization"] = f"Bearer {key}"
         async with httpx2.AsyncClient(timeout=config.timeout_seconds) as client:
+            await check_model_send()
+            meter.http_attempts += 1
             response = await client.post(
                 openai_compatible_endpoint(config.base_url, "embeddings"),
                 headers=headers,
@@ -808,7 +812,7 @@ class _AdmittedProvider:
         self,
         admission: ModelAdmission,
         route: str,
-        provider: LlmProvider,
+        provider: OpenAiCompatibleLlmProvider,
         *,
         role: str,
         model: str,
@@ -830,7 +834,7 @@ class _AdmittedProvider:
             ModelMeter(self._sink, self._role, self._model) as meter,
             self._admission.enter(self._route),
         ):
-            async for event in self._provider.stream(request):
+            async for event in self._provider.stream(request, meter=meter):
                 if isinstance(event, LlmResponseCompleted):
                     meter.usage = event.usage
                 yield event

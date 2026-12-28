@@ -82,6 +82,8 @@ def extraction_error(response: httpx2.Response) -> ModelRouteFailure | ModelInpu
 
 
 def model_failure_code(error: BaseException) -> str:
+    if isinstance(error, ModelInputChanged):
+        return "input_changed"
     if isinstance(error, ModelRouteFailure):
         return error.code
     if isinstance(error, (TimeoutError, httpx2.TimeoutException)):

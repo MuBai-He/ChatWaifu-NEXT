@@ -472,6 +472,12 @@ def test_repeated_invalid_batches_pause_only_the_failing_route(
     assert held["model_block_reason"] == "invalid_output"
     assert client.post(endpoint, json=request_body(session)).status_code == 503
     assert calls == 4
+    usage = client.portal.call(
+        runtime.database.fetchall,
+        "SELECT http_attempts,state,validation FROM harness_model_usage "
+        "WHERE role='memory_extraction'",
+    )
+    assert [tuple(row) for row in usage] == [(1, "completed", "invalid")] * 4
     client.portal.call(models.update, route.model_copy(update={"model": "replacement"}))
     assert models.extraction_pause() is None
 
