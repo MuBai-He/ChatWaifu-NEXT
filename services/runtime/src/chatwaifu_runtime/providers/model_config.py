@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import time
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,8 +37,15 @@ from chatwaifu_runtime.providers.contracts import (
     LlmTextDelta,
 )
 from chatwaifu_runtime.providers.demo_llm import DemoLlmProvider
+from chatwaifu_runtime.providers.failures import (
+    ModelInputTooLarge,
+    ModelRouteFailure,
+    RoutePause,
+    extraction_error,
+    model_failure_code,
+)
 from chatwaifu_runtime.providers.input_estimation import estimate_reference_input_tokens
-from chatwaifu_runtime.providers.metering import ModelMeter, UsageSink
+from chatwaifu_runtime.providers.metering import ModelMeter, ModelTrace, UsageSink, model_scope
 from chatwaifu_runtime.providers.openai_compatible import (
     OpenAiCompatibleLlmProvider,
     openai_compatible_endpoint,
@@ -46,13 +54,12 @@ from chatwaifu_runtime.providers.openai_compatible import (
 from chatwaifu_runtime.providers.typesafe import TypeSafeBehaviorProvider
 
 
-class ExtractionRateLimited(RuntimeError):
+class ExtractionRateLimited(ModelRouteFailure):
     """Only pass a bounded delay across the adapter boundary, never a provider response."""
 
     def __init__(self, retry_after: str) -> None:
-        super().__init__("extraction_rate_limited")
         seconds = int(retry_after) if retry_after.isdecimal() and len(retry_after) <= 9 else 300
-        self.retry_seconds = min(3600, max(60, seconds))
+        super().__init__("http_429", min(3600, max(60, seconds)))
 
 
 class UnsupportedEmbeddingModalityError(ValueError):
@@ -176,6 +183,7 @@ class ModelConfigurationService:
         self.usage_observer: UsageSink | None = None
         self._secrets = LocalModelSecretStore(settings.config_dir / "model-secrets.json")
         self._configs: dict[ModelRole, ModelRoleConfig] = {}
+        self._extraction_pause: RoutePause | None = None
         self.chat = ConfigurableChatModel(self)
 
     async def start(self) -> None:
@@ -229,7 +237,37 @@ class ModelConfigurationService:
                 }
             )
             configs[config.role] = config
+        route = configs["memory_extraction"]
+        paused = await self._database.fetchone(
+            "SELECT reason,retry_at FROM model_route_pauses WHERE role=? AND route_revision=?",
+            (route.role, route.updated_at.isoformat()),
+        )
         self._configs = configs
+        self._extraction_pause = RoutePause(str(paused[0]), paused[1]) if paused else None
+
+    def extraction_pause(self) -> RoutePause | None:
+        pause = self._extraction_pause
+        return pause if pause and pause.remaining else None
+
+    async def _hold_extraction(self, route: ModelRoleConfig, error: ModelRouteFailure) -> None:
+        if self._configs.get("memory_extraction") != route:
+            return
+        until = math.ceil(time.time()) + error.retry_seconds if error.retry_seconds else None
+        prior = self.extraction_pause()
+        if prior and (prior.manual or (until and prior.retry_at and prior.retry_at >= until)):
+            return
+        self._extraction_pause = RoutePause(error.code, until)
+        # A late failure must never overwrite a replacement route's hold. Share
+        # the pause with the graph process without storing the URL or response.
+        await self._database.execute(
+            "INSERT INTO model_route_pauses (role,route_revision,reason,retry_at) "
+            "SELECT role,updated_at,?,? FROM model_role_configs WHERE role=? AND updated_at=? "
+            "ON CONFLICT(role) DO UPDATE SET route_revision=excluded.route_revision, "
+            "reason=excluded.reason,retry_at=excluded.retry_at "
+            "WHERE route_revision<>excluded.route_revision OR (retry_at IS NOT NULL "
+            "AND (excluded.retry_at IS NULL OR excluded.retry_at>retry_at))",
+            (error.code, until, route.role, route.updated_at.isoformat()),
+        )
 
     @property
     def started(self) -> bool:
@@ -296,10 +334,23 @@ class ModelConfigurationService:
         effective = config if config is not None else self.get(role)
         if not self._background_enabled(effective):
             return ""
+        if role == "memory_extraction" and (pause := self.extraction_pause()):
+            raise ModelRouteFailure(pause.code, pause.remaining)
         async with ModelMeter(
             self.usage_observer, role, effective.model, synthetic=effective.provider == "demo"
         ) as meter:
-            return await self._complete(role, system, user, config=effective, meter=meter)
+            try:
+                return await self._complete(role, system, user, config=effective, meter=meter)
+            except ModelRouteFailure as failure:
+                if role == "memory_extraction" and failure.code != "route_paused":
+                    await self._hold_extraction(effective, failure)
+                raise
+            except (httpx2.TransportError, TimeoutError) as error:
+                if role != "memory_extraction":
+                    raise
+                failure = ModelRouteFailure(model_failure_code(error), 60)
+                await self._hold_extraction(effective, failure)
+                raise failure from None
 
     async def _complete(
         self,
@@ -333,7 +384,9 @@ class ModelConfigurationService:
         ).input_tokens
         if estimate_reference_input_tokens(request) > input_limit:
             # No silent truncation of extraction evidence or summary source text.
-            raise ValueError(f"{role} mandatory input exceeds its configured reference budget")
+            raise ModelInputTooLarge(
+                f"{role} mandatory input exceeds its configured reference budget"
+            )
         # Reasoning tokens and visible output share one completion budget on Luna.
         luna = (
             role == "memory_extraction"
@@ -350,6 +403,7 @@ class ModelConfigurationService:
         headers = {"Content-Type": "application/json"}
         if key := self._secrets.get(role):
             headers["Authorization"] = f"Bearer {key}"
+        admitted_route = self.get(role)
         async with (
             self.admission.enter(
                 effective_config.base_url + "/" + effective_config.model,
@@ -357,6 +411,10 @@ class ModelConfigurationService:
             ),
             httpx2.AsyncClient(timeout=effective_config.timeout_seconds) as client,
         ):
+            if role == "memory_extraction" and (
+                self.extraction_pause() is not None or self.get(role) != admitted_route
+            ):
+                raise ModelRouteFailure("route_paused", 60)
             response = await client.post(
                 openai_compatible_endpoint(effective_config.base_url, "chat/completions"),
                 headers=headers,
@@ -370,8 +428,11 @@ class ModelConfigurationService:
                     **options,
                 },
             )
-            if role == "memory_extraction" and response.status_code == 429:
-                raise ExtractionRateLimited(response.headers.get("retry-after", "").strip())
+            if role == "memory_extraction":
+                if self.get(role) != admitted_route:
+                    raise ModelRouteFailure("route_paused", 60)
+                if response.status_code >= 400:
+                    raise extraction_error(response)
             response.raise_for_status()
             payload = cast(object, response.json())
         if meter is not None and isinstance(payload, dict):
@@ -536,6 +597,10 @@ class ModelConfigurationService:
         return self.describe().opaque_fingerprint
 
     async def probe(self, role: ModelRole) -> dict[str, object]:
+        with model_scope(ModelTrace(owner="", purpose="probe")):
+            return await self._probe(role)
+
+    async def _probe(self, role: ModelRole) -> dict[str, object]:
         if role == "behavior_decision":
             raise ValueError("behavior decisions must be probed through BehaviorDecisionService")
         if role == "embedding":

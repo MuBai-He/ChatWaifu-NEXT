@@ -540,11 +540,24 @@ def parse_reported_usage(raw: dict[str, object]) -> LlmUsage | None:
             if type(det_out_reasoning) is int and det_out_reasoning >= 0:
                 reasoning_tokens = det_out_reasoning
 
+    cached: object = raw.get("prompt_cache_hit_tokens")
+    for key in ("prompt_tokens_details", "input_tokens_details"):
+        details_raw = raw.get(key)
+        if isinstance(details_raw, dict):
+            cached = cast(dict[str, object], details_raw).get("cached_tokens", cached)
+    cached_prompt_tokens = (
+        cached
+        if type(cached) is int
+        and cached >= 0
+        and (prompt_tokens is None or cached <= prompt_tokens)
+        else None
+    )
     if (
         prompt_tokens is None
         and completion_tokens is None
         and total_tokens is None
         and reasoning_tokens is None
+        and cached_prompt_tokens is None
     ):
         return None
 
@@ -553,6 +566,7 @@ def parse_reported_usage(raw: dict[str, object]) -> LlmUsage | None:
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
         reasoning_tokens=reasoning_tokens,
+        cached_prompt_tokens=cached_prompt_tokens,
     )
 
 

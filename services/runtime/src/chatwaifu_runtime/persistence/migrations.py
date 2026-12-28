@@ -1654,4 +1654,21 @@ MIGRATIONS = (
     ),
     (54, MEMORY_PROJECTION_MIGRATION),
     (55, EMBEDDING_CACHE_MIGRATION),
+    (
+        56,
+        """
+        ALTER TABLE harness_model_usage ADD COLUMN job_id TEXT;
+        ALTER TABLE harness_model_usage ADD COLUMN batch_id TEXT;
+        ALTER TABLE harness_model_usage ADD COLUMN purpose TEXT;
+        ALTER TABLE harness_model_usage ADD COLUMN failure_code TEXT;
+        ALTER TABLE harness_model_usage ADD COLUMN validation TEXT;
+        ALTER TABLE harness_model_usage ADD COLUMN cached_prompt_tokens INTEGER;
+        CREATE TABLE model_route_pauses (
+            role TEXT PRIMARY KEY,
+            route_revision TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            retry_at INTEGER
+        );
+        """,
+    ),
 )

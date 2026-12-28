@@ -8,8 +8,10 @@ import re
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol, TypeVar
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from chatwaifu_protocol.harness import KnowledgeExcerpt
@@ -25,7 +27,9 @@ from chatwaifu_runtime.information.contracts import (
 )
 from chatwaifu_runtime.information.temporal import TEMPORAL_PROMPT, assess_work_relevance
 from chatwaifu_runtime.personal_assistant.repository import AssistantAccessError
-from chatwaifu_runtime.providers.model_config import ExtractionRateLimited, ModelRoleConfig
+from chatwaifu_runtime.providers.failures import ModelInputTooLarge, ModelRouteFailure, RoutePause
+from chatwaifu_runtime.providers.metering import ModelTrace, model_scope, model_trace
+from chatwaifu_runtime.providers.model_config import ModelRoleConfig
 
 OutputT = TypeVar("OutputT", InformationModelOutput, RuntimeUnderstandingResult)
 RUNTIME_PROMPT = (
@@ -178,8 +182,12 @@ class PersonalInformationService:
         self._active_batches = 0
         self._limited_route: ModelRoleConfig | None = None
         self._retry_at = 0.0
+        self.route_pause: Callable[[], RoutePause | None] | None = None
+        self.record_validation: Callable[[UUID, str], Awaitable[None]] | None = None
 
     def retry_after_seconds(self) -> int:
+        if self.route_pause and (pause := self.route_pause()):
+            return pause.remaining
         if self._limited_route is None or self._limited_route != self._models.get(
             "memory_extraction"
         ):
@@ -188,14 +196,18 @@ class PersonalInformationService:
 
     def status(self) -> dict[str, object]:
         config = self._models.get("memory_extraction")
+        pause = self.route_pause() if self.route_pause else None
         return {
             "schema_version": "1.1",
             "supported_schema_versions": ["1.1", "1.2"],
             "model_owner": "chatwaifu_runtime",
             "model_role": "memory_extraction",
             "model_ready": not self.local_only
+            and not (pause and pause.manual)
             and config.enabled
             and config.provider == "openai_compatible",
+            "model_block_reason": pause.code if pause else None,
+            "model_requires_reconfiguration": bool(pause and pause.manual),
             "local_only": self.local_only,
             "model_retry_after_seconds": self.retry_after_seconds(),
             "provider_api_key_required_on_client": False,
@@ -269,6 +281,15 @@ class PersonalInformationService:
             processed_refs=[record.ref for record in body.records if not record.context_only],
         )
 
+    async def _validation(self, invocation: UUID, outcome: str) -> None:
+        if self.record_validation is not None:
+            try:
+                await self.record_validation(invocation, outcome)
+            except Exception as error:
+                logger.warning(
+                    "information_validation_telemetry_failed type=%s", type(error).__name__
+                )
+
     async def _parse(
         self,
         body: AnalyzeInformationRequest,
@@ -307,25 +328,39 @@ class PersonalInformationService:
             if delay := self.retry_after_seconds():
                 raise InformationRateLimited(delay)
             route = self._models.get("memory_extraction")
+            invocation = uuid4()
+            trace = replace(
+                model_trace.get() or ModelTrace(owner="local"),
+                batch_id=body.request_id,
+                invocation_id=invocation,
+                purpose="repair" if attempt else "supplement" if context else "extraction",
+            )
             try:
-                async with asyncio.timeout(max(0.001, deadline - time.monotonic())):
-                    result = await self._models.complete(
-                        "memory_extraction", prompt, json.dumps(payload, ensure_ascii=False)
-                    )
+                with model_scope(trace):
+                    async with asyncio.timeout(max(0.001, deadline - time.monotonic())):
+                        result = await self._models.complete(
+                            "memory_extraction",
+                            prompt,
+                            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                        )
             except asyncio.CancelledError:
                 raise
-            except ExtractionRateLimited as error:
-                # A late 429 from an old connection must not pause a replacement route.
+            except ModelInputTooLarge:
+                raise
+            except ModelRouteFailure as error:
+                # Secondary adapters may not have a persistent route gate.
+                delay = error.retry_seconds or 3600
                 if route == self._models.get("memory_extraction"):
-                    until = time.monotonic() + error.retry_seconds
+                    until = time.monotonic() + delay
                     self._retry_at = (
                         max(until, self._retry_at) if self._limited_route == route else until
                     )
                     self._limited_route = route
-                raise InformationRateLimited(error.retry_seconds) from None
+                raise InformationRateLimited(delay) from None
             except Exception:
                 raise InformationUnavailable("information_model_unavailable") from None
             if len(result) > 100000:
+                await self._validation(invocation, "invalid")
                 raise InvalidInformationOutput("information_model_output_invalid")
             try:
                 parsed = output_type.model_validate_json(_json_body(result))
@@ -345,8 +380,10 @@ class PersonalInformationService:
                     if not allow_queries and parsed.queries:
                         raise ValueError("understanding_lookup_budget_spent")
                 self._validate_references(body, parsed)
+                await self._validation(invocation, "validated" if parsed.items else "no_facts")
                 break
             except (ValueError, ValidationError, json.JSONDecodeError) as error:
+                await self._validation(invocation, "invalid")
                 faults = _validation_faults(error)
                 logger.warning(
                     "information_output_invalid attempt=%d faults=%s",

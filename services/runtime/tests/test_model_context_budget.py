@@ -470,9 +470,12 @@ async def test_measured_model_usage_is_coroutine_local_and_missing_usage_is_unkn
         assert cost["invocations_without_total_tokens"] == 2 and cost["cancelled_invocations"] == 1
         assert cost["amount"] is None and a["wrong_target_writes"] is None
         assert "private secret prompt" not in str([tuple(row) for row in rows])
-        # Connectivity probes outside a Runtime trace have no invented owner attribution.
+        # Unscoped calls must be accounted for without inventing owner attribution.
         await models.complete("memory_summary", "probe", "material", config=config)
-        assert len(await db.fetchall("SELECT * FROM harness_model_usage")) == 5
+        assert len(await db.fetchall("SELECT * FROM harness_model_usage WHERE owner<>''")) == 5
+        total = await metrics.snapshot("local")
+        assert cast(dict[str, object], total["unattributed_model_cost"])["invocations"] == 1
+        assert (await metrics.snapshot("owner:a")).get("unattributed_model_cost") is None
 
         async def broken_sink(sample: object) -> None:
             raise OSError("private telemetry details")
@@ -482,5 +485,72 @@ async def test_measured_model_usage_is_coroutine_local_and_missing_usage_is_unkn
             assert (
                 await models.complete("memory_summary", "system", "material", config=config) == "ok"
             )
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "expected", "manual"),
+    [
+        (400, "bad_parameter", "http_400", True),
+        (401, "invalid_api_key", "http_401", True),
+        (429, "credit_balance_exhausted", "quota_exhausted", True),
+        (429, "rate_limit_exceeded", "http_429", False),
+        (503, "overloaded", "http_503", False),
+    ],
+)
+async def test_extraction_pause_survives_restart_and_does_not_follow_replaced_route(
+    runtime_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    code: str,
+    expected: str,
+    manual: bool,
+) -> None:
+    from chatwaifu_runtime.providers.failures import ModelRouteFailure
+
+    db = Database(tmp_path / "pause.db", runtime_settings.storage)
+    await db.open()
+    models = ModelConfigurationService(db, runtime_settings)
+    calls = 0
+
+    async def post(*args: object, **kwargs: object) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        return httpx2.Response(
+            status if calls == 1 else 200,
+            request=httpx2.Request("POST", "https://example.invalid"),
+            json={"error": {"message": "private body", "code": code}}
+            if calls == 1
+            else {"choices": [{"message": {"content": "ok"}}]},
+        )
+
+    monkeypatch.setattr(httpx2.AsyncClient, "post", post)
+    try:
+        await models.start()
+        route = await models.update(
+            models.get("memory_extraction").model_copy(
+                update={
+                    "enabled": True,
+                    "provider": "openai_compatible",
+                    "base_url": "https://example.invalid",
+                }
+            )
+        )
+        with pytest.raises(ModelRouteFailure) as raised:
+            await models.complete("memory_extraction", "policy", "private input")
+        assert raised.value.code == expected and "private" not in str(raised.value)
+        other = ModelConfigurationService(db, runtime_settings)
+        await other.start()
+        pause = other.extraction_pause()
+        assert pause is not None and pause.code == expected and pause.manual == manual
+        with pytest.raises(ModelRouteFailure):
+            await other.complete("memory_extraction", "policy", "a different source")
+        assert calls == 1
+        await other.update(route.model_copy(update={"model": "reconfigured"}))
+        assert other.extraction_pause() is None
+        assert await other.complete("memory_extraction", "policy", "ready") == "ok"
+        assert calls == 2
     finally:
         await db.close()

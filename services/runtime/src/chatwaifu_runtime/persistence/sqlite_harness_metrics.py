@@ -3,6 +3,7 @@
 import math
 import time
 from typing import cast
+from uuid import UUID
 
 from chatwaifu_protocol.base import JsonObject
 
@@ -27,7 +28,11 @@ class SQLiteHarnessMetricsRepository:
         trace, usage = sample.trace, sample.usage
         async with self.db.transaction() as connection:
             await connection.execute(
-                "INSERT OR IGNORE INTO harness_model_usage VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO harness_model_usage ("
+                "request_id,owner,task_id,work_item_id,observation_id,role,model,duration_ms,"
+                "state,prompt_tokens,completion_tokens,total_tokens,reasoning_tokens,synthetic,"
+                "observed_at,job_id,batch_id,purpose,failure_code,cached_prompt_tokens) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     str(sample.request_id),
                     trace.owner,
@@ -44,6 +49,12 @@ class SQLiteHarnessMetricsRepository:
                     stored_tokens(usage.reasoning_tokens) if usage else None,
                     int(sample.synthetic),
                     sample.observed_at,
+                    trace.job_id,
+                    str(trace.batch_id) if trace.batch_id else None,
+                    trace.purpose
+                    or ("graph" if trace.job_id else "task" if trace.task_id else sample.role),
+                    sample.failure_code,
+                    stored_tokens(usage.cached_prompt_tokens) if usage else None,
                 ),
             )
 
@@ -55,6 +66,12 @@ class SQLiteHarnessMetricsRepository:
                 [(str(sample.request_id), str(source)) for source in sources],
             )
 
+    async def record_validation(self, request_id: UUID, outcome: str) -> None:
+        await self.db.execute(
+            "UPDATE harness_model_usage SET validation=? WHERE request_id=? AND validation IS NULL",
+            (outcome, str(request_id)),
+        )
+
     async def _counts(self, query: str, parameters: tuple[object, ...]) -> JsonObject:
         return {str(row[0]): int(row[1]) for row in await self.db.fetchall(query, parameters)}
 
@@ -65,7 +82,8 @@ class SQLiteHarnessMetricsRepository:
         row = await self.db.fetchone(
             "SELECT COUNT(*),SUM(duration_ms),SUM(prompt_tokens),SUM(completion_tokens),"
             "SUM(total_tokens),SUM(reasoning_tokens),SUM(total_tokens IS NULL),"
-            "SUM(state='failed'),SUM(state='cancelled') FROM harness_model_usage "
+            "SUM(state='failed'),SUM(state='cancelled'),SUM(cached_prompt_tokens),"
+            "SUM(validation='invalid'),SUM(validation='no_facts') FROM harness_model_usage "
             "WHERE owner=? AND synthetic=0 " + where,
             (owner, *parameters),
         )
@@ -80,11 +98,14 @@ class SQLiteHarnessMetricsRepository:
             "invocations_without_total_tokens": int(row[6] or 0),
             "failed_invocations": int(row[7] or 0),
             "cancelled_invocations": int(row[8] or 0),
+            "reported_cached_prompt_tokens": row[9],
+            "invalid_outputs": int(row[10] or 0),
+            "outputs_without_facts": int(row[11] or 0),
             "currency": None,
             "amount": None,
             "pricing": "not_configured",
             "unit": "runtime_model_invocation",
-            "coverage": "traced_harness_invocations_only",
+            "coverage": "scoped_model_invocations" if owner else "unattributed_invocations",
             "http_attempts": None,
         }
 
@@ -198,6 +219,9 @@ class SQLiteHarnessMetricsRepository:
                 "unknown_outcomes": int(tasks[3] or 0),
             },
             "model_cost": cost,
+            "unattributed_model_cost": await self._usage("")
+            if owner == "local" and work_item_id is None
+            else None,
             "shared_source_model_cost": shared,
             "active_alerts": alerts,
             "duplicate_action_claims": None,
