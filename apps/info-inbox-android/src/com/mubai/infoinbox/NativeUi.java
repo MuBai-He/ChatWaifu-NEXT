@@ -91,16 +91,20 @@ public final class NativeUi {
   }
 
   public static LinearLayout disclosure(Context context, LinearLayout parent, String label, boolean initiallyOpen) {
-    LinearLayout content = disclosure(context,parent,label,details -> {});
-    if(initiallyOpen) content.setVisibility(View.VISIBLE);
-    return content;
+    return disclosure(context, parent, label, initiallyOpen, details -> {});
   }
 
   private static LinearLayout disclosure(Context context, LinearLayout parent, String label,
       java.util.function.Consumer<LinearLayout> initialize) {
+    return disclosure(context, parent, label, false, initialize);
+  }
+
+  static LinearLayout disclosure(Context context, LinearLayout parent, String label,
+      boolean initiallyOpen, java.util.function.Consumer<LinearLayout> initialize) {
     LinearLayout details = column(context);
-    boolean[] loaded = {false};
-    details.setVisibility(View.GONE);
+    boolean[] loaded = {initiallyOpen};
+    if (initiallyOpen) initialize.accept(details);
+    else details.setVisibility(View.GONE);
     Button toggle =
         button(
             context,

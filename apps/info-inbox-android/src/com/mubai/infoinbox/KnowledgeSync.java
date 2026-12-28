@@ -44,6 +44,7 @@ public final class KnowledgeSync {
 
   static final class CatchUp {
     boolean advanced;
+    boolean liveBacklog;
 
     void checkReceipt(KnowledgeStore store, JSONObject attempted) throws Exception {
       // A split recovery may hit its request budget after committing only a prefix.
@@ -69,7 +70,10 @@ public final class KnowledgeSync {
   }
 
   static boolean runCycle(Context context, boolean fullHistory, CatchUp catchUp) throws Exception {
-    if (catchUp != null) catchUp.advanced = false;
+    if (catchUp != null) {
+      catchUp.advanced = false;
+      catchUp.liveBacklog = false;
+    }
     LOCK.lockInterruptibly();
     try {
       BackendSettings backend = new BackendSettings(context);
@@ -77,14 +81,18 @@ public final class KnowledgeSync {
       try (MemoryStore memory = new MemoryStore(context)) {
         KnowledgeStore store = new KnowledgeStore(memory, backend.base());
         RuntimeBackendClient client = backend.client();
+        RootGateway root = new RootGateway(context);
+        root.ensureCaptureMetadata();
+        root.captureWithdrawals(store);
         store.device();
         String session = backend.session();
         JSONObject capabilities = client.request("/v1/personal-information/status", null);
-        boolean localOnly = capabilities.optBoolean("local_only");
-        context.getSharedPreferences("knowledge", Context.MODE_PRIVATE).edit()
-            .putString("local_only_session", localOnly ? session : null).apply();
+        requireSession(context, backend, session);
+        boolean localOnly = backend.rememberMode(session, capabilities);
+        boolean withdrawals = Boolean.TRUE.equals(capabilities.opt("supports_source_withdrawal"));
+        store.putMeta("supports_source_withdrawal", Boolean.toString(withdrawals));
         boolean charging = catchUp != null && localOnly && CatchUp.available(context);
-        if (Integer.parseInt(store.meta("processing_epoch", "0")) > 0) {
+        if (capabilities.optBoolean("runtime_processing_supported")) {
           JSONObject ownership = client.request("/v1/personal-information/processing?session_id="
               + backend.session(), null);
           RuntimeProcessing.rememberOwnership(context, store, backend, ownership.getJSONArray("items"));
@@ -93,6 +101,21 @@ public final class KnowledgeSync {
         synchronized (ConversationPolicy.SEND_LOCK) {
           // Capture local edits before any remote version can replace their baseline.
           store.captureLocalState();
+        }
+        // Revocation must not wait behind a large historical pull or require Wi-Fi.
+        if (store.policies().length() > 0) {
+          try {
+            push(client, backend, store, new JSONArray(), store.policies());
+          } catch (RuntimeBackendClient.StateConflict stalePolicy) {
+            if (!"policy_changed_pull_required".equals(stalePolicy.reason)) throw stalePolicy;
+          }
+        }
+        if (withdrawals && store.withdrawals().length() > 0) {
+          try {
+            pushMutations(client, backend, store, store.withdrawals(), 20);
+          } catch (RuntimeBackendClient.StateConflict stalePolicy) {
+            if (!"policy_changed_pull_required".equals(stalePolicy.reason)) throw stalePolicy;
+          }
         }
         int pages = charging ? 10 : 5;
         for (int page = 0; page < pages; page++) {
@@ -108,6 +131,10 @@ public final class KnowledgeSync {
         JSONArray policies = store.policies();
         if (policies.length() > 0) push(client, backend, store, new JSONArray(), policies);
         if (store.policies().length() > 0) return true;
+        if (withdrawals && store.withdrawals().length() > 0) {
+          pushMutations(client, backend, store, store.withdrawals(), 20);
+          if (store.withdrawals().length() > 0) return true;
+        }
         boolean history =
             wifi(context)
                 && (fullHistory
@@ -115,15 +142,19 @@ public final class KnowledgeSync {
                         .getSharedPreferences("knowledge", Context.MODE_PRIVATE)
                         .getBoolean("history", true));
         checkInterrupted();
-        RootGateway root = new RootGateway(context);
-        root.ensureCaptureMetadata();
         boolean advanced;
         charging = charging && history && CatchUp.available(context);
+        long selectionStarted = System.currentTimeMillis();
         JSONArray sources = root.knowledgeCandidates(memory, store.space, history, charging);
         synchronized (ConversationPolicy.SEND_LOCK) {
           checkInterrupted();
           advanced = store.intake(sources);
+          store.meta("last_selection", System.currentTimeMillis());
+          if (history && sources.length() == 0) store.meta("metadata_checked", selectionStarted / 1000);
         }
+        boolean liveBacklog = advanced && sources.length() >= 60
+            && sources.getJSONObject(sources.length() - 1).optString("_capture_mode").matches("live|delayed");
+        if (catchUp != null) catchUp.liveBacklog = liveBacklog;
         int recoveryBudget = 20;
         int batches = charging ? 10 : 3;
         for (int batch = 0; batch < batches && recoveryBudget > 0; batch++) {
@@ -146,7 +177,12 @@ public final class KnowledgeSync {
         boolean more = pullPage(context, client, backend, store).getBoolean("more");
         checkInterrupted();
         String processingWarning = null;
-        if (!localOnly && capabilities.optBoolean("runtime_processing_supported")) {
+        requireSession(context, backend, session);
+        if (localOnly && capabilities.optBoolean("runtime_processing_supported")) {
+          // Read existing receipts without preparing, activating or submitting any AI work.
+          RuntimeProcessing.progress(store, client, backend);
+        } else if (capabilities.optBoolean("runtime_processing_supported")
+            && store.withdrawals().length() == 0) {
           try {
             RuntimeProcessing.synchronize(context, store, client, backend,
                 capabilities.optBoolean("model_ready")
@@ -162,10 +198,10 @@ public final class KnowledgeSync {
         store.putMeta("status", status.toString());
         store.meta("last_sync", System.currentTimeMillis());
         // A replay can leave more verified acknowledgements than fit in the two regular pages.
-        boolean moreAcks = charging && store.applied().length() > 0;
+        boolean moreAcks = store.applied().length() > 0;
         if (catchUp != null)
           catchUp.advanced = charging && (catchUp.advanced || moreAcks || (advanced && recoveryBudget > 0));
-        boolean pending = more || moreAcks || ((fullHistory || charging) && advanced)
+        boolean pending = more || moreAcks || liveBacklog || ((fullHistory || charging) && advanced)
             || store.mutations(history).length() > 0;
         context
             .getSharedPreferences("knowledge", Context.MODE_PRIVATE)
@@ -174,6 +210,7 @@ public final class KnowledgeSync {
                 ? (pending || sources.length() > 0 ? "正在补齐文字历史" : "本轮未发现更多可同步的文字历史")
                 : "旧文字历史在启用补齐并连接 Wi-Fi 后同步")
             .putInt("synced_records", status.optInt("records"))
+            .putLong("history_checked", System.currentTimeMillis())
             .putString("history_session", backend.session())
             .remove("error")
             .remove("job_failure_site")
@@ -186,10 +223,19 @@ public final class KnowledgeSync {
     }
   }
 
+  private static void requireSession(Context context, BackendSettings backend, String session)
+      throws InterruptedException {
+    checkInterrupted();
+    if (!enabled(context) || !backend.ready() || !backend.session().equals(session))
+      throw new InterruptedException("同步已停用或连接已变化");
+  }
+
   private static JSONObject pullPage(
       Context context, RuntimeBackendClient client, BackendSettings backend, KnowledgeStore store)
       throws Exception {
     checkInterrupted();
+    String session = backend.session();
+    requireSession(context, backend, session);
     String cursor = store.meta("cursor", "0");
     JSONObject pull =
         client.request(
@@ -200,6 +246,7 @@ public final class KnowledgeSync {
                 + "&after="
                 + cursor,
             null);
+    requireSession(context, backend, session);
     android.util.Log.i("InboxKnowledge", "pull_received changes="
         + pull.getJSONArray("changes").length());
     synchronized (ReminderScheduler.LOCK) {
@@ -221,6 +268,7 @@ public final class KnowledgeSync {
     }
     android.util.Log.i("InboxKnowledge", "pull_applied");
     checkInterrupted();
+    requireSession(context, backend, session);
     JSONArray applied = store.applied();
     client.request(
         "/v1/personal-information/sync/ack",
@@ -228,8 +276,13 @@ public final class KnowledgeSync {
             .put("session_id", backend.session())
             .put("device_id", store.device())
             .put("cursor", pull.getLong("cursor"))
-            .put("applied", applied));
+            .put("applied", applied),
+        write -> {
+          requireSession(context, backend, session);
+          write.run();
+        });
     store.acknowledged(applied);
+    if (applied.length() > 0) store.meta("last_confirmation", System.currentTimeMillis());
     android.util.Log.i("InboxKnowledge", "pull_acknowledged");
     return pull;
   }
@@ -398,21 +451,24 @@ public final class KnowledgeSync {
             write -> {
               synchronized (ConversationPolicy.SEND_LOCK) {
                 checkInterrupted();
+                if (!enabled(store.memory.applicationContext()) || !backend.session().equals(body.getString("session_id")))
+                  throw new IllegalStateException("同步设置或连接已变化，停止上传");
                 if (policies.length() > 0) {
+                  if (!KnowledgeWire.canonical(policies).equals(KnowledgeWire.canonical(store.policies())))
+                    throw new IllegalStateException("排除范围发生变化，等待重新同步");
                   write.run();
                   return;
                 }
-                if (store.policies().length() > 0)
+                if (store.policies().length() > 0 && (mutations.length() == 0
+                    || !"withdraw".equals(mutations.getJSONObject(0).getString("action"))))
                   throw new IllegalStateException("排除范围发生变化，等待重新同步");
                 for (int i = 0; i < mutations.length(); i++) {
-                  JSONObject record = mutations.getJSONObject(i).getJSONObject("record");
-                  if ("wechat_pdf_message".equals(record.getJSONObject("origin").optString("source_type"))
-                      && !enabled(store.memory.applicationContext()))
-                    throw new IllegalStateException("知识库同步已关闭。");
-                  if (record.getString("kind").equals("source")
-                      && store.excluded(record.getString("room_id"))
-                      && !mutations.getJSONObject(i).getString("action").equals("forget"))
-                    throw new IllegalStateException("该会话已排除，停止资料上传");
+                  JSONObject mutation = mutations.getJSONObject(i);
+                  JSONObject record = mutation.getJSONObject("record");
+                  JSONObject queued = store.pending(record.getString("record_id"));
+                  if (queued == null || !queued.getString("operation").equals(mutation.getString("operation_id"))
+                      || ("upsert".equals(mutation.getString("action")) && !store.mayUpload(record)))
+                    throw new IllegalStateException("来源或允许范围已变化，停止资料上传");
                 }
                 write.run();
               }
@@ -435,6 +491,11 @@ public final class KnowledgeSync {
       }
       if (!expected.isEmpty()) throw new IllegalStateException("同步回执不完整，已保留待同步操作");
       store.meta("epoch", response.getLong("policy_epoch"));
+      for (int i = 0; i < receipts.length(); i++)
+        if ("accepted".equals(receipts.getJSONObject(i).getString("status"))) {
+          store.meta("last_confirmation", System.currentTimeMillis());
+          break;
+        }
       // server_cursor is NOT a pull checkpoint: other devices may have written meanwhile.
       store.db.setTransactionSuccessful();
     } finally {

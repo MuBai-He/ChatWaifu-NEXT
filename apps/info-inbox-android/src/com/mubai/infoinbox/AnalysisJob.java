@@ -82,6 +82,9 @@ public final class AnalysisJob extends JobService {
       int count = AnalysisEngine.intake(this, full);
       boolean more = count >= (full ? 100 : 20);
       if (full && !more) HistoryImport.maybeComplete(this);
+      // Intake may be the first job the system releases after freezing the app.
+      if (dirty > getSharedPreferences("knowledge", MODE_PRIVATE).getLong("history_checked", 0))
+        KnowledgeJob.enqueue(this);
       main.post(() -> {
         if (intakeWorker != owner) return;
         intakeWorker = null;

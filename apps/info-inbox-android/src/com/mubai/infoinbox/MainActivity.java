@@ -207,7 +207,12 @@ public final class MainActivity extends Activity {
     } catch (RuntimeException unavailable) {
       HistoryImport.pause(this, "系统暂未允许继续传输，请点击继续");
     }
-    KnowledgeJob.enqueue(this);
+    // A long-frozen periodic job can still appear as scheduled. Resume the existing lane.
+    long last = getSharedPreferences("knowledge", MODE_PRIVATE).getLong("history_checked", 0);
+    if (System.currentTimeMillis() - last > 15 * 60_000L
+        || getSharedPreferences("collector-events", MODE_PRIVATE).getLong("dirty_at", 0) > last)
+      KnowledgeJob.enqueueNow(this);
+    else KnowledgeJob.enqueue(this);
     RuntimeMessageService.ensureStarted(this);
     resumed = true;
     if(aiPageVisible&&!busy&&hasWindowFocus())refreshAiSuggestions();
@@ -1613,7 +1618,8 @@ public final class MainActivity extends Activity {
         },
         true);
     connection.addView(
-        text(backend.ready() ? "已连接宁宁，整理模型由后端管理" : "未完成连接；采集和本地事项继续可用", 13, MUTED, false));
+        text(backend.ready() ? (AnalysisRouting.localOnly(this) ? "已连接宁宁，AI 整理已暂停" :
+            "已连接宁宁，整理模型由后端管理") : "未完成连接；采集和本地事项继续可用", 13, MUTED, false));
 
     LinearLayout knowledge = card();
     knowledge.addView(text("个人知识地图", 18, INK, true));
@@ -1629,8 +1635,12 @@ public final class MainActivity extends Activity {
       boolean visible = KnowledgeSync.enabled(this) && backend.ready()
           && backend.session().equals(syncStatus.getString("history_session", ""));
       progress.setVisibility(visible ? View.VISIBLE : View.GONE);
-      if (visible) progress.setText(getString(R.string.history_sync_status,
-          syncStatus.getString("history_status", ""), syncStatus.getInt("synced_records", 0)));
+      if (visible) {
+        long checked = syncStatus.getLong("history_checked", 0);
+        progress.setText(checked <= 0 ? "上次同步时间未知，请刷新核对"
+            : date(checked) + " · " + getString(R.string.history_sync_status,
+                syncStatus.getString("history_status", ""), syncStatus.getInt("synced_records", 0)));
+      }
     };
     syncKnowledge.setOnCheckedChangeListener(
         (view, enabled) -> {
@@ -1649,11 +1659,10 @@ public final class MainActivity extends Activity {
     historyKnowledge.setChecked(
         getSharedPreferences("knowledge", MODE_PRIVATE).getBoolean("history", true));
     historyKnowledge.setOnCheckedChangeListener(
-        (view, enabled) ->
-            getSharedPreferences("knowledge", MODE_PRIVATE)
-                .edit()
-                .putBoolean("history", enabled)
-                .apply());
+        (view, enabled) -> {
+          getSharedPreferences("knowledge", MODE_PRIVATE).edit().putBoolean("history", enabled).apply();
+          if (enabled) KnowledgeJob.enqueueNow(this);
+        });
     knowledge.addView(historyKnowledge);
     updateProgress.run();
     knowledge.addView(progress);
@@ -1670,8 +1679,8 @@ public final class MainActivity extends Activity {
                   if (!new BackendSettings(this).ready())
                     return "等待连接宁宁，资料保存在本机";
                   return KnowledgeSync.runCycle(this, false)
-                      ? "本轮已同步，后台会继续补齐资料"
-                      : "本轮同步结束，可在个人知识地图核对已同步资料";
+                      ? "本轮已提交，仍有资料等待补齐"
+                      : "本轮已结束，可在同步与整理状态核对进度";
                 },
                 result -> {
                   toast((String) result);
@@ -1695,7 +1704,8 @@ public final class MainActivity extends Activity {
     LinearLayout process = card();
     process.addView(text("整理方式", 18, INK, true));
     gap(process, 8);
-    process.addView(text("宁宁后端模式", 14, PURPLE, true));
+    process.addView(text(AnalysisRouting.localOnly(this) ? "AI 已暂停，自动整理偏好保留" :
+        "宁宁后端模式", 14, PURPLE, true));
     Switch auto = new Switch(this);
     NativeUi.toggle(auto);
     auto.setText("新消息自动整理");
@@ -1776,6 +1786,44 @@ public final class MainActivity extends Activity {
     body.addView(advanced);
     body.addView(local);
     body.addView(version);
+  }
+
+  private void syncProgress(LinearLayout parent) {
+    TextView label = text("正在核对本机文字与同步回执…", 13, MUTED, false);
+    LinearLayout details = column();
+    parent.addView(details, 0);
+    details.addView(label);
+    String session = new BackendSettings(this).session();
+    Button refresh = addButton(details, "刷新同步进度", () -> {}, false);
+    Runnable read = () -> {
+      refresh.setEnabled(false);
+      int token = generation;
+      worker.execute(() -> {
+        String message;
+        try (MemoryStore memory = new MemoryStore(this)) {
+          KnowledgeStore store = new KnowledgeStore(memory, new BackendSettings(this).base());
+          message = KnowledgeProgress.summary(this, new RootGateway(this).progress(store));
+        } catch (Exception unavailable) {
+          message = "未能核对采集库，请检查 Root 授权或稍后刷新。";
+        }
+        String result = message;
+        main.post(() -> {
+          if (token != generation || isDestroyed() || isFinishing()
+              || !session.equals(new BackendSettings(this).session())) return;
+          label.setText(result);
+          refresh.setEnabled(true);
+        });
+      });
+    };
+    refresh.setOnClickListener(v -> read.run());
+    addButton(details, "立即同步", () -> {
+      switch (KnowledgeJob.enqueueNow(this)) {
+        case DISABLED: toast("请先在设置中启用知识库同步"); break;
+        case QUEUED: toast("已排队，系统允许后将继续同步"); break;
+        default: toast("系统暂未安排同步，请重试");
+      }
+    }, false);
+    read.run();
   }
 
   private void historyControls(LinearLayout parent) {
@@ -2019,11 +2067,13 @@ public final class MainActivity extends Activity {
     aiMultiSelectAction = button(selecting ? "取消多选" : "多选建议", this::toggleAiMultiSelect, false);
     addBulkAction(toolbar, aiMultiSelectAction);
     controls.addView(toolbar);
-    LinearLayout processing = NativeUi.disclosure(this, controls, "同步与整理状态", openProcessingStatus);
+    boolean localOnly = AnalysisRouting.localOnly(this);
+    LinearLayout processing = NativeUi.disclosure(this, controls, "同步与整理状态",
+        openProcessingStatus, this::syncProgress);
     openProcessingStatus = false;
-    addButton(processing, "整理下一批", this::analyze, false);
+    if (!localOnly) addButton(processing, "整理下一批", this::analyze, false);
     if (sourceFilter != null) addButton(controls, "查看全部整理建议", this::aiInbox, false);
-    historyControls(processing);
+    if (!localOnly) historyControls(processing);
     gap(controls, 12);
     try {
       OrganizerStore store = new OrganizerStore(memories);
@@ -2051,11 +2101,14 @@ public final class MainActivity extends Activity {
                 false));
         controls.addView(text(data.progressLabel, 14, PURPLE, false));
       }
+      if (stats.optInt("restricted") > 0)
+        processing.addView(text("含敏感信息，已暂停 AI 整理 " + stats.optInt("restricted") + " 段",
+            13, MUTED, false));
       if (stats.optInt("failed") > 0) {
         controls.addView(text("有 " + stats.optInt("failed") + " 段资料处理失败，原文与已完成结果保留。", 13, 0xFF9A6130, true));
         controls.addView(text("最近一次失败记录：" + AnalysisEngine.failureMessage(
             stats.optString("last_failure_code")), 13, MUTED, false));
-        addButton(
+        if (!localOnly) addButton(
             processing,
             "重试失败资料",
             () ->

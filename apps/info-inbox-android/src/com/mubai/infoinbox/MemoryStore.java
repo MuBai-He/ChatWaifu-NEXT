@@ -226,7 +226,9 @@ public final class MemoryStore implements AutoCloseable {
     try (Cursor c =
         getReadableDatabase()
             .rawQuery(
-                "SELECT ref,title,kind,quote,source_json,created_at,updated_at FROM memories ORDER"
+                "SELECT ref,title,kind,quote,source_json,created_at,updated_at FROM memories"
+                    + " WHERE NOT EXISTS(SELECT 1 FROM knowledge_meta WHERE space='withdrawn_local'"
+                    + " AND key=memories.ref) ORDER"
                     + " BY updated_at DESC",
                 null)) {
       while (c.moveToNext()) {
@@ -256,7 +258,8 @@ public final class MemoryStore implements AutoCloseable {
 
   public JSONObject memoryPage(String search, String kind, int page, int size) throws Exception {
     size = Math.max(1, Math.min(50, size));
-    String where = "1=1";
+    String where = "NOT EXISTS(SELECT 1 FROM knowledge_meta WHERE space='withdrawn_local'"
+        + " AND key=memories.ref)";
     java.util.List<String> args = new java.util.ArrayList<>();
     if (!kind.equals("全部")) { where += " AND kind=?"; args.add(kind); }
     String query = search.trim();

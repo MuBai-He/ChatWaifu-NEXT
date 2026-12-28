@@ -305,6 +305,21 @@ public final class RootGateway {
           + " AND f.msg_id=m.msg_id AND f.capture_mode IN ('live','delayed'))" : "0";
   }
 
+  JSONObject progress(KnowledgeStore store) throws Exception {
+    try (InputStream in = context.getAssets().open("knowledge-progress.sql");
+        java.util.Scanner scanner = new java.util.Scanner(in, "UTF-8")) {
+      String sql = scanner.useDelimiter("\\A").next().replace(":space", SourceRules.sqlQuote(store.space));
+      return query(attachAppState(store.memory) + sql).getJSONObject(0);
+    }
+  }
+
+  void captureWithdrawals(KnowledgeStore store) throws Exception {
+    JSONArray notices = query(attachAppState(store.memory) + SourceWithdrawal.scanSql(store.space));
+    SourceWithdrawal.capture(store, notices);
+    if (notices.length() == 100)
+      throw new IllegalStateException("正在逐批核对撤回，请稍后重试");
+  }
+
   public JSONArray knowledgeCandidates(MemoryStore store, String space, boolean history)
       throws Exception {
     return knowledgeCandidates(store, space, history, false);
@@ -330,7 +345,16 @@ public final class RootGateway {
     String eligible = "m.type=1 AND " + inboxScope(false)
         + " AND NOT EXISTS(SELECT 1 FROM appstate.knowledge_sources k WHERE k.space="
         + SourceRules.sqlQuote(space)
-        + " AND k.account_id=m.account_id AND k.msg_id=m.msg_id AND k.content=m.content)";
+        + " AND k.account_id=m.account_id AND k.msg_id=m.msg_id AND k.content=m.content"
+        // A completed history pass has already checked unchanged rows. Re-parse only rows
+        // updated since that snapshot, retaining the full content comparison on every pass.
+        + " AND (m.updated_at < coalesce((SELECT CAST(value AS INTEGER) FROM appstate.knowledge_meta"
+        + " WHERE space=" + SourceRules.sqlQuote(space) + " AND key='metadata_checked'),0)"
+        + " OR (json_extract(k.source_json,'$.talker')=m.talker"
+        + " AND json_extract(k.source_json,'$.created_at')=m.created_at"
+        + " AND json_extract(k.source_json,'$.is_send')=m.is_send)))"
+        + " AND NOT EXISTS(SELECT 1 FROM appstate.knowledge_meta w WHERE w.space="
+        + SourceRules.sqlQuote(space) + " AND w.key='withdrawal:'||m.account_id||':'||m.msg_id)";
     String order = " ORDER BY m.created_at DESC,m.account_id,m.msg_id DESC";
     String other = " FROM messages m WHERE " + eligible + " AND NOT " + confirmed;
     String older = " AND (m.created_at<" + floor + " OR m.created_at IS NULL)";

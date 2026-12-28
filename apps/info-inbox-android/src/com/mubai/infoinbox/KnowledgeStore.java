@@ -256,6 +256,7 @@ public final class KnowledgeStore {
         String mode=source.optString("_capture_mode","historical");
         long sourceCaptured=source.optLong("_captured_at",captured);
         JSONArray drafts = KnowledgeWire.sourceRecords(source), ids = new JSONArray();
+        if (SourceWithdrawal.blockedRef(db, drafts.getJSONObject(0).getString("record_id"))) continue;
         boolean deferred = false;
         for (int j = 0; j < drafts.length(); j++) {
           JSONObject draft = drafts.getJSONObject(j);
@@ -342,6 +343,28 @@ public final class KnowledgeStore {
       }
     }
     return refs;
+  }
+
+  // A partially synced multi-source proposal must not migrate under a narrower provenance.
+  JSONArray reviewRefs(JSONObject source) throws Exception {
+    JSONArray result = new JSONArray(), evidence = source.optJSONArray("evidence");
+    java.util.Set<String> seen = new java.util.HashSet<>();
+    if (evidence == null) evidence = new JSONArray().put(source);
+    for (int i = 0; i < evidence.length(); i++) {
+      JSONObject item = evidence.getJSONObject(i);
+      if (!KnowledgeWire.room(item).equals(KnowledgeWire.room(source))) return new JSONArray();
+      JSONArray parts = confirmedParts(item.getString("account_id"), item.getLong("msg_id"));
+      if (parts == null || parts.length() == 0) return new JSONArray();
+      for (int j = 0; j < parts.length(); j++) {
+        JSONObject part = parts.getJSONObject(j);
+        String id = part.getString("record_id");
+        if (pending(id) != null || !shadow(id).isNull("conflict_id")
+            || SourceWithdrawal.blockedRef(db, id)) return new JSONArray();
+        if (seen.add(id)) result.put(part);
+        if (result.length() > 30) return new JSONArray();
+      }
+    }
+    return result;
   }
 
   private JSONObject template(String local, JSONObject fallback) throws Exception {
@@ -512,7 +535,9 @@ public final class KnowledgeStore {
                 "SELECT "
                     + (table.equals("memories") ? "ref,'memory'" : "id,kind")
                     + " FROM "
-                    + table,
+                    + table + " WHERE NOT EXISTS(SELECT 1 FROM knowledge_meta h"
+                    + " WHERE h.space='withdrawn_local' AND h.key=" + table
+                    + (table.equals("memories") ? ".ref)" : ".id)"),
                 null)) {
           while (c.moveToNext()) {
             KnowledgeSync.checkInterrupted();
@@ -602,24 +627,50 @@ public final class KnowledgeStore {
     return batch.length() > 0 ? batch : mutationBatch(allowHistory, preferEdits, limit);
   }
 
+  JSONArray withdrawals() throws Exception {
+    JSONArray result = new JSONArray();
+    try (Cursor c = db.rawQuery("SELECT operation,expected_revision,payload FROM knowledge_outbox"
+        + " WHERE space=? AND action='withdraw' ORDER BY rowid LIMIT 100", new String[] {space})) {
+      while (c.moveToNext()) result.put(new JSONObject().put("operation_id", c.getString(0))
+          .put("expected_revision", c.getLong(1)).put("action", "withdraw")
+          .put("record", new JSONObject(c.getString(2))));
+    }
+    return result;
+  }
+
+  boolean mayUpload(JSONObject draft) throws Exception {
+    if (excluded(draft.getString("room_id")) || SourceWithdrawal.blockedRef(db, draft.getString("record_id")))
+      return false;
+    JSONArray refs = draft.getJSONArray("source_refs");
+    for (int i = 0; i < refs.length(); i++) {
+      JSONObject ref = refs.getJSONObject(i);
+      String id = ref.getString("record_id");
+      JSONObject known = shadow(id);
+      if (known == null || !known.isNull("conflict_id") || SourceWithdrawal.blockedRef(db, id)
+          || known.getLong("revision") != ref.getLong("revision")) return false;
+      JSONObject record = new JSONObject(known.getString("payload"));
+      if (record.optBoolean("deleted") || excluded(record.getString("room_id"))) return false;
+    }
+    return true;
+  }
+
   private JSONArray mutationBatch(boolean allowHistory, boolean sources, int limit) throws Exception {
     JSONArray result = new JSONArray();
     int bytes = 0;
     try (Cursor c =
         db.rawQuery(
             "SELECT o.* FROM knowledge_outbox o JOIN knowledge_shadow s ON s.space=o.space AND"
-                + " s.id=o.id WHERE o.space=? AND s.conflict_id IS NULL AND CASE WHEN"
+                + " s.id=o.id WHERE o.space=? AND s.conflict_id IS NULL AND o.action<>'withdraw' AND CASE WHEN"
                 + " o.kind='source' THEN 1 ELSE 0 END=" + (sources ? "1" : "0")
                 + " ORDER BY o.rowid " + (sources ? "DESC" : "ASC") + " LIMIT 100",
             new String[] {space})) {
       while (c.moveToNext()) {
         KnowledgeSync.checkInterrupted();
         JSONObject r = row(c), draft = new JSONObject(r.getString("payload"));
-        if (draft.getString("kind").equals("source")
-            && excluded(draft.getString("room_id"))
-            && !r.getString("action").equals("forget")) continue;
+        if (r.getString("action").equals("upsert") && !mayUpload(draft)) continue;
         if (!allowHistory
             && draft.getString("kind").equals("source")
+            && !draft.getJSONObject("origin").optString("capture_mode").matches("live|delayed")
             && draft.getLong("occurred_at") < System.currentTimeMillis() - 30L * 86400000L
             && !r.getString("action").equals("forget")) {
           try (Cursor needed =
@@ -631,15 +682,6 @@ public final class KnowledgeStore {
             if (!needed.moveToFirst()) continue;
           }
         }
-        boolean evidenceReady = true;
-        JSONArray refs = draft.getJSONArray("source_refs");
-        for (int i = 0; i < refs.length(); i++) {
-          JSONObject known = shadow(refs.getJSONObject(i).getString("record_id"));
-          evidenceReady &=
-              known != null
-                  && known.optLong("revision") >= refs.getJSONObject(i).getLong("revision");
-        }
-        if (!evidenceReady) continue;
         int size = r.getString("payload").getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
         if (bytes + size > 800000 && result.length() > 0) break;
         bytes += size;
@@ -720,6 +762,16 @@ public final class KnowledgeStore {
     JSONObject pending = pending(id);
     if (pending == null
         || !pending.getString("operation").equals(receipt.getString("operation_id"))) return;
+    if ("withdraw".equals(pending.getString("action"))) {
+      if ("accepted".equals(outcome)) {
+        JSONObject record = receipt.getJSONObject("record");
+        if (!record.getBoolean("deleted")) throw new IllegalStateException("撤回未获确认");
+        SourceWithdrawal.reconcile(this, pending, record);
+      } else if ("conflict".equals(outcome)) {
+        SourceWithdrawal.reconcile(this, pending, receipt.getJSONObject("current"));
+      }
+      return;
+    }
     if (receipt.optString("discarded").equals("forgotten_source")) {
       JSONObject current = receipt.getJSONObject("current");
       if (!id.equals(current.getString("record_id")) || !current.getBoolean("deleted")
@@ -730,7 +782,9 @@ public final class KnowledgeStore {
     }
     if (outcome.equals("accepted")) {
       JSONObject record = receipt.getJSONObject("record");
-      if (!id.equals(record.getString("record_id")))
+      if (!id.equals(record.getString("record_id"))
+          || ("source".equals(pending.getString("kind")) && "upsert".equals(pending.getString("action"))
+              && !matchesSource(pending, record)))
         throw new IllegalStateException("同步回执不匹配，已保留待同步操作");
       db.execSQL(
           "UPDATE knowledge_shadow SET revision=?,hash=?,payload=?,conflict_id=NULL WHERE space=?"
@@ -759,6 +813,16 @@ public final class KnowledgeStore {
           && pending(id) == null
           && previous.isNull("conflict_id")) queueAck(id, record.getLong("revision"));
       return;
+    }
+    if ("source".equals(kind) && (!resolved || !record.optBoolean("deleted"))) {
+      JSONObject flight = pending(id);
+      if (flight != null && "withdraw".equals(flight.getString("action"))) {
+        if (record.getLong("revision") > flight.getLong("expected_revision"))
+          SourceWithdrawal.reconcile(this, flight, record);
+        return;
+      }
+      if (record.optBoolean("deleted")) resolved = true;
+      else if (SourceWithdrawal.blockedRef(db, id)) return;
     }
     if (!resolved) {
       if (previous != null && !previous.isNull("conflict_id")) return;
@@ -869,6 +933,15 @@ public final class KnowledgeStore {
             System.currentTimeMillis()
           });
     }
+    if (kind.equals("source") && record.optBoolean("deleted") && id.contains(":part:")
+        && record.getJSONObject("origin").optBoolean("withdrawn")) {
+      String base = id.substring(0, id.lastIndexOf(":part:"));
+      if (!SourceWithdrawal.blocked(db, base)) {
+        SourceWithdrawal.mark(db, base);
+        SourceWithdrawal.hideProjections(db);
+      }
+    }
+    SourceWithdrawal.hideIfLinked(db, local, record);
     // Install the canonical template before projecting the native fingerprint. On first import,
     // localRecord needs this template to preserve remote room, origin and evidence identities.
     db.execSQL(

@@ -21,10 +21,34 @@ public final class RuntimeProcessing {
     db.execSQL("CREATE TABLE IF NOT EXISTS runtime_processed(space TEXT NOT NULL,reference TEXT NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(space,reference,revision))");
   }
 
-  private static void progress(KnowledgeStore store,RuntimeBackendClient client,BackendSettings backend) throws Exception {
+  static void progress(KnowledgeStore store,RuntimeBackendClient client,BackendSettings backend) throws Exception {
     long cursor=Long.parseLong(store.meta("processing_cursor","0"));
     JSONObject page=client.request("/v1/personal-information/processing/progress?session_id="+backend.session()+"&after="+cursor,null);
+    if (!KnowledgeSync.enabled(store.memory.applicationContext())) throw new InterruptedException();
     applyProgress(store, page);
+    replayReceipts(store);
+  }
+
+  // Versions already received by pre-upgrade clients may still have failed native segments.
+  // Bound the one-time repair by receipt count, not by the size of the source archive.
+  static void replayReceipts(KnowledgeStore store) throws Exception {
+    String after = store.meta("replayed_receipt", "0");
+    if (after.equals("done")) return;
+    store.db.beginTransactionNonExclusive();
+    try (Cursor c = store.db.rawQuery("SELECT rowid,reference,revision FROM runtime_processed"
+        + " WHERE space=? AND rowid>? ORDER BY rowid LIMIT 100", new String[] {store.space, after})) {
+      int count = 0;
+      while (c.moveToNext()) {
+        KnowledgeSync.checkInterrupted();
+        after = c.getString(0);
+        reconcileProgress(store, c.getString(1), c.getLong(2));
+        count++;
+      }
+      store.putMeta("replayed_receipt", count < 100 ? "done" : after);
+      store.db.setTransactionSuccessful();
+    } finally {
+      store.db.endTransaction();
+    }
   }
 
   static void applyProgress(KnowledgeStore store, JSONObject page) throws Exception {
@@ -64,7 +88,9 @@ public final class RuntimeProcessing {
       if (!sameNativeVersion(nativeSource, new JSONObject(c.getString(4)))
           || store.excluded(KnowledgeWire.room(nativeSource))) return;
       JSONArray ids = new JSONArray(c.getString(5));
-      if (ids.length() == 0) return;
+      if (ids.length() == 0 || SourceWithdrawal.blocked(store.db, c.getString(0))) return;
+      JSONArray drafts = KnowledgeWire.sourceRecords(new JSONObject(c.getString(4)));
+      if (drafts.length() != ids.length()) return;
       for (int i = 0; i < ids.length(); i++) {
         try (Cursor part = store.db.rawQuery(
             "SELECT s.payload FROM knowledge_shadow s JOIN runtime_processed p"
@@ -72,10 +98,18 @@ public final class RuntimeProcessing {
                 + " WHERE s.space=? AND s.id=? AND s.revision>0 AND s.conflict_id IS NULL"
                 + " AND NOT EXISTS(SELECT 1 FROM knowledge_outbox o WHERE o.space=s.space AND o.id=s.id)",
             new String[] {store.space, ids.getString(i)})) {
-          if (!part.moveToFirst() || new JSONObject(part.getString(0)).getBoolean("deleted")) return;
+          if (!part.moveToFirst()) return;
+          JSONObject remote = new JSONObject(part.getString(0)), local = drafts.getJSONObject(i);
+          if (remote.getBoolean("deleted") || !"source".equals(remote.optString("kind"))
+              || !ids.getString(i).equals(local.getString("record_id"))
+              || !ids.getString(i).equals(remote.getString("record_id"))
+              || !local.getString("room_id").equals(remote.getString("room_id"))
+              || !local.getString("text").equals(remote.getString("text"))
+              || local.getLong("occurred_at") != remote.getLong("occurred_at")
+              || local.getBoolean("sent_by_owner") != remote.getBoolean("sent_by_owner")) return;
         }
       }
-      store.db.execSQL("UPDATE queued_sources SET state='done' WHERE base_ref=? AND revision=? AND state='pending'",
+      store.db.execSQL("UPDATE queued_sources SET state='done' WHERE base_ref=? AND revision=? AND state IN ('pending','failed')",
           new Object[] {c.getString(0), c.getString(1)});
     }
   }
@@ -87,7 +121,9 @@ public final class RuntimeProcessing {
     try (Cursor c = store.db.rawQuery("SELECT ref,item_json FROM ai_reviews WHERE state='pending'", null)) {
       while (c.moveToNext()) {
         KnowledgeSync.checkInterrupted();
-        if (KnowledgeWire.room(new JSONObject(c.getString(1)).getJSONObject("source")).equals(room))
+        // Never retire a new or skipped review just because its room was activated.
+        String key = "review_sent:" + AnalysisContract.hash(c.getString(0));
+        if (store.meta(key, "").equals(room + ":" + AnalysisContract.hash(c.getString(1))))
           refs.add(c.getString(0));
       }
     }
@@ -119,7 +155,16 @@ public final class RuntimeProcessing {
     try {
       for (int i=0;i<states.length();i++) {
         JSONObject state=states.getJSONObject(i);String room=state.getString("room_id");
-        store.putMeta("processing_owner:"+room,state.getString("state"));
+        String next = state.getString("state");
+        int epoch = state.getInt("epoch");
+        if (!next.matches("runtime|preparing|native") || epoch < 0)
+          throw new IllegalStateException("未知的会话处理状态");
+        int previous = Integer.parseInt(store.meta("processing_epoch:" + room, "0"));
+        String previousOwner = store.meta("processing_owner:" + room, "native");
+        if (epoch < previous || (epoch == previous && !next.equals(previousOwner)
+            && (next.equals("native") || previousOwner.equals("runtime"))))
+          throw new IllegalStateException("会话处理版本已过期");
+        store.putMeta("processing_owner:"+room,next);
         store.putMeta("processing_epoch:"+room,Integer.toString(state.getInt("epoch")));
       }
       store.db.setTransactionSuccessful();
@@ -230,7 +275,15 @@ public final class RuntimeProcessing {
     }
     JSONArray preparations=prepareRequests(backend,store,rooms);
     for (int offset=0;offset<preparations.length();offset++) {
-      client.request("/v1/personal-information/processing", preparations.getJSONObject(offset));
+      JSONObject preparation = preparations.getJSONObject(offset);
+      synchronized (ConversationPolicy.SEND_LOCK) {
+        for (int n = 0; n < preparation.getJSONArray("room_ids").length(); n++) {
+          String room = preparation.getJSONArray("room_ids").getString(n);
+          // Persist the fence before the POST. A lost response is not permission to resume.
+          store.putMeta("processing_owner:" + room, "preparing");
+        }
+      }
+      handoff(context, store, client, backend, preparation);
       states = client.request("/v1/personal-information/processing?session_id=" + backend.session(), null).getJSONArray("items");
       rememberOwnership(context,store,backend,states);
     }
@@ -278,6 +331,7 @@ public final class RuntimeProcessing {
         JSONArray missing=new JSONArray();boolean waiting=false;
         for(int row=0;row<sources.length();row++) {
           JSONObject original=sources.getJSONObject(row),known=null;
+          if (!new ConversationPolicy(store.memory).allowsAiSource(original)) continue;
           try(Cursor local=store.db.rawQuery("SELECT source_json,ids FROM knowledge_sources WHERE space=? AND account_id=? AND msg_id=?",
               new String[]{store.space,original.getString("account_id"),original.getString("msg_id")})) {
             if(local.moveToFirst()) {
@@ -311,15 +365,21 @@ public final class RuntimeProcessing {
         }
         if(waiting) {store.putMeta("handoff_waiting","source_sync");store.putMeta("handoff_next_room",Integer.toString((i+1)%states.length()));break handoff;}
         snapshot.put("completed_sources",done);
-        client.request("/v1/personal-information/processing",snapshot);
+        handoff(context, store, client, backend, snapshot);
         store.putMeta(cursorKey,after);
       }
       JSONArray pending=new JSONArray();
+      java.util.Map<String,String> submitted = new java.util.LinkedHashMap<>();
       try(Cursor c=store.db.rawQuery("SELECT ref,item_json FROM ai_reviews WHERE state='pending' ORDER BY ref",null)) {
         while(c.moveToNext()) {
           JSONObject proposal=new JSONObject(c.getString(1)), source=proposal.getJSONObject("source");
           if(!KnowledgeWire.room(source).equals(state.getString("room_id")))continue;
-          JSONArray refs=store.sourceRefs(source), evidence=new JSONArray();
+          if (!new ConversationPolicy(store.memory).allowsProposal(proposal)) continue;
+          new OrganizerStore(store.memory).verifySourceRevisions(source);
+          String reviewHash = AnalysisContract.hash(c.getString(0));
+          String fingerprint = room + ":" + AnalysisContract.hash(c.getString(1));
+          if (store.meta("review_sent:" + reviewHash, "").equals(fingerprint)) continue;
+          JSONArray refs=store.reviewRefs(source), evidence=new JSONArray();
           if(refs.length()==0) {
             store.putMeta("handoff_next_room", Integer.toString((i+1)%states.length()));
             break handoff;
@@ -334,7 +394,8 @@ public final class RuntimeProcessing {
               if(localRevision>0&&shadow.moveToFirst())mapping.put("record_id",shadow.getString(0)).put("record_revision",shadow.getInt(1)).put("native_revision",localRevision).put("expected_native_revision",proposal.optInt("expected_revision",0));
             }
           }
-          pending.put(new JSONObject().put("migration_target",mapping).put("work_item_id","legacy-review:"+AnalysisContract.hash(c.getString(0)))
+          submitted.put("review_sent:" + reviewHash, fingerprint);
+          pending.put(new JSONObject().put("migration_target",mapping).put("work_item_id","legacy-review:"+reviewHash)
               .put("room_id",state.getString("room_id")).put("kind",kind).put("title",proposal.optString("title","待核对信息"))
               .put("details",proposal.optString("details",proposal.optString("reason")))
               .put("state","proposed").put("acceptance","pending").put("evidence",evidence)
@@ -343,13 +404,21 @@ public final class RuntimeProcessing {
               .put("due_at",proposal.opt("due_at")).put("starts_at",proposal.opt("starts_at")).put("ends_at",proposal.opt("ends_at"))
               .put("updated_at",java.time.Instant.now().toString()));
           if(pending.length()==100) {
-            client.request("/v1/personal-information/processing",request(backend,store,one,"prepare",state.getInt("epoch")).put("pending_reviews",pending));
+            handoff(context, store, client, backend, request(backend,store,one,"prepare",state.getInt("epoch")).put("pending_reviews",pending));
+            submitted.forEach(store::putMeta);
+            submitted.clear();
             pending=new JSONArray();
           }
         }
       }
-      if(pending.length()>0)client.request("/v1/personal-information/processing",request(backend,store,one,"prepare",state.getInt("epoch")).put("pending_reviews",pending));
-      JSONObject activated=client.request("/v1/personal-information/processing",request(backend,store,one,"activate",state.getInt("epoch")).put("drained",true));
+      if (pending.length() > 0) {
+        handoff(context, store, client, backend, request(backend,store,one,"prepare",state.getInt("epoch"))
+            .put("pending_reviews", pending));
+        submitted.forEach(store::putMeta);
+      }
+      JSONObject activated=handoff(context, store, client, backend, request(backend,store,one,"activate",state.getInt("epoch")).put("drained",true));
+      if (!"runtime".equals(activated.getString("state")) || activated.getInt("epoch") < state.getInt("epoch"))
+        throw new IllegalStateException("未收到有效交接回执");
       store.putMeta("processing_epoch",Integer.toString(activated.getInt("epoch")));
       store.putMeta("joined:"+state.getString("room_id"),Integer.toString(activated.getInt("epoch")));
       store.putMeta("processing_owner:"+state.getString("room_id"),"runtime");
@@ -362,6 +431,27 @@ public final class RuntimeProcessing {
     progress(store,client,backend);
     notifyChanges(context,store,client,backend);
     RuntimeMessageService.ensureStarted(context);
+  }
+
+  private static JSONObject handoff(Context context, KnowledgeStore store, RuntimeBackendClient client,
+      BackendSettings backend, JSONObject request) throws Exception {
+    return client.request("/v1/personal-information/processing", request, write -> {
+      synchronized (ConversationPolicy.SEND_LOCK) {
+        KnowledgeSync.checkInterrupted();
+        if (!KnowledgeSync.enabled(context) || AnalysisRouting.localOnly(context)
+            || !backend.session().equals(request.getString("session_id"))
+            || store.withdrawals().length() > 0)
+          throw new IllegalStateException("处理权限已变化，暂停交接");
+        JSONArray rooms = request.getJSONArray("room_ids");
+        for (int n = 0; n < rooms.length(); n++) {
+          String room = rooms.getString(n);
+          if (store.excluded(room)
+              || !store.meta("processing_epoch:" + room, "0").equals(request.getString("expected_epoch")))
+            throw new IllegalStateException("会话状态已变化，暂停交接");
+        }
+        write.run();
+      }
+    });
   }
 
   static void acknowledge(KnowledgeStore store,RuntimeBackendClient client,BackendSettings backend,long sequence,String state) throws Exception {

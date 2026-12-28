@@ -627,6 +627,47 @@ public class AiReviewUiTest {
     }
   }
 
+  @org.robolectric.annotation.Implements(value = RootGateway.class, isInAndroidSdk = false)
+  public static class ArchiveProgress {
+    static boolean mainThread;
+    @org.robolectric.annotation.Implementation
+    protected JSONObject progress(KnowledgeStore store) throws Exception {
+      mainThread = android.os.Looper.myLooper() == android.os.Looper.getMainLooper();
+      return new JSONObject().put("allowed", 1000).put("waiting", 4).put("confirmed", 990)
+          .put("checked", 1700000000000L).put("oldest", 1699996400000L)
+          .put("acknowledgements", 7).put("queued", 3).put("withdrawals", 1);
+    }
+  }
+
+  @Test
+  @Config(shadows = ArchiveProgress.class, instrumentedPackages = "com.mubai.infoinbox")
+  public void syncProgressShowsTheGapAndMeasuresWithoutTruncatingAtNarrowWidth() throws Exception {
+    String session = java.util.UUID.randomUUID().toString();
+    new BackendSettings(context).connected(session);
+    context.getSharedPreferences("knowledge", Context.MODE_PRIVATE).edit()
+        .putString("local_only_session", session).commit();
+    open();
+    control("同步与整理状态").performClick();
+    settle();
+    assertFalse(ArchiveProgress.mainThread);
+    TextView label = (TextView) views().stream().filter(v -> v instanceof TextView
+        && ((TextView) v).getText().toString().contains("待选 4 条")).findFirst().get();
+    String text = label.getText().toString();
+    assertTrue(text.contains("已确认 990 条") && text.contains("待发操作 3")
+        && text.contains("待确认回执 7") && text.contains("AI 整理已暂停") && text.contains("待同步撤回 1"));
+    assertTrue(control("刷新同步进度").isEnabled());
+    assertFalse(views().stream().anyMatch(v -> v instanceof TextView
+        && "整理下一批".contentEquals(((TextView) v).getText())));
+    LinearLayout panel = (LinearLayout) label.getParent();
+    int width = Math.round(288 * activity.getResources().getDisplayMetrics().density);
+    panel.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+    panel.layout(0, 0, width, panel.getMeasuredHeight());
+    assertTrue(label.getMeasuredHeight() > 0 && label.getLineCount() >= 8);
+    assertTrue(control("刷新同步进度").getTop() >= label.getBottom());
+    assertEquals(text.length(), label.getLayout().getLineEnd(label.getLineCount() - 1));
+  }
+
   @Test
   public void historyOrderHasAVisibleWayBackToRecentFirst() throws Exception {
     add(1);

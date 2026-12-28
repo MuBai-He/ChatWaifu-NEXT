@@ -41,6 +41,14 @@ public class HistoryImportTest {
     protected JSONArray query(String sql) {
       return new JSONArray();
     }
+
+    @org.robolectric.annotation.Implementation
+    protected void ensureCaptureMetadata() {}
+
+    @org.robolectric.annotation.Implementation
+    protected JSONArray knowledgeCandidates(MemoryStore memory, String space, boolean history, boolean charging) {
+      return new JSONArray();
+    }
   }
 
   @org.robolectric.annotation.Implements(value = AnalysisRouting.class, isInAndroidSdk = false)
@@ -62,6 +70,59 @@ public class HistoryImportTest {
       return new JSONObject().put("items", new JSONArray()).put("processed_refs",
           new JSONArray().put(MemoryStore.reference(sources.getJSONObject(0))));
     }
+  }
+
+  @org.robolectric.annotation.Implements(value = RuntimeBackendClient.class, isInAndroidSdk = false)
+  public static class ReadOnlyRuntime {
+    static boolean fail, readReceipts;
+    static int requests;
+
+    @org.robolectric.annotation.Implementation
+    protected JSONObject request(String path, JSONObject body, AnalysisSendGate gate) throws Exception {
+      requests++;
+      if (path.equals("/v1/personal-information/status")) {
+        if (fail) throw new java.io.IOException("offline");
+        return new JSONObject().put("runtime_processing_supported", true).put("model_ready", true)
+            .put("local_only", true);
+      }
+      if (path.startsWith("/v1/personal-information/processing/progress?")) {
+        readReceipts = true;
+        return new JSONObject().put("items", new JSONArray()).put("next_cursor", 0);
+      }
+      if (path.startsWith("/v1/personal-information/processing?"))
+        return new JSONObject().put("items", new JSONArray());
+      if (path.startsWith("/v1/personal-information/sync/pull?"))
+        return new JSONObject().put("changes", new JSONArray()).put("policies", new JSONArray())
+            .put("cursor", 0).put("policy_epoch", 0).put("more", false);
+      if (path.startsWith("/v1/knowledge/status?")) return new JSONObject();
+      if (path.equals("/v1/personal-information/sync/ack")) {
+        assertEquals(0, body.getJSONArray("applied").length());
+        gate.send(() -> {});
+        return new JSONObject();
+      }
+      throw new AssertionError("Unexpected analysis, transfer or upload");
+    }
+  }
+
+  @Test
+  @Config(shadows = {EmptyArchive.class, ReadOnlyRuntime.class},
+      instrumentedPackages = "com.mubai.infoinbox")
+  public void disabledSyncIsSilentAndLocalOnlyReadsProgressWithoutInvokingAnalysis() throws Exception {
+    Context context = RuntimeEnvironment.getApplication();
+    context.getSharedPreferences("backend", Context.MODE_PRIVATE).edit()
+        .putString("base", "https://fixture.invalid").putBoolean("configured", true)
+        .putString("model", "runtime-connection").putBoolean("connected", true)
+        .putString("owner_session", java.util.UUID.randomUUID().toString()).commit();
+    assertFalse(KnowledgeSync.runCycle(context, false));
+    assertEquals(0, ReadOnlyRuntime.requests);
+    context.getSharedPreferences("knowledge", Context.MODE_PRIVATE).edit().putBoolean("enabled", true).commit();
+    assertFalse(KnowledgeSync.runCycle(context, false));
+    assertTrue(ReadOnlyRuntime.readReceipts);
+    assertTrue(AnalysisRouting.localOnly(context));
+    ReadOnlyRuntime.fail = true;
+    assertThrows(java.io.IOException.class, () -> KnowledgeSync.runCycle(context, false));
+    assertTrue(AnalysisRouting.localOnly(context));
+    assertEquals(0, AnalysisEngine.runWave(context, false));
   }
 
   private void setWifi(Context context, boolean enabled) {

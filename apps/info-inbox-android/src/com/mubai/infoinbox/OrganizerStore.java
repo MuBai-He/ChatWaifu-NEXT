@@ -273,6 +273,11 @@ public final class OrganizerStore {
         while (c.moveToNext()) {
           JSONObject source = new JSONObject(c.getString(0));
           int priority=c.getInt(1);
+          if (AnalysisPayload.sensitiveSource(source)) {
+            db.execSQL("UPDATE queued_sources SET state='restricted' WHERE base_ref=? AND state='pending'",
+                new Object[] {source.optString("_base_ref")});
+            continue;
+          }
           if (!new ConversationPolicy(store).allowsAiSource(source)) {
             db.execSQL(
                 "UPDATE queued_sources SET state='excluded' WHERE base_ref=? AND state='pending'",
@@ -377,7 +382,7 @@ public final class OrganizerStore {
         JSONObject raw = nearby.getJSONObject(i);
         if (!first.getString("account_id").equals(raw.getString("account_id"))
             || !first.getString("talker").equals(raw.getString("talker"))
-            || !policy.allowsAiSource(raw)) continue;
+            || AnalysisPayload.sensitiveSource(raw) || !policy.allowsAiSource(raw)) continue;
         String base = MemoryStore.reference(raw);
         boolean legacy = false;
         try (Cursor c =
@@ -767,6 +772,12 @@ public final class OrganizerStore {
           new Object[] {id});
       // A pause while waiting for the writer or validating evidence invalidates the entire result.
       if (historyEpoch != null) HistoryImport.requireCurrent(store.applicationContext(), historyEpoch);
+      if (batch.has("_mode_epoch")) {
+        BackendSettings backend = new BackendSettings(store.applicationContext());
+        if (backend.modeEpoch() != batch.getLong("_mode_epoch")
+            || !backend.session().equals(batch.getString("_owner_session")))
+          throw new InterruptedException();
+      }
       db.setTransactionSuccessful();
     } finally {
       db.endTransaction();
@@ -802,6 +813,7 @@ public final class OrganizerStore {
   }
 
   public void retryFailed() {
+    if (AnalysisRouting.localOnly(store.applicationContext())) return;
     store
         .getWritableDatabase()
         .execSQL(
@@ -889,9 +901,12 @@ public final class OrganizerStore {
       while (c.moveToNext()) {
         refs.add(c.getString(0));
         total++;
-        if (c.getString(1).equals("done")) done++;
-        if (c.getString(1).equals("leased")) leased++;
-        if (c.getString(1).equals("failed")) failed++;
+        switch (c.getString(1)) {
+          case "done": done++; break;
+          case "leased": leased++; break;
+          case "failed": failed++; break;
+          default: break;
+        }
       }
     }
     int suggestions = 0;
@@ -961,8 +976,9 @@ public final class OrganizerStore {
         store
             .getReadableDatabase()
             .rawQuery(
-                "SELECT * FROM work_items "
-                    + (includeClosed ? "" : "WHERE state NOT IN ('completed','cancelled') ")
+                "SELECT * FROM work_items WHERE NOT EXISTS(SELECT 1 FROM knowledge_meta"
+                    + " WHERE space='withdrawn_local' AND key=work_items.id) "
+                    + (includeClosed ? "" : "AND state NOT IN ('completed','cancelled') ")
                     + "ORDER BY coalesce(starts_at,due_at,9223372036854775807),updated_at DESC"
                     + " LIMIT 200",
                 null)) {
@@ -1237,6 +1253,8 @@ public final class OrganizerStore {
   }
 
   void verifySourceRevisions(JSONObject source) throws Exception {
+    if (SourceWithdrawal.contains(store.getReadableDatabase(), source))
+      throw new IllegalStateException("引用的原消息已撤回");
     JSONArray evidence = source.optJSONArray("evidence");
     if (evidence == null) evidence = new JSONArray().put(source);
     for (int i = 0; i < evidence.length(); i++) {
@@ -1262,6 +1280,17 @@ public final class OrganizerStore {
         db.rawQuery("SELECT state,lease_until FROM analysis_runs WHERE id=?", new String[] {id})) {
       if (!c.moveToFirst() || !c.getString(0).equals("running") || c.getLong(1) <= now)
         throw new IllegalStateException("整理批次已失效，结果未提交");
+    }
+    BackendSettings backend = new BackendSettings(store.applicationContext());
+    if (AnalysisRouting.localOnly(store.applicationContext())
+        || batch.has("_mode_epoch") && (backend.modeEpoch() != batch.getLong("_mode_epoch")
+            || !backend.session().equals(batch.getString("_owner_session"))))
+      throw new IllegalStateException("整理权限或连接已变化");
+    JSONObject anchor = batch.getJSONArray("sources").getJSONObject(0);
+    try (Cursor c = db.rawQuery(RuntimeProcessing.ownedRoomsSql(store, false)
+        + " AND k.account_id=? AND k.talker=? LIMIT 1",
+        new String[] {anchor.getString("account_id"), anchor.getString("talker")})) {
+      if (c.moveToFirst()) throw new IllegalStateException("会话正在交接，已停止本机处理");
     }
     requireContext(batch);
     ConversationPolicy policy = new ConversationPolicy(store);

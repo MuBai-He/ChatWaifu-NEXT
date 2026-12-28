@@ -27,12 +27,13 @@ public final class AnalysisEngine {
       if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
       try (MemoryStore memory = new MemoryStore(context)) {
         OrganizerStore store = new OrganizerStore(memory);
+        RootGateway root = new RootGateway(context);
+        root.captureWithdrawals(new KnowledgeStore(memory, new BackendSettings(context).base()));
         JSONArray sources =
-            new RootGateway(context)
-                .pendingSources(
-                    memory,
-                    fullHistory ? 0 : store.intakeFloor(),
-                    fullHistory && HistoryImport.oldestFirst(context));
+            root.pendingSources(
+                memory,
+                fullHistory ? 0 : store.intakeFloor(),
+                fullHistory && HistoryImport.oldestFirst(context));
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         store.enqueue(sources);
         return sources.length();
@@ -122,6 +123,9 @@ public final class AnalysisEngine {
     if (AnalysisRouting.localOnly(context)) return null;
     JSONObject batch = null;
     final long epoch = HistoryImport.epoch(context);
+    BackendSettings backend = new BackendSettings(context);
+    long modeEpoch = backend.modeEpoch();
+    String session = backend.session();
     try (MemoryStore memory = new MemoryStore(context)) {
       OrganizerStore store = new OrganizerStore(memory);
       if (!AnalysisRouting.ready(context)) throw new IllegalStateException("请先连接宁宁后端");
@@ -141,6 +145,7 @@ public final class AnalysisEngine {
         batch = null;
       }
       if (batch == null) return null;
+      batch.put("_mode_epoch", modeEpoch).put("_owner_session", session);
       boolean includesHistory = store.expandContext(
           batch,
           root.contextAround(batch.getJSONArray("sources"), memory),
@@ -159,7 +164,9 @@ public final class AnalysisEngine {
                   context, needsHistory, epoch, new ConversationPolicy(memory).gate(store, batch)));
       if (needsHistory) HistoryImport.requireCurrent(context, epoch);
       if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-      store.finish(batch, response, System.currentTimeMillis(), needsHistory ? epoch : null);
+      synchronized (ConversationPolicy.SEND_LOCK) {
+        store.finish(batch, response, System.currentTimeMillis(), needsHistory ? epoch : null);
+      }
       // A successful parallel request cannot cancel a newer rate-limit signal.
       synchronized (AnalysisEngine.class) {
         if (retryDelay(context, System.currentTimeMillis()) == 0) resetBackoff(context);

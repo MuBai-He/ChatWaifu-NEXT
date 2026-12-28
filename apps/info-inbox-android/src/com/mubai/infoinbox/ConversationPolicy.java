@@ -63,12 +63,13 @@ public final class ConversationPolicy {
             .put("msg_id", source.getLong("msg_id"))
             .put("_knowledge_id", source.optString("_knowledge_id", ""));
     String reference = MemoryStore.reference(base);
+    if (SourceWithdrawal.blocked(memory.getReadableDatabase(), reference)) return false;
     // Canonical source IDs are ASCII; this half-open prefix range uses the BINARY id index.
     String[] range = new String[] {reference + ":part:", reference + ":part;"};
     SQLiteDatabase db = memory.getReadableDatabase();
     try (Cursor c =
         db.rawQuery(
-            "SELECT 1 FROM knowledge_outbox WHERE id>=? AND id<? AND action='forget' LIMIT 1",
+            "SELECT 1 FROM knowledge_outbox WHERE id>=? AND id<? AND action IN ('forget','withdraw') LIMIT 1",
             range)) {
       if (c.moveToFirst()) return false;
     }

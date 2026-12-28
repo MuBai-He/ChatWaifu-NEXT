@@ -51,6 +51,10 @@ public final class HistoryImportService extends Service {
   }
 
   public static void start(Context context, boolean oldestFirst) {
+    if (AnalysisRouting.localOnly(context)) {
+      KnowledgeJob.enqueueNow(context);
+      throw new IllegalStateException("AI 整理已暂停，原有进度保留");
+    }
     if (!AnalysisRouting.ready(context)) throw new IllegalStateException("请先连接宁宁后端");
     try (MemoryStore memory = new MemoryStore(context)) {
       new OrganizerStore(memory).retryFailed();
@@ -74,7 +78,7 @@ public final class HistoryImportService extends Service {
   }
 
   public static void resume(Context context) {
-    if (HistoryImport.requested(context))
+    if (HistoryImport.requested(context) && !AnalysisRouting.localOnly(context))
       context.startForegroundService(new Intent(context, HistoryImportService.class));
   }
 
@@ -144,6 +148,11 @@ public final class HistoryImportService extends Service {
     long deadline = SystemClock.elapsedRealtime() + 5L * 60 * 60 * 1000;
     try {
       while (HistoryImport.requested(this) && !Thread.currentThread().isInterrupted()) {
+        if (AnalysisRouting.localOnly(this)) {
+          HistoryImport.defer(this, "仅本地同步，AI 整理已暂停，原有进度保留");
+          KnowledgeJob.enqueue(this);
+          break;
+        }
         if (SystemClock.elapsedRealtime() >= deadline) {
           HistoryImport.defer(this, "持续处理已转到系统后台任务，进度保留；打开 App 可加速继续");
           break;

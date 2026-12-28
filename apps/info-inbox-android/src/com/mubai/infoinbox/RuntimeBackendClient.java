@@ -171,7 +171,7 @@ public final class RuntimeBackendClient {
         || !status.optString("model_owner").equals("chatwaifu_runtime")
         || status.optBoolean("provider_api_key_required_on_client", true))
       throw new IllegalStateException("宁宁后端的信息协议不兼容");
-    String connected = status.optBoolean("local_only")
+    String connected = !Boolean.FALSE.equals(status.opt("local_only"))
         ? "已连接宁宁，仅本地同步和检索，AI 整理已暂停"
         : !status.optBoolean("model_ready")
         ? "已连接宁宁，知识同步可用。请在后端检查整理模型"
@@ -181,6 +181,7 @@ public final class RuntimeBackendClient {
     if (!settings.session().isEmpty()) {
       request("/v1/sessions/" + settings.session(), null);
       settings.connected(settings.session());
+      settings.rememberMode(settings.session(), status);
       return connected;
     }
     JSONArray characters = request("/v1/characters", null).getJSONArray("items");
@@ -194,6 +195,7 @@ public final class RuntimeBackendClient {
             "/v1/sessions",
             new JSONObject().put("character_id", character).put("participant_id", "local"));
     settings.connected(session.getString("session_id"));
+    settings.rememberMode(session.getString("session_id"), status);
     return connected;
   }
 
@@ -212,13 +214,24 @@ public final class RuntimeBackendClient {
       AnalysisSendGate gate)
       throws Exception {
     if (!settings.ready()) throw new IllegalStateException("请先连接宁宁后端");
+    String session = settings.session();
+    JSONObject status = request("/v1/personal-information/status", null);
+    if (settings.rememberMode(session, status) || !Boolean.TRUE.equals(status.opt("model_ready")))
+      throw new AnalysisFailure("model_not_ready");
+    long epoch = settings.modeEpoch();
     AnalysisPayload payload = AnalysisPayload.prepare(sources, known, context, timezone);
     JSONObject body =
         new JSONObject(payload.input.toString())
             .put("schema_version", "1.2")
             .put("session_id", settings.session())
             .put("request_id", requestId);
-    JSONObject result = request("/v1/personal-information/analyze", body, gate);
+    JSONObject result = request("/v1/personal-information/analyze", body, write -> gate.send(() -> {
+      if (!session.equals(settings.session()) || epoch != settings.modeEpoch())
+        throw new InterruptedException();
+      write.run();
+    }));
+    if (!session.equals(settings.session()) || epoch != settings.modeEpoch())
+      throw new InterruptedException();
     if (!requestId.equals(result.optString("request_id"))
         || !result.optString("model_owner").equals("chatwaifu_runtime")
         || !result.optBoolean("requires_confirmation"))

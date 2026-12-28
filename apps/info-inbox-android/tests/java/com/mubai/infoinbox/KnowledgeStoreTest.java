@@ -191,6 +191,13 @@ public class KnowledgeStoreTest {
     assertTrue(AnalysisEngine.run(context).contains("已暂停"));
     backend.connected(UUID.randomUUID().toString());
     assertFalse(AnalysisRouting.localOnly(context));
+    assertTrue(backend.rememberMode(backend.session(), new JSONObject()));
+    assertTrue(AnalysisRouting.localOnly(context));
+    long epoch = backend.modeEpoch();
+    assertFalse(backend.rememberMode(backend.session(), new JSONObject().put("local_only", false)));
+    assertTrue(backend.modeEpoch() > epoch);
+    assertThrows(IllegalStateException.class,
+        () -> backend.rememberMode(session, new JSONObject().put("local_only", false)));
   }
 
   @Test
@@ -413,6 +420,10 @@ public class KnowledgeStoreTest {
         .put("revision", 1).put("deleted", false).put("updated_at", 100)
         .put("due_date", JSONObject.NULL).put("sync", new JSONObject());
     assertFalse(store.reconcileSource(op, new JSONObject(current.toString()).put("text", "另一版本")));
+    assertThrows(IllegalStateException.class, () -> store.receiveReceipt(new JSONObject()
+        .put("status", "accepted").put("operation_id", op.getString("operation_id"))
+        .put("record_id", current.getString("record_id"))
+        .put("record", new JSONObject(current.toString()).put("text", "错配回执"))));
     assertFalse(store.reconcileSource(op, new JSONObject(current.toString()).put("revision", 2)));
     assertFalse(store.reconcileSource(op, new JSONObject(current.toString()).put("deleted", true)));
     assertFalse(store.reconcileSource(new JSONObject(op.toString()).put("operation_id", "later"), current));
@@ -588,6 +599,9 @@ public class KnowledgeStoreTest {
       accept(op, 1);
     }
     assertEquals(21, organizer.queueStats().getInt("done"));
+    store.db.execSQL("UPDATE queued_sources SET state='failed',retries=4 WHERE segment=0");
+    RuntimeProcessing.replayReceipts(store);
+    assertEquals(21, organizer.queueStats().getInt("done"));
     organizer.enqueue(new JSONArray().put(source("新版本").put("type", 1)));
     JSONObject late = new JSONObject().put("revision", 1)
         .put("reference", batch.getJSONObject(0).getJSONObject("record").getString("record_id"));
@@ -633,6 +647,9 @@ public class KnowledgeStoreTest {
         .put(new JSONObject().put("room_id",nativeRoom).put("state","runtime").put("epoch",4)));
     assertTrue(RuntimeProcessing.owns(context));
     assertNull(organizer.claim(System.currentTimeMillis(),0,false));
+    assertThrows(IllegalStateException.class, () -> organizer.requireActiveBatch(batch, System.currentTimeMillis()));
+    assertThrows(IllegalStateException.class, () -> RuntimeProcessing.rememberOwnership(context, store, backend,
+        new JSONArray().put(new JSONObject().put("room_id",nativeRoom).put("state","native").put("epoch",2))));
   }
 
   @org.junit.Test
@@ -977,6 +994,93 @@ public class KnowledgeStoreTest {
         .put("policy_epoch", 2).put("policies", new JSONArray()).put("changes", new JSONArray());
     assertThrows(IllegalStateException.class, () -> store.applyPull(stale));
     assertEquals("99", store.meta("cursor", "0"));
+  }
+
+  @Test
+  public void typedWithdrawalBlocksUseBeforeUploadAndOnlyRebasesTheMarker() throws Exception {
+    JSONObject original = source("敏感原文").put("type", 1);
+    store.intake(new JSONArray().put(original));
+    JSONObject op = store.mutations().getJSONObject(0);
+    accept(op, 1);
+    String id = op.getJSONObject("record").getString("record_id");
+    memory.save(original, "合成记录", "fact");
+    store.captureConfirmed();
+    store.db.execSQL("CREATE TABLE messages(account_id,msg_id INTEGER,talker,type INTEGER,is_send INTEGER,"
+        + " created_at INTEGER,server_id,content)");
+    store.db.execSQL("INSERT INTO messages VALUES('test-owner',1,'test-person',1,0,1791800000000,'','敏感原文'),"
+        + "('test-owner',2,'test-person',1,0,1000,'','撤回了一条消息'),"
+        + "('test-owner',3,'test-person',34,0,2000,'','语音'),"
+        + "('test-owner',4,'excluded',1,0,3000,'','排除')");
+    store.db.execSQL("INSERT INTO conversation_exclusions VALUES('test-owner','excluded','',1)");
+    String scan = SourceWithdrawal.scanSql(store.space).replace("appstate.", "");
+    try (Cursor c = store.db.rawQuery(scan, null)) { assertFalse(c.moveToFirst()); }
+    String conflict = UUID.randomUUID().toString();
+    store.db.execSQL("UPDATE knowledge_shadow SET conflict_id=? WHERE id=?", new Object[] {conflict, id});
+    String room = KnowledgeWire.room(original);
+    store.putMeta("processing_epoch:" + room, "1");
+    new ConversationPolicy(memory).set(original, true);
+    store.db.execSQL("UPDATE messages SET type=268445456,content='撤回了一条消息' WHERE msg_id=1");
+    JSONArray notices = new JSONArray();
+    try (Cursor c = store.db.rawQuery(scan, null)) {
+      while (c.moveToNext()) notices.put(KnowledgeStore.row(c));
+    }
+    assertEquals(1, notices.length());
+    SourceWithdrawal.capture(store, notices);
+    assertFalse(new ConversationPolicy(memory).allowsAiSource(original));
+    assertEquals(0, memory.memoryPage("", "全部", 0, 10).getInt("total"));
+    assertEquals(0, store.mutations().length());
+    assertFalse(HistoryImport.drained(new JSONObject(), store));
+    JSONObject marker = store.withdrawals().getJSONObject(0);
+    assertEquals("withdraw", marker.getString("action"));
+    assertEquals(1, marker.getInt("expected_revision"));
+    assertFalse(marker.toString().contains("敏感原文"));
+    assertFalse(marker.toString().contains("合成会话"));
+    SourceWithdrawal.capture(store, notices);
+    assertEquals(marker.getString("operation_id"), store.withdrawals().getJSONObject(0).getString("operation_id"));
+    JSONObject current = received(marker.getJSONObject("record"), 2);
+    store.applyPull(pull("conflict_resolved", new JSONObject().put("conflict_id", conflict)
+        .put("record", current), 1));
+    new ConversationPolicy(memory).set(original, false);
+    assertFalse(new ConversationPolicy(memory).allowsAiSource(original));
+    JSONObject rebased = store.withdrawals().getJSONObject(0);
+    assertEquals(2, rebased.getInt("expected_revision"));
+    assertNotEquals(marker.getString("operation_id"), rebased.getString("operation_id"));
+    JSONObject tombstone = received(rebased.getJSONObject("record"), 3).put("deleted",true);
+    tombstone.getJSONObject("origin").put("withdrawn", true);
+    store.applyPull(pull("record", tombstone, 2));
+    store.intake(new JSONArray().put(original));
+    assertEquals(0, store.withdrawals().length());
+    assertEquals(0, store.mutations().length());
+    assertEquals("敏感原文", store.localSource(id).getString("content"));
+    assertTrue(new JSONObject(store.shadow(id).getString("payload")).getBoolean("deleted"));
+  }
+
+  @Test
+  public void withdrawalOfUncertainFirstUploadRefusesWrongRoomAndAbsorbsLateReceipts() throws Exception {
+    JSONObject original = source("未确认上传").put("type", 1);
+    store.intake(new JSONArray().put(original));
+    JSONObject upload = store.mutations().getJSONObject(0);
+    JSONObject notice = new JSONObject(original, new String[] {"account_id", "talker", "msg_id"});
+    SourceWithdrawal.capture(store, new JSONArray().put(notice.put("type", 1)));
+    assertEquals(0, store.withdrawals().length());
+    SourceWithdrawal.capture(store, new JSONArray().put(notice.put("type", 268445456)));
+    JSONObject marker = store.withdrawals().getJSONObject(0);
+    assertEquals(0, marker.getInt("expected_revision"));
+    accept(upload, 1);
+    JSONObject current = received(marker.getJSONObject("record"), 1);
+    JSONObject conflict = new JSONObject().put("status","conflict").put("record_id",current.getString("record_id"))
+        .put("operation_id",marker.getString("operation_id"));
+    assertThrows(IllegalStateException.class, () -> store.receiveReceipt(conflict.put("current",
+        new JSONObject(current.toString()).put("room_id", "other"))));
+    store.receiveReceipt(conflict.put("current", current));
+    JSONObject retry = store.withdrawals().getJSONObject(0);
+    assertEquals(1, retry.getInt("expected_revision"));
+    assertFalse(retry.toString().contains("未确认上传"));
+    store.receiveReceipt(new JSONObject().put("status","accepted").put("record_id",current.getString("record_id"))
+        .put("operation_id",retry.getString("operation_id")).put("record",
+            received(retry.getJSONObject("record"), 2).put("deleted",true)));
+    assertEquals(0, store.withdrawals().length());
+    assertFalse(new ConversationPolicy(memory).allowsAiSource(original));
   }
 
   @Test

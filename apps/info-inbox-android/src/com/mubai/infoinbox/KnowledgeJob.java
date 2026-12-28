@@ -36,6 +36,10 @@ public final class KnowledgeJob extends JobService {
     if (!KnowledgeSync.enabled(context)) return;
     JobScheduler jobs = context.getSystemService(JobScheduler.class);
     synchronized (GUARD) {
+      if (active != null) {
+        pendingEdit = true;
+        return;
+      }
       if (jobs.getPendingJob(8811) == null) scheduleOnce(context, 30000L);
     }
   }
@@ -75,6 +79,7 @@ public final class KnowledgeJob extends JobService {
         return false;
       }
       if (active != null) {
+        pendingEdit = true;
         android.util.Log.i("InboxKnowledge", "job_merged id=" + params.getJobId());
         return false;
       }
@@ -90,7 +95,7 @@ public final class KnowledgeJob extends JobService {
     boolean follow = false;
     android.util.Log.i("InboxKnowledge", "job_started id=" + params.getJobId());
     try {
-      boolean full = HistoryImport.requested(this) && KnowledgeSync.wifi(this);
+      boolean full = !AnalysisRouting.localOnly(this) && HistoryImport.requested(this) && KnowledgeSync.wifi(this);
       KnowledgeSync.CatchUp catchUp = new KnowledgeSync.CatchUp();
       long until = android.os.SystemClock.elapsedRealtime() + 240000L;
       boolean more;
@@ -103,7 +108,7 @@ public final class KnowledgeJob extends JobService {
       if (full && !more) HistoryImport.maybeComplete(this);
       follow = more && (full
           ? HistoryImport.requested(this) && KnowledgeSync.wifi(this)
-          : catchUp.advanced && KnowledgeSync.CatchUp.available(this));
+          : catchUp.advanced && KnowledgeSync.CatchUp.available(this) || catchUp.liveBacklog);
     } catch (InterruptedException stopped) {
       Thread.currentThread().interrupt();
       retry = true;

@@ -77,7 +77,8 @@ final class RuntimeActions {
       try {
         JSONObject payload = action.getJSONObject("payload");
         if (payload.has("_native_local_id")) {
-          if (!store.meta("owner_review_supported", "false").equals("true")) continue;
+          if (!store.meta("owner_review_supported", "false").equals("true")
+              || SourceWithdrawal.hidden(store.db, payload.getString("_native_local_id"))) continue;
           JSONObject work = new OrganizerStore(store.memory).work(payload.getString("_native_local_id"));
           if (work == null || work.optString("state").matches("completed|cancelled")) {
             discard(store, action.getString("operation"));

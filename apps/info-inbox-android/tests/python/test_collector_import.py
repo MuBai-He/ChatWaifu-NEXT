@@ -79,6 +79,43 @@ class ImportedHistoryTests(unittest.TestCase):
         with sqlite3.connect(self.cache) as c:
             return c.execute("SELECT count(*) FROM messages").fetchone()[0]
 
+    def test_progress_uses_current_versions_and_every_receipt(self):
+        for key in range(1, 6):
+            self.add(key)
+        self.collect()
+        with sqlite3.connect(self.cache) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript("""
+                ATTACH ':memory:' AS appstate;
+                CREATE TABLE appstate.knowledge_sources(space,account_id,msg_id,content,source_json,ids);
+                CREATE TABLE appstate.knowledge_shadow(space,id,revision,conflict_id,payload);
+                CREATE TABLE appstate.knowledge_outbox(space,id,action);
+                CREATE TABLE appstate.knowledge_rooms(space,desired);
+                CREATE TABLE appstate.knowledge_meta(space,key,value);
+                CREATE TABLE appstate.knowledge_ack_outbox(space,id);
+                CREATE TABLE appstate.conversation_exclusions(account_id,talker);
+                UPDATE messages SET type=34 WHERE msg_id=4;
+                UPDATE messages SET talker='private' WHERE msg_id=5;
+                INSERT INTO appstate.conversation_exclusions SELECT account_id,talker FROM messages WHERE msg_id=5;
+                INSERT INTO appstate.knowledge_sources
+                    SELECT 'owner',account_id,msg_id,content,
+                    json_object('talker',talker,'is_send',is_send,'created_at',created_at),
+                    CASE WHEN msg_id=1 THEN '["a","b"]' ELSE '["c"]' END
+                    FROM messages WHERE msg_id IN (1,2);
+                INSERT INTO appstate.knowledge_shadow VALUES
+                    ('owner','a',1,NULL,'{"deleted":false}'),('owner','b',0,NULL,'{}'),
+                    ('owner','c',2,NULL,'{"deleted":false}');
+                INSERT INTO appstate.knowledge_outbox VALUES ('owner','b','upsert');
+                INSERT INTO appstate.knowledge_ack_outbox VALUES ('owner','c'),('other','d');
+            """)
+            sql = (ROOT / "assets/knowledge-progress.sql").read_text()
+            progress = db.execute(sql, {"space": "owner"}).fetchone()
+            self.assertEqual((progress["allowed"], progress["confirmed"], progress["waiting"]), (3, 1, 1))
+            self.assertEqual((progress["voice"], progress["queued"], progress["acknowledgements"]), (1, 1, 1))
+            db.execute("UPDATE messages SET is_send=0 WHERE msg_id=2")
+            changed = db.execute(sql, {"space": "owner"}).fetchone()
+            self.assertEqual((changed["waiting"], changed["confirmed"]), (2, 0))
+
     def test_large_restore_after_high_water_mark(self):
         self.add(1)
         self.add(2)

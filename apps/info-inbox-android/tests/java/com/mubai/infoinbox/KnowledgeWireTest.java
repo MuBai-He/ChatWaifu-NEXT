@@ -20,6 +20,17 @@ public class KnowledgeWireTest {
   }
 
   @Test
+  public void sensitiveAnchorNeverBuildsAnAnalysisPayloadAndBackgroundIsOmitted() throws Exception {
+    assertThrows(IllegalStateException.class, () -> AnalysisPayload.prepare(
+        new JSONArray().put(source("验证码 123456")), new JSONArray(), new JSONArray(), "Asia/Shanghai"));
+    AnalysisPayload payload = AnalysisPayload.prepare(new JSONArray().put(source("合成资料")),
+        new JSONArray().put(source("").put("title", "银行卡号码")),
+        new JSONArray().put(source("临时密码")), "Asia/Shanghai");
+    assertEquals(0, payload.input.getJSONArray("known_items").length());
+    assertEquals(0, payload.input.getJSONArray("prior_context").length());
+  }
+
+  @Test
   public void identitySurvivesRevisionAndNicknameChanges() throws Exception {
     JSONObject first = KnowledgeWire.sourceRecords(source("person_a:\n周四开会")).getJSONObject(0);
     JSONObject second =
