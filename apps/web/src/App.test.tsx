@@ -75,7 +75,6 @@ const session = {
   },
   sessionId: "00000000-0000-4000-8000-000000000001",
   messages: [] as ChatMessage[],
-  memories: [],
   connection: "connected" as const,
   error: null,
   resetting: false,
@@ -154,7 +153,6 @@ const session = {
   interrupting: false,
   interruptNotice: "",
   resetAll: vi.fn().mockResolvedValue(true),
-  refreshMemories: vi.fn().mockResolvedValue(undefined),
 };
 const defaultTtsProviders = session.ttsProviders.map((provider) => ({
   ...provider,

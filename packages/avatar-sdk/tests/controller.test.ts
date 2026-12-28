@@ -11,7 +11,7 @@ import { cue } from "./fixtures";
 class ManualAnimationClock implements AnimationClock {
   private time = 0;
   private handle = 0;
-  private readonly callbacks = new Map<number, FrameRequestCallback>();
+  readonly callbacks = new Map<number, FrameRequestCallback>();
 
   now(): number {
     return this.time;
@@ -36,6 +36,52 @@ class ManualAnimationClock implements AnimationClock {
 }
 
 describe("AvatarController", () => {
+  it.each(["dispose", "unload"] as const)(
+    "does not restart a pending load after %s",
+    async (stop) => {
+      const clock = new ManualAnimationClock();
+      const renderer = new FakeAvatarRenderer();
+      const controller = new AvatarController(renderer, AVATAR_LAB_MANIFEST, {
+        clock,
+      });
+      const pending = controller.load();
+      await controller[stop]();
+      await pending;
+      expect(clock.callbacks.size).toBe(0);
+      clock.step(100);
+      expect(controller.snapshot().status).toBe(
+        stop === "dispose" ? "disposed" : "idle",
+      );
+      expect(renderer.diagnostics().resourceCount).toBe(0);
+      expect(renderer.getLastState()).toBeNull();
+      expect(clock.callbacks.size).toBe(0);
+    },
+  );
+
+  it("keeps the replacement running when a previous load fails late", async () => {
+    const clock = new ManualAnimationClock();
+    const renderer = new FakeAvatarRenderer();
+    const controller = new AvatarController(renderer, AVATAR_LAB_MANIFEST, {
+      clock,
+    });
+    let fail!: (failure: Error) => void;
+    vi.spyOn(renderer, "load").mockReturnValueOnce(
+      new Promise((_, reject) => {
+        fail = reject;
+      }),
+    );
+    const first = controller.load();
+    await controller.unload();
+    await controller.load();
+    fail(new Error("old load"));
+    await expect(first).rejects.toThrow("old load");
+    clock.step(100);
+    expect(controller.snapshot().status).toBe("ready");
+    expect(renderer.getLastState()).not.toBeNull();
+    expect(clock.callbacks.size).toBe(1);
+    controller.dispose();
+  });
+
   it("routes optional motion through the frame loop and yields on gesture and interruption", async () => {
     const clock = new ManualAnimationClock();
     const renderer = new FakeAvatarRenderer();

@@ -48,13 +48,6 @@
   background: var(--settings-accent-soft);
   box-shadow: 0 3px 10px rgb(5 3 8 / 22%);
 }
-.settings-dialog .extensions-tabs {
-  background: var(--settings-accent-soft);
-  border-color: var(--settings-line);
-  box-shadow: none;
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-}
 .extensions-panel {
   display: grid;
   min-width: 0;

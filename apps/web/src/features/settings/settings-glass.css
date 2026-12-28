@@ -25,7 +25,6 @@
   --settings-warning: var(--plum-warning);
   --settings-warning-soft: var(--plum-warning-soft);
   --settings-glass: rgb(44 33 51 / 78%);
-  --settings-dialog-glass: rgb(38 29 45 / 98%);
   --settings-glass-border: rgb(199 172 198 / 24%);
   --settings-glass-shadow:
     0 16px 48px rgb(5 3 8 / 24%), 0 2px 7px rgb(5 3 8 / 18%),
@@ -53,7 +52,6 @@
 .settings-material.settings-controls,
 .settings-surface.settings-material.settings-controls,
 .settings-shell.settings-material.settings-controls,
-.settings-dialog-overlay.settings-material.settings-controls,
 .settings-material.settings-controls .settings-controls {
   --settings-control-height: 40px;
   --settings-control-radius: 12px;
@@ -114,111 +112,23 @@
   height: 17px;
   flex: 0 0 auto;
 }
-.settings-shell.settings-controls .settings-scroll button:not([role="switch"]),
-.settings-dialog-body button:not([role="switch"]) {
+.settings-shell.settings-controls .settings-scroll button:not([role="switch"]) {
   min-height: var(--settings-control-height, 40px);
   font-size: var(--settings-control-font, 14px);
   line-height: 1.5;
 }
-.settings-shell.settings-controls .settings-scroll :is(p, label),
-.settings-dialog-body p {
+.settings-shell.settings-controls .settings-scroll :is(p, label) {
   font-size: 14px;
 }
 .settings-shell.settings-controls .settings-scroll small {
   font-size: 12px;
 }
-.settings-dialog-overlay {
-  position: fixed;
-  z-index: 1100;
-  display: grid;
-  place-items: center;
-  inset: 0;
-  padding: 24px;
-  background: rgb(8 5 12 / 62%);
-  -webkit-backdrop-filter: blur(10px);
-  backdrop-filter: blur(10px);
-  overscroll-behavior: contain;
-}
-.settings-dialog {
-  display: flex;
-  flex-direction: column;
-  width: min(1120px, 100%);
-  max-height: calc(100dvh - 48px);
-  min-height: 0;
-  overflow: hidden;
-  border: 1px solid var(--settings-glass-border);
-  border-radius: 28px;
-  background: var(--settings-dialog-glass);
-  -webkit-backdrop-filter: blur(28px) saturate(1.35);
-  backdrop-filter: blur(28px) saturate(1.35);
-  box-shadow:
-    0 32px 100px rgb(5 3 8 / 48%),
-    inset 0 1px 0 rgb(240 214 236 / 8%);
-}
-.settings-dialog-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 24px;
-  padding: 22px 26px;
-  border-bottom: 1px solid var(--settings-line);
-  background: transparent;
-}
-.settings-dialog-heading h2 {
-  margin: 0;
-  font-size: 23px;
-  letter-spacing: -0.6px;
-  line-height: 1.4;
-}
-.settings-dialog-heading p {
-  margin: 5px 0 0;
-  color: var(--settings-muted);
-  font-size: 13px;
-}
-.settings-dialog-heading button {
-  display: grid;
-  place-items: center;
-  width: 40px;
-  height: 40px;
-  flex: 0 0 auto;
-  padding: 0;
-  border: 1px solid var(--settings-glass-border);
-  border-radius: 50%;
-  color: var(--settings-muted);
-  background: var(--settings-raised);
-  cursor: pointer;
-}
-.settings-dialog-body {
-  min-height: 0;
-  padding: 24px 26px;
-  overflow: auto;
-  scrollbar-gutter: stable;
-  overscroll-behavior: contain;
-}
 @media (pointer: coarse) {
   .settings-material.settings-controls,
   .settings-surface.settings-material.settings-controls,
   .settings-shell.settings-material.settings-controls,
-  .settings-dialog-overlay.settings-material.settings-controls,
   .settings-material.settings-controls .settings-controls {
     --settings-control-height: 44px;
-  }
-  .settings-dialog-heading button {
-    width: 44px;
-    height: 44px;
-  }
-}
-@media (max-width: 700px) {
-  .settings-dialog-overlay {
-    padding: 10px;
-  }
-  .settings-dialog {
-    max-height: calc(100dvh - 20px);
-    border-radius: 22px;
-  }
-  .settings-dialog-heading,
-  .settings-dialog-body {
-    padding: 18px;
   }
 }
 @supports not (
@@ -226,19 +136,13 @@
 ) {
   .settings-material.settings-controls {
     --settings-glass: #261e2c;
-    --settings-dialog-glass: #261e2c;
     --settings-glass-border: #806985;
   }
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
   .settings-material.settings-controls {
     --settings-glass: #261e2c;
-    --settings-dialog-glass: #261e2c;
     --settings-card: #261e2c;
-  }
-  .settings-dialog-overlay {
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
   }
 }
 @media (prefers-contrast: more) {
@@ -250,7 +154,6 @@
   .settings-material.settings-controls,
   .settings-surface.settings-material.settings-controls,
   .settings-shell.settings-material.settings-controls,
-  .settings-dialog-overlay.settings-material.settings-controls,
   .settings-material.settings-controls .settings-controls {
     --settings-control-border: #ac8fac;
   }

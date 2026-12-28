@@ -1,4 +1,4 @@
-import type { DomainEvent } from "@chatwaifu/protocol";
+import type { DomainEvent, StructuredError } from "@chatwaifu/protocol";
 
 import type { ChatMessage } from "./types";
 
@@ -171,18 +171,11 @@ export function runtimeEventReducer(
         voiceActivity: "idle",
       };
     case "system.error_raised": {
-      const nested = event.payload.error;
-      const error =
-        typeof nested === "object" &&
-        nested !== null &&
-        "message" in nested &&
-        typeof nested.message === "string"
-          ? nested.message
-          : "Runtime 生成失败。";
+      const { error } = event.payload;
       return {
         ...state,
-        error,
-        voiceActivity: error.includes("语音转写")
+        error: error.message,
+        voiceActivity: isTranscriptionError(error)
           ? "idle"
           : state.voiceActivity,
       };
@@ -190,6 +183,12 @@ export function runtimeEventReducer(
     default:
       return state;
   }
+}
+
+export function isTranscriptionError(error: StructuredError): boolean {
+  return (
+    error.code === "stt_worker_error" || error.component === "realtime.stt"
+  );
 }
 
 function payloadText(value: unknown): string {

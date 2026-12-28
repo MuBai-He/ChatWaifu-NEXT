@@ -39,13 +39,7 @@ export function MemorySettingsSection({ context, active }: Props) {
         title="结构化记忆"
         description="每条记忆都有来源，敏感内容需要确认。"
       >
-        <MemoryControlCenter
-          sessionId={context.sessionId}
-          key={context.sessionId ?? "pending"}
-          embedded
-          active={active}
-          onChanged={context.data.refreshMemories}
-        />
+        <MemoryControlCenter sessionId={context.sessionId} active={active} />
       </SettingsGroup>
     </>
   );
@@ -104,7 +98,6 @@ export function ExtensionsSettingsSection({
       >
         <SkillsControlCenter
           sessionId={context.sessionId}
-          presentation="embedded"
           view={tab === "plugins" ? "plugins" : "skills"}
           active={active && (tab === "skills" || tab === "plugins")}
         />
@@ -130,7 +123,6 @@ export function ExtensionsSettingsSection({
         >
           <McpConnectionsPanel
             sessionId={context.sessionId}
-            presentation="embedded"
             active={active && tab === "mcp"}
           />
         </div>

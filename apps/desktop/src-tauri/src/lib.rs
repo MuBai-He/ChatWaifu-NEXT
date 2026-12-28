@@ -10,7 +10,7 @@ mod voice_terminal;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
 };
 use tauri::{
@@ -48,6 +48,7 @@ Object.defineProperty(window, "__CHATWAIFU_NATIVE_SURFACE__", {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct DesktopPreferences {
+    pub revision: u64,
     pub always_on_top: bool,
     pub click_through: bool,
     pub overlay_visible: bool,
@@ -61,6 +62,7 @@ pub struct DesktopPreferences {
 impl Default for DesktopPreferences {
     fn default() -> Self {
         Self {
+            revision: 0,
             always_on_top: true,
             click_through: false,
             overlay_visible: true,
@@ -201,13 +203,29 @@ fn get_desktop_preferences(
     })
 }
 
+// Serialize command mutations with native tray and window callbacks. Never hold a
+// preference lock across a Tauri window operation or an event broadcast.
+async fn on_overlay_thread<T: Send + 'static>(
+    app: AppHandle,
+    action: impl FnOnce(&AppHandle) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let _ = send.send(action(&handle));
+    })
+    .map_err(window_error)?;
+    receive
+        .await
+        .map_err(|_| "desktop event loop stopped".to_owned())?
+}
+
 #[tauri::command]
 async fn set_avatar_overlay_always_on_top(
     app: AppHandle,
     enabled: bool,
 ) -> Result<DesktopPreferences, String> {
-    let state = app.state::<DesktopState>();
-    set_always_on_top(&app, &state, enabled)
+    on_overlay_thread(app, move |app| set_always_on_top(app, enabled)).await
 }
 
 #[tauri::command]
@@ -215,8 +233,7 @@ async fn set_avatar_overlay_click_through(
     app: AppHandle,
     enabled: bool,
 ) -> Result<DesktopPreferences, String> {
-    let state = app.state::<DesktopState>();
-    set_click_through(&app, &state, enabled)
+    on_overlay_thread(app, move |app| set_click_through(app, enabled)).await
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -241,7 +258,7 @@ async fn review_home_request(
         return Err("无效的家居请求".into());
     }
     let pet = required_window(&app, AVATAR_OVERLAY_LABEL)?;
-    set_overlay_visible(&app, &app.state::<DesktopState>(), true)?;
+    set_avatar_overlay_visible(app.clone(), true).await?;
     pet.set_focus().map_err(window_error)?;
     app.emit_to(AVATAR_OVERLAY_LABEL, "review-home-request", request)
         .map_err(window_error)
@@ -252,21 +269,20 @@ async fn set_avatar_overlay_visible(
     app: AppHandle,
     enabled: bool,
 ) -> Result<DesktopPreferences, String> {
-    let state = app.state::<DesktopState>();
-    set_overlay_visible(&app, &state, enabled)
+    on_overlay_thread(app, move |app| set_overlay_visible(app, enabled)).await
 }
 
 #[tauri::command]
-fn set_avatar_overlay_display(
+async fn set_avatar_overlay_display(
     app: AppHandle,
-    state: State<'_, DesktopState>,
     show_subtitles: bool,
 ) -> Result<DesktopPreferences, String> {
-    let preferences = update_preferences(&state, |preferences| {
-        preferences.show_subtitles = show_subtitles;
-    })?;
-    commit_preferences(&app, &preferences)?;
-    Ok(preferences)
+    on_overlay_thread(app, move |app| {
+        commit_preferences(app, |preferences| {
+            preferences.show_subtitles = show_subtitles
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -274,14 +290,16 @@ async fn set_avatar_overlay_interaction_region_active(
     app: AppHandle,
     active: bool,
 ) -> Result<(), String> {
-    let state = app.state::<DesktopState>();
-    let mut interaction_active = lock_interaction_region_active(&state)?;
-    let click_through = lock_preferences(&state)?.click_through;
-    required_window(&app, AVATAR_OVERLAY_LABEL)?
-        .set_ignore_cursor_events(should_ignore_cursor_events(click_through, active))
-        .map_err(window_error)?;
-    *interaction_active = active;
-    Ok(())
+    on_overlay_thread(app, move |app| {
+        let state = app.state::<DesktopState>();
+        let click_through = lock_preferences(&state)?.click_through;
+        required_window(app, AVATAR_OVERLAY_LABEL)?
+            .set_ignore_cursor_events(should_ignore_cursor_events(click_through, active))
+            .map_err(window_error)?;
+        *lock_interaction_region_active(&state)? = active;
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -487,7 +505,7 @@ fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
                         return;
                     }
                 };
-                if let Err(error) = set_click_through(app, &state, enabled) {
+                if let Err(error) = set_click_through(app, enabled) {
                     eprintln!("desktop tray click-through failed: {error}");
                 }
             }
@@ -550,25 +568,19 @@ fn handle_window_event(window: &Window, event: &WindowEvent) {
         return;
     }
 
-    let state = window.state::<DesktopState>();
-    let update = match event {
-        WindowEvent::Moved(position) => update_preferences(&state, |preferences| {
+    let result = save_preferences(window.app_handle(), |preferences| match event {
+        WindowEvent::Moved(position) => {
             preferences.overlay_x = Some(position.x);
             preferences.overlay_y = Some(position.y);
-        }),
-        WindowEvent::Resized(size) => update_preferences(&state, |preferences| {
+        }
+        WindowEvent::Resized(size) => {
             preferences.overlay_width = Some(size.width);
             preferences.overlay_height = Some(size.height);
-        }),
-        _ => unreachable!("filtered avatar window event changed before persistence"),
-    };
-    match update {
-        Ok(preferences) => {
-            if let Err(error) = persist_preferences(window.app_handle(), &preferences) {
-                eprintln!("desktop preference persistence failed: {error}");
-            }
         }
-        Err(error) => eprintln!("desktop preference update failed: {error}"),
+        _ => unreachable!("filtered avatar window event changed before persistence"),
+    });
+    if let Err(error) = result {
+        eprintln!("desktop preference persistence failed: {error}");
     }
 }
 
@@ -611,68 +623,33 @@ fn restore_preferences(app: &AppHandle) -> tauri::Result<()> {
 fn toggle_avatar_visibility(app: &AppHandle) -> Result<DesktopPreferences, String> {
     let window = required_window(app, AVATAR_OVERLAY_LABEL)?;
     let visible = window.is_visible().map_err(window_error)?;
-    if visible {
-        window.hide().map_err(window_error)?;
-    } else {
-        window.show().map_err(window_error)?;
-    }
-    let state = app.state::<DesktopState>();
-    let preferences = update_preferences(&state, |preferences| {
-        preferences.overlay_visible = !visible;
-    })?;
-    commit_preferences(app, &preferences)?;
-    Ok(preferences)
+    set_overlay_visible(app, !visible)
 }
 
-fn set_overlay_visible(
-    app: &AppHandle,
-    state: &State<'_, DesktopState>,
-    enabled: bool,
-) -> Result<DesktopPreferences, String> {
+fn set_overlay_visible(app: &AppHandle, enabled: bool) -> Result<DesktopPreferences, String> {
     let window = required_window(app, AVATAR_OVERLAY_LABEL)?;
     if enabled {
         window.show().map_err(window_error)?;
     } else {
         window.hide().map_err(window_error)?;
     }
-    let preferences = update_preferences(state, |preferences| {
-        preferences.overlay_visible = enabled;
-    })?;
-    commit_preferences(app, &preferences)?;
-    Ok(preferences)
+    commit_preferences(app, |preferences| preferences.overlay_visible = enabled)
 }
 
-fn set_always_on_top(
-    app: &AppHandle,
-    state: &State<'_, DesktopState>,
-    enabled: bool,
-) -> Result<DesktopPreferences, String> {
+fn set_always_on_top(app: &AppHandle, enabled: bool) -> Result<DesktopPreferences, String> {
     set_avatar_overlay_topmost(
         app,
         effective_overlay_topmost(enabled, control_center_is_focused(app)),
     )?;
-    let preferences = update_preferences(state, |preferences| {
-        preferences.always_on_top = enabled;
-    })?;
-    commit_preferences(app, &preferences)?;
-    Ok(preferences)
+    commit_preferences(app, |preferences| preferences.always_on_top = enabled)
 }
 
-fn set_click_through(
-    app: &AppHandle,
-    state: &State<'_, DesktopState>,
-    enabled: bool,
-) -> Result<DesktopPreferences, String> {
-    let interaction_active = lock_interaction_region_active(state)?;
+fn set_click_through(app: &AppHandle, enabled: bool) -> Result<DesktopPreferences, String> {
+    let active = *lock_interaction_region_active(&app.state::<DesktopState>())?;
     required_window(app, AVATAR_OVERLAY_LABEL)?
-        .set_ignore_cursor_events(should_ignore_cursor_events(enabled, *interaction_active))
+        .set_ignore_cursor_events(should_ignore_cursor_events(enabled, active))
         .map_err(window_error)?;
-    let preferences = update_preferences(state, |preferences| {
-        preferences.click_through = enabled;
-    })?;
-    drop(interaction_active);
-    commit_preferences(app, &preferences)?;
-    Ok(preferences)
+    commit_preferences(app, |preferences| preferences.click_through = enabled)
 }
 
 fn should_ignore_cursor_events(click_through: bool, interaction_active: bool) -> bool {
@@ -712,13 +689,14 @@ fn required_window(app: &AppHandle, label: &str) -> Result<WebviewWindow, String
         .ok_or_else(|| format!("desktop window {label} is unavailable"))
 }
 
-fn update_preferences(
-    state: &State<'_, DesktopState>,
+fn save_preferences(
+    app: &AppHandle,
     update: impl FnOnce(&mut DesktopPreferences),
 ) -> Result<DesktopPreferences, String> {
-    let mut preferences = lock_preferences(state)?;
-    update(&mut preferences);
-    Ok(preferences.clone())
+    let path = preferences_path(app)?;
+    let state = app.state::<DesktopState>();
+    let mut current = lock_preferences(&state)?;
+    persist_change(&path, &mut current, update)
 }
 
 fn lock_preferences<'a>(
@@ -756,26 +734,38 @@ fn load_preferences(app: &AppHandle) -> DesktopPreferences {
     })
 }
 
-fn persist_preferences(app: &AppHandle, preferences: &DesktopPreferences) -> Result<(), String> {
-    let path = preferences_path(app)?;
+fn persist_change(
+    path: &Path,
+    current: &mut DesktopPreferences,
+    update: impl FnOnce(&mut DesktopPreferences),
+) -> Result<DesktopPreferences, String> {
+    let mut next = current.clone();
+    update(&mut next);
+    next.revision = current.revision.saturating_add(1);
     let directory = path
         .parent()
         .ok_or_else(|| "desktop preference path has no parent".to_owned())?;
     fs::create_dir_all(directory)
         .map_err(|error| format!("desktop config directory creation failed: {error}"))?;
     let temporary = path.with_extension("json.tmp");
-    let payload = serde_json::to_vec_pretty(preferences)
+    let payload = serde_json::to_vec_pretty(&next)
         .map_err(|error| format!("desktop preference serialization failed: {error}"))?;
     fs::write(&temporary, payload)
         .map_err(|error| format!("desktop preference write failed: {error}"))?;
-    fs::rename(&temporary, &path)
-        .map_err(|error| format!("desktop preference commit failed: {error}"))
+    fs::rename(&temporary, path)
+        .map_err(|error| format!("desktop preference commit failed: {error}"))?;
+    *current = next.clone();
+    Ok(next)
 }
 
-fn commit_preferences(app: &AppHandle, preferences: &DesktopPreferences) -> Result<(), String> {
-    persist_preferences(app, preferences)?;
-    app.emit(PREFERENCES_CHANGED_EVENT, preferences)
-        .map_err(window_error)
+fn commit_preferences(
+    app: &AppHandle,
+    update: impl FnOnce(&mut DesktopPreferences),
+) -> Result<DesktopPreferences, String> {
+    let saved = save_preferences(app, update)?;
+    app.emit(PREFERENCES_CHANGED_EVENT, &saved)
+        .map_err(window_error)?;
+    Ok(saved)
 }
 
 fn window_error(error: tauri::Error) -> String {
@@ -860,6 +850,29 @@ mod tests {
     fn older_preference_files_receive_safe_defaults() {
         let preferences: DesktopPreferences = serde_json::from_str("{}").unwrap();
         assert_eq!(preferences, DesktopPreferences::default());
+    }
+
+    #[test]
+    fn window_and_setting_changes_share_the_last_successful_snapshot() {
+        let folder = std::env::temp_dir().join(format!("cw2-preferences-{}", std::process::id()));
+        let path = folder.join("preferences.json");
+        let mut current = DesktopPreferences::default();
+        super::persist_change(&path, &mut current, |p| p.overlay_x = Some(42)).unwrap();
+        let saved =
+            super::persist_change(&path, &mut current, |p| p.overlay_visible = false).unwrap();
+        assert_eq!(saved.overlay_x, Some(42));
+        assert!(!saved.overlay_visible);
+        assert_eq!(saved.revision, 2);
+        assert!(
+            super::persist_change(&path.join("blocked"), &mut current, |p| p.overlay_x = None)
+                .is_err()
+        );
+        assert_eq!(current, saved);
+        let restored: DesktopPreferences =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(restored, saved);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(folder).unwrap();
     }
 
     #[test]

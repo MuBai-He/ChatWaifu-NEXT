@@ -10,7 +10,6 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   getPlugins,
-  getSkillConfirmations,
   getSkillRuns,
   getSkills,
   installExamplePlugin,
@@ -20,9 +19,7 @@ import { SkillsControlCenter } from "./SkillsControlCenter";
 
 vi.mock("./runtimeClient", () => ({
   cancelSkillRun: vi.fn(),
-  decideSkillConfirmation: vi.fn(),
   getPlugins: vi.fn(),
-  getSkillConfirmations: vi.fn(),
   getSkillInstructions: vi.fn().mockResolvedValue("# Runtime Status"),
   getSkillRuns: vi.fn(),
   getSkills: vi.fn(),
@@ -65,48 +62,17 @@ describe("SkillsControlCenter", () => {
     vi.mocked(getSkills).mockResolvedValue([runtimeSkill]);
     vi.mocked(getPlugins).mockResolvedValue([]);
     vi.mocked(getSkillRuns).mockResolvedValue([]);
-    vi.mocked(getSkillConfirmations).mockResolvedValue([]);
-    vi.mocked(installExamplePlugin).mockResolvedValue({} as never);
-    vi.mocked(invokeSkill).mockResolvedValue({} as never);
   });
 
-  it("discovers metadata and invokes a selected capability", async () => {
-    render(<SkillsControlCenter sessionId="session-1" />);
-    fireEvent.click(screen.getByRole("button", { name: "Skills & 插件" }));
-
-    const dialog = screen.getByRole("dialog", {
-      name: "Skills 与插件控制中心",
-    });
-    expect(dialog.parentElement?.parentElement).toBe(document.body);
-    expect(
-      await screen.findByRole("heading", { name: "Runtime Status" }),
-    ).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /read/ }));
-    fireEvent.click(screen.getByRole("button", { name: "运行 Skill" }));
-
-    await waitFor(() =>
-      expect(invokeSkill).toHaveBeenCalledWith(
-        "session-1",
-        "runtime.status",
-        "read",
-        {},
-      ),
+  it("installs Local Echo from the plugins view and shows its Runtime sandbox", async () => {
+    const { rerender } = render(
+      <SkillsControlCenter sessionId="session-1" active view="skills" />,
     );
-  });
-
-  it("installs the bundled MCP example through the control center", async () => {
-    render(<SkillsControlCenter sessionId="session-1" />);
-    fireEvent.click(screen.getByRole("button", { name: "Skills & 插件" }));
-    fireEvent.click(screen.getByRole("tab", { name: "插件" }));
-    fireEvent.click(
-      await screen.findByRole("button", {
-        name: "安装 Local Echo 测试插件",
-      }),
+    await screen.findByRole("heading", { name: "Runtime Status" });
+    rerender(
+      <SkillsControlCenter sessionId="session-1" active view="plugins" />,
     );
-    await waitFor(() => expect(installExamplePlugin).toHaveBeenCalledOnce());
-  });
-
-  it("shows the sandbox backend reported by Runtime", async () => {
+    fireEvent.click(screen.getByText("开发测试"));
     vi.mocked(getPlugins).mockResolvedValue([
       {
         plugin_id: "local.echo",
@@ -124,17 +90,16 @@ describe("SkillsControlCenter", () => {
       },
     ]);
 
-    render(<SkillsControlCenter sessionId="session-1" />);
-    fireEvent.click(screen.getByRole("button", { name: "Skills & 插件" }));
-
-    fireEvent.click(screen.getByRole("tab", { name: "插件" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "安装 Local Echo 测试插件" }),
+    );
+    expect(installExamplePlugin).toHaveBeenCalledOnce();
     expect(await screen.findByText("隔离：macos_seatbelt")).toBeTruthy();
     expect(screen.getByText(/隔离：macos_seatbelt · 网络：deny/)).toBeTruthy();
   });
-  it("searches metadata and keeps the selected invocation next to its details", async () => {
-    render(
-      <SkillsControlCenter sessionId="session-1" presentation="embedded" />,
-    );
+
+  it("searches skills and invokes the selected capability only with valid arguments", async () => {
+    render(<SkillsControlCenter sessionId="session-1" active view="skills" />);
     await screen.findByRole("heading", { name: "Runtime Status" });
     expect(screen.queryByRole("dialog")).toBeNull();
     fireEvent.change(screen.getByRole("searchbox", { name: "查找 Skill" }), {
@@ -152,6 +117,15 @@ describe("SkillsControlCenter", () => {
     fireEvent.click(screen.getByRole("button", { name: "运行 Skill" }));
     expect(screen.getByText("参数顶层必须是 JSON 对象。")).toBeTruthy();
     expect(invokeSkill).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: "{}" } });
+    fireEvent.click(screen.getByRole("button", { name: "运行 Skill" }));
+    expect(invokeSkill).toHaveBeenCalledWith(
+      "session-1",
+      "runtime.status",
+      "read",
+      {},
+    );
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
     fireEvent.change(screen.getByRole("searchbox", { name: "查找 Skill" }), {
       target: { value: "missing" },
     });
@@ -160,6 +134,7 @@ describe("SkillsControlCenter", () => {
   });
 
   it("stops polling while hidden and rejects a late catalog response", async () => {
+    vi.useFakeTimers();
     let resolve!: (items: SkillDefinition[]) => void;
     vi.mocked(getSkills).mockReturnValueOnce(
       new Promise((done) => {
@@ -167,39 +142,41 @@ describe("SkillsControlCenter", () => {
       }),
     );
     const { rerender } = render(
-      <SkillsControlCenter sessionId="session-1" presentation="embedded" />,
+      <SkillsControlCenter sessionId="session-1" active view="skills" />,
     );
-    await waitFor(() => expect(getSkills).toHaveBeenCalledOnce());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(getSkills).toHaveBeenCalledOnce();
     rerender(
       <SkillsControlCenter
         sessionId="session-1"
-        presentation="embedded"
+        view="skills"
         active={false}
       />,
     );
-    await act(async () => {
-      resolve([runtimeSkill]);
-      await Promise.resolve();
-    });
-    expect(
-      screen.queryByRole("button", { name: "选择 Runtime Status" }),
-    ).toBeNull();
-    vi.useFakeTimers();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(45_000);
     });
     expect(getSkills).toHaveBeenCalledOnce();
     vi.useRealTimers();
     rerender(
-      <SkillsControlCenter sessionId="session-1" presentation="embedded" />,
+      <SkillsControlCenter sessionId="session-1" active view="skills" />,
     );
     await screen.findByRole("heading", { name: "Runtime Status" });
+    await act(async () => {
+      resolve([]);
+      await Promise.resolve();
+    });
+    expect(
+      screen.getByRole("heading", { name: "Runtime Status" }),
+    ).toBeTruthy();
     expect(getSkills).toHaveBeenCalledTimes(2);
   });
 
   it("resets selection and arguments when Runtime session identity changes", async () => {
     const { rerender } = render(
-      <SkillsControlCenter sessionId="session-1" presentation="embedded" />,
+      <SkillsControlCenter sessionId="session-1" active view="skills" />,
     );
     await screen.findByRole("heading", { name: "Runtime Status" });
     fireEvent.click(screen.getByRole("button", { name: /read\s*只读/ }));
@@ -207,27 +184,12 @@ describe("SkillsControlCenter", () => {
       target: { value: '{"old":true}' },
     });
     rerender(
-      <SkillsControlCenter sessionId="session-2" presentation="embedded" />,
+      <SkillsControlCenter sessionId="session-2" active view="skills" />,
     );
     await screen.findByRole("heading", { name: "Runtime Status" });
     expect(
       screen.queryByRole("textbox", { name: "Skill JSON 参数" }),
     ).toBeNull();
     expect(getSkillRuns).toHaveBeenLastCalledWith("session-2");
-  });
-
-  it("closes with Escape and restores the trigger and background accessibility", async () => {
-    render(<SkillsControlCenter sessionId="session-1" />);
-    const trigger = screen.getByRole<HTMLButtonElement>("button", {
-      name: "Skills & 插件",
-    });
-    trigger.focus();
-    fireEvent.click(trigger);
-    await screen.findByRole("heading", { name: "Runtime Status" });
-    expect(trigger.closest("div")?.inert).toBe(true);
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(document.activeElement).toBe(trigger);
-    expect(trigger.closest("div")?.inert).not.toBe(true);
   });
 });

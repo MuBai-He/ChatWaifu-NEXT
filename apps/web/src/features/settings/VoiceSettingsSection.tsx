@@ -68,7 +68,7 @@ export function VoiceSettingsSection({
       provider.id ===
       providerSelectorValue(voice.ttsProviders, voice.ttsProviderId),
   );
-  const configurable = registrations.some(
+  const registration = registrations.find(
     (item) => item.provider_id === displayedProviderId,
   );
   const activate = async (nextProviderId: string) => {
@@ -214,15 +214,15 @@ export function VoiceSettingsSection({
         )}
       </SettingsGroup>
 
-      {searchRequest?.target === "test-voice" && !configurable && (
+      {searchRequest?.target === "test-voice" && !registration && (
         <p data-settings-target="test-voice" tabIndex={-1}>
           当前音色没有单独的试听表单。可在对话中收听，或选择可配置的语音服务后保存并试听。
         </p>
       )}
-      {configurable && (
+      {registration && (
         <TtsConfigurationPanel
           key={displayedProviderId}
-          preferredProviderId={displayedProviderId}
+          registration={registration}
           registrations={registrations}
           onProviderIdChange={changeConfiguredProvider}
           onBusyChange={setConfigurationBusy}

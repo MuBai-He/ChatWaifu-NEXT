@@ -14,7 +14,6 @@ import type {
   TtsConfigurationSnapshot,
   TtsProviderSnapshot,
 } from "../chat/types";
-import { TtsConfigurationPanel } from "./TtsConfigurationPanel";
 import { VoiceSettingsSection } from "../settings/VoiceSettingsSection";
 import type { CommonSettingsContext } from "../settings/SettingsRuntimeContext";
 
@@ -48,14 +47,7 @@ describe("TtsConfigurationPanel", () => {
   });
 
   it("renders provider fields from the Runtime registry and switches entries", async () => {
-    const onProviderIdChange = vi.fn();
-    render(
-      <TtsConfigurationPanel
-        preferredProviderId="cloud_beta_voice"
-        onProviderIdChange={onProviderIdChange}
-        onSaved={vi.fn()}
-      />,
-    );
+    render(<VoiceSettingsSection context={voiceContext("cloud_beta_voice")} />);
 
     expect(
       await screen.findByRole("region", { name: "TTS Provider 设置" }),
@@ -63,29 +55,29 @@ describe("TtsConfigurationPanel", () => {
     expect(screen.getAllByText("Cloud Beta Voice").length).toBeGreaterThan(0);
     expect(await screen.findByText("基础情绪指令")).toBeTruthy();
 
-    fireEvent.change(screen.getByRole("combobox", { name: "TTS 配置入口" }), {
+    fireEvent.change(screen.getByLabelText("Access Token"), {
+      target: { value: "draft" },
+    });
+    const method = screen.getByRole("combobox", { name: "TTS 配置入口" });
+    fireEvent.change(method, {
       target: { value: "cloud_alpha_voice" },
     });
-    expect(onProviderIdChange).toHaveBeenCalledWith("cloud_alpha_voice");
-    await waitFor(() =>
-      expect(runtimeClient.getTtsConfiguration).toHaveBeenCalledWith(
-        "cloud_alpha_voice",
-      ),
-    );
-    await waitFor(() =>
-      expect(screen.getAllByText("Cloud Alpha Voice").length).toBeGreaterThan(
-        0,
-      ),
-    );
+    await screen.findByDisplayValue("alpha-v1");
+    expect(screen.getByLabelText("Access Token")).toHaveProperty("value", "");
     expect(screen.queryByText("基础情绪指令")).toBeNull();
+    fireEvent.change(screen.getByLabelText("TTS 配置入口"), {
+      target: { value: "cloud_beta_voice" },
+    });
+    await screen.findByDisplayValue("beta-v2");
+    expect(screen.getByLabelText("Access Token")).toHaveProperty("value", "");
+    expect(
+      runtimeClient.getTtsConfigurationRegistrations,
+    ).toHaveBeenCalledOnce();
   });
 
   it("uses credential metadata for configured state and clear payload", async () => {
     render(
-      <TtsConfigurationPanel
-        preferredProviderId="cloud_alpha_voice"
-        onSaved={vi.fn()}
-      />,
+      <VoiceSettingsSection context={voiceContext("cloud_alpha_voice")} />,
     );
 
     expect(
@@ -107,20 +99,47 @@ describe("TtsConfigurationPanel", () => {
     expect(payload).not.toHaveProperty("clear_api_key");
   });
 
-  it("does not fall back to a cloud form when the selected voice has no configuration", async () => {
-    render(
-      <TtsConfigurationPanel
-        preferredProviderId="local_voice"
-        onSaved={vi.fn()}
-      />,
+  it.each(["empty", "unavailable"])(
+    "keeps the editor closed when the registry is %s",
+    async (state) => {
+      const registry = vi.mocked(
+        runtimeClient.getTtsConfigurationRegistrations,
+      );
+      if (state === "empty") registry.mockResolvedValueOnce([]);
+      else registry.mockRejectedValueOnce(new Error("offline"));
+      render(
+        <VoiceSettingsSection context={voiceContext("cloud_alpha_voice")} />,
+      );
+      if (state === "unavailable")
+        await screen.findByText(/语音配置入口暂时无法读取/);
+      else await waitFor(() => expect(registry).toHaveBeenCalledOnce());
+      expect(
+        screen.queryByRole("region", { name: "TTS Provider 设置" }),
+      ).toBeNull();
+      expect(runtimeClient.getTtsConfiguration).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a rejected draft editable without refreshing the provider list", async () => {
+    const context = voiceContext("cloud_alpha_voice");
+    vi.mocked(runtimeClient.updateTtsConfiguration).mockRejectedValueOnce(
+      new Error("保存被拒绝"),
     );
-    await waitFor(() =>
-      expect(runtimeClient.getTtsConfigurationRegistrations).toHaveBeenCalled(),
+    render(<VoiceSettingsSection context={context} />);
+    fireEvent.change(await screen.findByLabelText("Access Token"), {
+      target: { value: "retry-draft" },
+    });
+    fireEvent.click(screen.getByText("保存配置"));
+    await screen.findByText("保存被拒绝");
+    expect(screen.getByLabelText("Access Token")).toHaveProperty(
+      "value",
+      "retry-draft",
     );
-    expect(
-      screen.queryByRole("region", { name: "TTS Provider 设置" }),
-    ).toBeNull();
-    expect(runtimeClient.getTtsConfiguration).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("选择角色语音")).toHaveProperty(
+      "disabled",
+      false,
+    );
+    expect(context.voice.refreshTtsProviders).not.toHaveBeenCalled();
   });
 
   it("opens an unavailable configurable voice without switching playback and clears its draft on departure", async () => {
@@ -197,11 +216,13 @@ describe("TtsConfigurationPanel", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "选择角色语音" }), {
       target: { value: "tts-provider-group:cloud_suite" },
     });
-    await screen.findByLabelText("Access Token");
+    const token = await screen.findByLabelText("Access Token");
+    fireEvent.change(token, { target: { value: "save-draft" } });
     fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
     await waitFor(() =>
       expect(context.voice.refreshTtsProviders).toHaveBeenCalled(),
     );
+    expect(token).toHaveProperty("value", "");
     expect(context.voice.changeTtsProvider).not.toHaveBeenCalled();
     rendered.rerender(
       <VoiceSettingsSection
@@ -239,17 +260,20 @@ describe("TtsConfigurationPanel", () => {
         complete = resolve;
       }),
     );
-    const onSaved = vi.fn();
-    const rendered = render(
-      <TtsConfigurationPanel
-        preferredProviderId="cloud_alpha_voice"
-        onSaved={onSaved}
-      />,
-    );
+    const context = voiceContext("cloud_alpha_voice");
+    const rendered = render(<VoiceSettingsSection context={context} />);
     await screen.findByLabelText("Access Token");
     fireEvent.click(screen.getByRole("button", { name: "保存并试听" }));
     await waitFor(() =>
       expect(runtimeClient.updateTtsConfiguration).toHaveBeenCalled(),
+    );
+    expect(screen.getByLabelText("选择角色语音")).toHaveProperty(
+      "disabled",
+      true,
+    );
+    expect(screen.getByLabelText("TTS 配置入口")).toHaveProperty(
+      "disabled",
+      true,
     );
     rendered.unmount();
     await act(async () => {
@@ -257,11 +281,13 @@ describe("TtsConfigurationPanel", () => {
       await Promise.resolve();
     });
     expect(runtimeClient.testTtsConfiguration).not.toHaveBeenCalled();
-    expect(onSaved).not.toHaveBeenCalled();
+    expect(context.voice.refreshTtsProviders).not.toHaveBeenCalled();
   });
 });
 
-function voiceContext(): Pick<CommonSettingsContext, "voice"> {
+function voiceContext(
+  selected = "local_voice",
+): Pick<CommonSettingsContext, "voice"> {
   const provider = (id: string): TtsProviderSnapshot => ({
     provider_id: id,
     display_name: id === "local_voice" ? "Local Voice" : id,
@@ -273,10 +299,10 @@ function voiceContext(): Pick<CommonSettingsContext, "voice"> {
     supports_pitch: false,
     native_streaming: true,
     local_only: id === "local_voice",
-    status: id === "local_voice" ? "ready" : "unavailable",
+    status: id === "local_voice" || id === selected ? "ready" : "unavailable",
     model_loaded: false,
     queue_depth: 0,
-    selected: id === "local_voice",
+    selected: id === selected,
     presentation:
       id === "local_voice"
         ? null
@@ -285,7 +311,7 @@ function voiceContext(): Pick<CommonSettingsContext, "voice"> {
   return {
     voice: {
       sessionId: "voice-fixture",
-      ttsProviderId: "local_voice",
+      ttsProviderId: selected,
       ttsSwitching: false,
       ttsProviders: [
         provider("local_voice"),

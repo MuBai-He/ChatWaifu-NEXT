@@ -12,7 +12,6 @@ vi.mock("../chat/chatSessionBootstrap", () => ({
 
 vi.mock("../chat/runtimeClient", () => ({
   getHealth: vi.fn(),
-  getMemory: vi.fn(),
   getTtsProviders: vi.fn(),
   resetSession: vi.fn(),
   selectTtsProvider: vi.fn(),

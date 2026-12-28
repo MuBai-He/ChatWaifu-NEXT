@@ -1,4 +1,8 @@
-import type { MemoryProposal, MemorySource } from "@chatwaifu/protocol";
+import type {
+  MemoryProposal,
+  MemoryRecord,
+  MemorySource,
+} from "@chatwaifu/protocol";
 import {
   act,
   cleanup,
@@ -11,7 +15,6 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryControlCenter } from "./MemoryControlCenter";
 import * as runtimeClient from "./runtimeClient";
-import type { MemoryItem } from "./types";
 
 vi.mock("./runtimeClient", () => ({
   correctMemory: vi.fn(),
@@ -31,7 +34,6 @@ const record = {
   predicate: "preference.like.蓝色",
   value: true,
   text: "我喜欢蓝色",
-  content: "我喜欢蓝色",
   source_event_ids: ["00000000-0000-4000-8000-000000000201"],
   observed_at: "2026-08-24T12:00:00Z",
   confidence: 0.86,
@@ -41,7 +43,7 @@ const record = {
   pinned: false,
   created_at: "2026-08-24T12:00:00Z",
   updated_at: "2026-08-24T12:00:00Z",
-} as MemoryItem;
+} as MemoryRecord;
 
 const proposal = {
   proposal_id: "00000000-0000-4000-8000-000000000301",
@@ -79,23 +81,98 @@ describe("MemoryControlCenter", () => {
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("clears the draft and sources when an edited record is forgotten in history", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<MemoryControlCenter sessionId="chat" />);
+    fireEvent.click(screen.getByRole("checkbox"));
+    await screen.findByText(record.text);
+    fireEvent.click(screen.getByText("查看来源"));
+    await screen.findByText("收起来源");
+    fireEvent.click(screen.getByText("修正"));
+    vi.mocked(runtimeClient.getMemoryRecords).mockResolvedValue([
+      { ...record, state: "tombstoned" },
+    ]);
+    fireEvent.click(screen.getByText("忘记"));
+    await screen.findByText("已忘记的记忆不显示正文");
+    expect(screen.queryByLabelText("修正记忆内容")).toBeNull();
+    expect(screen.queryByText("收起来源")).toBeNull();
+    expect(screen.getByText("查看来源")).toHaveProperty("disabled", true);
+  });
+
+  it("keeps stale records hidden when reopening fails partway", async () => {
+    const panel = (active: boolean) => (
+      <MemoryControlCenter active={active} sessionId="chat" />
+    );
+    const view = render(panel(true));
+    fireEvent.click(await screen.findByText("修正"));
+    view.rerender(panel(false));
+    vi.mocked(runtimeClient.getMemoryRecords).mockResolvedValue([]);
+    vi.mocked(runtimeClient.getMemoryProposals).mockRejectedValueOnce(
+      new Error("offline"),
+    );
+    view.rerender(panel(true));
+    await screen.findByText(/offline/);
+    expect(screen.queryByLabelText("修正记忆内容")).toBeNull();
+    expect(screen.queryByText(record.text)).toBeNull();
+  });
+
+  it("preserves a rejected draft but does not invite resubmission after a confirmed write", async () => {
+    render(<MemoryControlCenter sessionId="chat" />);
+    fireEvent.click(await screen.findByText("修正"));
+    fireEvent.change(screen.getByLabelText("修正记忆内容"), {
+      target: { value: "新的偏好" },
+    });
+    vi.mocked(runtimeClient.correctMemory).mockRejectedValueOnce(
+      new Error("写入被拒绝"),
+    );
+    fireEvent.click(screen.getByText("保存修正"));
+    await screen.findByText(/写入被拒绝/);
+    expect(screen.getByLabelText("修正记忆内容")).toHaveProperty(
+      "value",
+      "新的偏好",
+    );
+    const replacement = {
+      ...record,
+      memory_id: "new",
+      text: "新的偏好",
+      supersedes: record.memory_id,
+    };
+    vi.mocked(runtimeClient.correctMemory).mockResolvedValue(replacement);
+    vi.mocked(runtimeClient.getMemoryRecords).mockRejectedValueOnce(
+      new Error("offline"),
+    );
+    fireEvent.click(screen.getByText("保存修正"));
+    await screen.findByText(/已.*刷新/);
+    expect(screen.queryByText("保存修正")).toBeNull();
+    expect(screen.queryByText(record.text)).toBeNull();
+    vi.mocked(runtimeClient.getMemoryRecords).mockResolvedValue([replacement]);
+    fireEvent.click(screen.getByText("重新读取"));
+    await screen.findByText(replacement.text);
+    expect(runtimeClient.correctMemory).toHaveBeenCalledTimes(2);
+  });
+
+  it("discards drafts and late source responses when switching sessions", async () => {
+    const pane = render(<MemoryControlCenter sessionId="first" />);
+    fireEvent.click(await screen.findByText("修正"));
+    fireEvent.click(screen.getByText("查看来源"));
+    pane.rerender(<MemoryControlCenter sessionId="next" />);
+    await screen.findByText(record.text);
+    expect(screen.queryByLabelText("修正记忆内容")).toBeNull();
+    expect(screen.queryByText("收起来源")).toBeNull();
   });
 
   it("reviews proposals and exposes structured record management", async () => {
-    const onChanged = vi.fn().mockResolvedValue(undefined);
     render(
-      <MemoryControlCenter
-        sessionId="00000000-0000-4000-8000-000000000501"
-        onChanged={onChanged}
-      />,
+      <MemoryControlCenter sessionId="00000000-0000-4000-8000-000000000501" />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "记忆中心" }));
-    const dialog = screen.getByRole("dialog", { name: "结构化记忆中心" });
-    expect(dialog.parentElement?.parentElement).toBe(document.body);
     expect(await screen.findByText("我喜欢紫色")).toBeTruthy();
     expect(screen.getByText("我喜欢蓝色")).toBeTruthy();
 
+    vi.mocked(runtimeClient.getMemoryProposals).mockResolvedValue([]);
     fireEvent.click(screen.getByRole("button", { name: "接受" }));
     await waitFor(() =>
       expect(runtimeClient.decideMemoryProposal).toHaveBeenCalledWith(
@@ -104,8 +181,8 @@ describe("MemoryControlCenter", () => {
         "accept",
       ),
     );
-    expect(onChanged).toHaveBeenCalled();
 
+    await waitFor(() => expect(screen.queryByText("我喜欢紫色")).toBeNull());
     fireEvent.click(screen.getByRole("button", { name: "查看来源" }));
     await waitFor(() =>
       expect(runtimeClient.getMemorySources).toHaveBeenCalledWith(
@@ -121,17 +198,17 @@ describe("MemoryControlCenter", () => {
       memory_id: "00000000-0000-4000-8000-000000000111",
       text: "旧偏好",
       state: "superseded",
-    } as MemoryItem;
+    } as MemoryRecord;
     const successor = {
       ...record,
       supersedes: predecessor.memory_id,
-    } as MemoryItem;
+    } as MemoryRecord;
     const forgotten = {
       ...record,
       memory_id: "00000000-0000-4000-8000-000000000112",
       text: "已忘记的私密内容",
       state: "tombstoned",
-    } as MemoryItem;
+    } as MemoryRecord;
     vi.mocked(runtimeClient.getMemoryRecords).mockImplementation((filters) =>
       Promise.resolve(
         filters?.includeTombstoned
@@ -140,12 +217,8 @@ describe("MemoryControlCenter", () => {
       ),
     );
     render(
-      <MemoryControlCenter
-        sessionId="00000000-0000-4000-8000-000000000501"
-        onChanged={vi.fn().mockResolvedValue(undefined)}
-      />,
+      <MemoryControlCenter sessionId="00000000-0000-4000-8000-000000000501" />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "记忆中心" }));
     fireEvent.click(
       screen.getByRole("checkbox", { name: "显示修订与遗忘历史" }),
     );
@@ -167,8 +240,8 @@ describe("MemoryControlCenter", () => {
   });
 
   it("ignores an older record request after the history filter changes", async () => {
-    let resolveOld: ((records: MemoryItem[]) => void) | undefined;
-    const oldRequest = new Promise<MemoryItem[]>((resolve) => {
+    let resolveOld: ((records: MemoryRecord[]) => void) | undefined;
+    const oldRequest = new Promise<MemoryRecord[]>((resolve) => {
       resolveOld = resolve;
     });
     const revision = {
@@ -176,19 +249,15 @@ describe("MemoryControlCenter", () => {
       memory_id: "00000000-0000-4000-8000-000000000113",
       text: "修订前的偏好",
       state: "superseded",
-    } as MemoryItem;
+    } as MemoryRecord;
     vi.mocked(runtimeClient.getMemoryRecords).mockImplementation((filters) =>
       filters?.includeTombstoned
         ? Promise.resolve([record, revision])
         : oldRequest,
     );
     render(
-      <MemoryControlCenter
-        sessionId="00000000-0000-4000-8000-000000000501"
-        onChanged={vi.fn().mockResolvedValue(undefined)}
-      />,
+      <MemoryControlCenter sessionId="00000000-0000-4000-8000-000000000501" />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "记忆中心" }));
     fireEvent.click(
       screen.getByRole("checkbox", { name: "显示修订与遗忘历史" }),
     );
@@ -283,14 +352,10 @@ describe("MemoryControlCenter", () => {
     ]);
 
     render(
-      <MemoryControlCenter
-        sessionId="00000000-0000-4000-8000-000000000501"
-        onChanged={vi.fn().mockResolvedValue(undefined)}
-      />,
+      <MemoryControlCenter sessionId="00000000-0000-4000-8000-000000000501" />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "记忆中心" }));
-    const dialog = screen.getByRole("dialog", { name: "结构化记忆中心" });
+    const panel = screen.getByRole("region", { name: "宁宁的记忆" });
 
     fireEvent.click(await screen.findByRole("button", { name: "查看来源" }));
 
@@ -307,6 +372,8 @@ describe("MemoryControlCenter", () => {
       screen.getByText("user_turn · event 12345678 · turn 87654321"),
     ).toBeTruthy();
 
+    expect(runtimeClient.getMemoryRecords).toHaveBeenCalledTimes(1);
+    expect(runtimeClient.getMemoryProposals).toHaveBeenCalledTimes(1);
     const forbiddenIdentifiers = [
       "00000000-0000-4000-8000-000000000604",
       "private-account-key",
@@ -326,7 +393,7 @@ describe("MemoryControlCenter", () => {
       "constructor",
     ];
     for (const identifier of forbiddenIdentifiers) {
-      expect(dialog.textContent).not.toContain(identifier);
+      expect(panel.textContent).not.toContain(identifier);
     }
   });
 });

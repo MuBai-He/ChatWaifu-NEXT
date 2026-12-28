@@ -3,7 +3,6 @@ import {
   createSession,
   getCharacters,
   getHealth,
-  getMemory,
   getSession,
   getSessionRecovery,
   getTtsProviders,
@@ -11,7 +10,6 @@ import {
 import type {
   CharacterProfile,
   ChatMessage,
-  MemoryItem,
   RuntimeHealth,
   TtsProviderSnapshot,
 } from "./types";
@@ -28,7 +26,6 @@ export interface ChatSessionBootstrapResult {
   character: CharacterProfile;
   sessionId: string;
   messages: ChatMessage[];
-  memories: MemoryItem[];
   ttsProviders: TtsProviderSnapshot[];
   ttsProviderId: string;
   eventCursor: number;
@@ -82,9 +79,8 @@ export async function bootstrapChatSession(
 ): Promise<ChatSessionBootstrapResult> {
   const core = await bootstrapRuntimeSession(storage, signal);
 
-  const [recovery, memories, ttsProviders] = await Promise.all([
+  const [recovery, ttsProviders] = await Promise.all([
     getSessionRecovery(core.sessionId, signal),
-    getMemory(core.sessionId, signal),
     getTtsProviders(core.sessionId, signal).catch(() => []),
   ]);
   return {
@@ -94,7 +90,6 @@ export async function bootstrapChatSession(
       role: message.role,
       text: message.committed_text,
     })),
-    memories,
     ttsProviders,
     eventCursor: recovery.after_sequence,
     ttsProviderId:

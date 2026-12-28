@@ -19,7 +19,7 @@ import {
   updateMcpConnection,
 } from "../chat/runtimeClient";
 import type { McpConnectionSnapshot } from "../chat/runtimeClient";
-import { McpConnectionsPanel } from "./McpConnectionsPanel";
+import { McpConnectionsPanel } from "../settings/McpConnectionsPanel";
 
 vi.mock("../chat/runtimeClient", () => ({
   createMcpConnection: vi.fn(),
@@ -98,9 +98,8 @@ describe("McpConnectionsPanel", () => {
     };
     vi.mocked(createMcpConnection).mockResolvedValue(saved);
 
-    render(<McpConnectionsPanel sessionId={sessionId} />);
-    fireEvent.click(screen.getByRole("button", { name: "MCP 连接" }));
-    await screen.findByRole("dialog", { name: "MCP 连接管理" });
+    render(<McpConnectionsPanel sessionId={sessionId} active />);
+    await screen.findByText("尚未配置 MCP 连接。");
 
     fireEvent.change(screen.getByLabelText("MCP 连接名称"), {
       target: { value: "宁宁远程工具" },
@@ -156,9 +155,8 @@ describe("McpConnectionsPanel", () => {
     };
     vi.mocked(createMcpConnection).mockResolvedValue(saved);
 
-    render(<McpConnectionsPanel />);
-    fireEvent.click(screen.getByRole("button", { name: "MCP 连接" }));
-    await screen.findByRole("dialog", { name: "MCP 连接管理" });
+    render(<McpConnectionsPanel sessionId={null} active />);
+    await screen.findByText("尚未配置 MCP 连接。");
 
     fireEvent.change(screen.getByLabelText("MCP 连接名称"), {
       target: { value: "无沙箱工具" },
@@ -236,8 +234,7 @@ describe("McpConnectionsPanel", () => {
       },
     ]);
 
-    render(<McpConnectionsPanel />);
-    fireEvent.click(screen.getByRole("button", { name: "MCP 连接" }));
+    render(<McpConnectionsPanel sessionId={null} active />);
     await screen.findByDisplayValue("本地笔记");
     fireEvent.click(screen.getByRole("button", { name: "保存连接" }));
 
@@ -258,8 +255,7 @@ describe("McpConnectionsPanel", () => {
       },
     ]);
 
-    render(<McpConnectionsPanel />);
-    fireEvent.click(screen.getByRole("button", { name: "MCP 连接" }));
+    render(<McpConnectionsPanel sessionId={null} active />);
     expect(await screen.findByText("沙箱：尚未测试")).toBeTruthy();
   });
 
@@ -309,8 +305,9 @@ describe("McpConnectionsPanel", () => {
     });
     vi.spyOn(window, "confirm").mockReturnValue(true);
 
-    render(<McpConnectionsPanel sessionId={sessionId} />);
-    fireEvent.click(screen.getByRole("button", { name: "MCP 连接" }));
+    const { rerender } = render(
+      <McpConnectionsPanel sessionId={sessionId} active />,
+    );
     expect(await screen.findByDisplayValue("本地笔记")).toBeTruthy();
     expect(screen.getByText("沙箱：macos_seatbelt")).toBeTruthy();
 
@@ -365,10 +362,14 @@ describe("McpConnectionsPanel", () => {
     );
     expect(await screen.findByText(/向木白问好/)).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "关闭 MCP 连接管理" }));
-    fireEvent.click(screen.getByRole("button", { name: "MCP 连接" }));
-    await screen.findByRole("dialog", { name: "MCP 连接管理" });
+    rerender(<McpConnectionsPanel sessionId={sessionId} active={false} />);
+    rerender(<McpConnectionsPanel sessionId={sessionId} active />);
+    await waitFor(() => expect(getMcpConnections).toHaveBeenCalledTimes(2));
     expect(screen.queryByText(/向木白问好/)).toBeNull();
+    expect(screen.getByLabelText("MCP Prompt 参数")).toHaveProperty(
+      "value",
+      "{}",
+    );
 
     fireEvent.click(screen.getByRole("button", { name: "停用" }));
     await waitFor(() =>
@@ -395,11 +396,12 @@ describe("McpConnectionsPanel", () => {
       ),
     );
   });
-  it("preserves ordinary embedded drafts but clears token input when hidden", async () => {
+
+  it("keeps only the ordinary draft while hidden and resets it for another session", async () => {
     const { rerender } = render(
-      <McpConnectionsPanel sessionId={sessionId} presentation="embedded" />,
+      <McpConnectionsPanel sessionId={sessionId} active />,
     );
-    await waitFor(() => expect(getMcpConnections).toHaveBeenCalledOnce());
+    await screen.findByText("尚未配置 MCP 连接。");
     fireEvent.change(screen.getByLabelText("MCP 连接名称"), {
       target: { value: "未保存的草稿" },
     });
@@ -409,21 +411,16 @@ describe("McpConnectionsPanel", () => {
     fireEvent.change(screen.getByLabelText("MCP Bearer Token"), {
       target: { value: "ephemeral-test-token" },
     });
-    rerender(
-      <McpConnectionsPanel
-        sessionId={sessionId}
-        presentation="embedded"
-        active={false}
-      />,
-    );
+    rerender(<McpConnectionsPanel sessionId={sessionId} active={false} />);
     expect(screen.queryByDisplayValue("ephemeral-test-token")).toBeNull();
     expect(screen.getByDisplayValue("未保存的草稿")).toBeTruthy();
-    rerender(
-      <McpConnectionsPanel sessionId={sessionId} presentation="embedded" />,
-    );
+    rerender(<McpConnectionsPanel sessionId={sessionId} active />);
     await waitFor(() => expect(getMcpConnections).toHaveBeenCalledTimes(2));
     expect(screen.getByDisplayValue("未保存的草稿")).toBeTruthy();
     expect(screen.queryByRole("dialog")).toBeNull();
+    rerender(<McpConnectionsPanel sessionId={null} active />);
+    await screen.findByText("尚未配置 MCP 连接。");
+    expect(screen.queryByDisplayValue("未保存的草稿")).toBeNull();
     expect(createMcpConnection).not.toHaveBeenCalled();
   });
 
@@ -442,9 +439,7 @@ describe("McpConnectionsPanel", () => {
       },
     );
     vi.mocked(getMcpCapabilities).mockReturnValue(response);
-    render(
-      <McpConnectionsPanel sessionId={sessionId} presentation="embedded" />,
-    );
+    render(<McpConnectionsPanel sessionId={sessionId} active />);
     await screen.findByDisplayValue("本地笔记");
     fireEvent.click(screen.getByRole("button", { name: "刷新能力" }));
     await waitFor(() => expect(getMcpCapabilities).toHaveBeenCalledOnce());
@@ -467,7 +462,7 @@ describe("McpConnectionsPanel", () => {
     ).toBe(false);
   });
 
-  it("discards a resource result that arrives after leaving the selected connection", async () => {
+  it("discards a resource result that arrives after reopening the MCP tab", async () => {
     vi.mocked(getMcpConnections).mockResolvedValue([
       {
         ...localConnection,
@@ -489,8 +484,8 @@ describe("McpConnectionsPanel", () => {
         finish = resolve;
       }),
     );
-    const view = render(
-      <McpConnectionsPanel sessionId={sessionId} presentation="embedded" />,
+    const { rerender } = render(
+      <McpConnectionsPanel sessionId={sessionId} active />,
     );
     await screen.findByDisplayValue("本地笔记");
     fireEvent.click(screen.getByRole("button", { name: /本地笔记/ }));
@@ -498,21 +493,13 @@ describe("McpConnectionsPanel", () => {
       screen.getByRole("button", { name: "读取资源 notes://private" }),
     );
     await waitFor(() => expect(readMcpResource).toHaveBeenCalledOnce());
-    view.rerender(
-      <McpConnectionsPanel
-        sessionId={sessionId}
-        presentation="embedded"
-        active={false}
-      />,
-    );
+    rerender(<McpConnectionsPanel sessionId={sessionId} active={false} />);
+    rerender(<McpConnectionsPanel sessionId={sessionId} active />);
+    await waitFor(() => expect(getMcpConnections).toHaveBeenCalledTimes(2));
     await act(async () => {
       finish({ contents: [{ text: "不应重新显示的私有结果" }] });
       await Promise.resolve();
     });
-    view.rerender(
-      <McpConnectionsPanel sessionId={sessionId} presentation="embedded" />,
-    );
-    await waitFor(() => expect(getMcpConnections).toHaveBeenCalledTimes(2));
     expect(screen.queryByText(/不应重新显示的私有结果/)).toBeNull();
   });
 });

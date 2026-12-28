@@ -47,6 +47,7 @@ export class AvatarController {
   private readonly warnings: AvatarWarning[] = [];
   private lipSync: LipSyncSource = new SilentLipSyncSource();
   private status: AvatarControllerSnapshot["status"] = "idle";
+  private lifecycle = 0;
   private frameHandle: number | null = null;
   private lastPublishedRevision = -1;
   private lastTelemetryPublishedAt = 0;
@@ -70,10 +71,14 @@ export class AvatarController {
 
   async load(): Promise<void> {
     if (this.status === "disposed") throw new Error("controller is disposed");
+    const lifecycle = ++this.lifecycle;
     this.status = "loading";
     this.publish();
     try {
+      // A synchronous subscriber may have unloaded or replaced this request.
+      if (lifecycle !== this.lifecycle) return;
       await this.renderer.load(this.manifest);
+      if (lifecycle !== this.lifecycle) return;
       this.status = "ready";
       const nowMs = this.clock.now();
       for (const cue of this.preReadyCues.splice(0))
@@ -81,6 +86,7 @@ export class AvatarController {
       this.startRenderLoop();
       this.publish();
     } catch (error: unknown) {
+      if (lifecycle !== this.lifecycle) throw error;
       this.status = "error";
       const rendererError =
         error instanceof AvatarRendererError
@@ -205,6 +211,8 @@ export class AvatarController {
   }
 
   async unload(): Promise<void> {
+    if (this.status === "disposed") return;
+    const lifecycle = ++this.lifecycle;
     this.stopRenderLoop();
     this.lipSync.dispose();
     this.lipSync = new SilentLipSyncSource();
@@ -213,6 +221,7 @@ export class AvatarController {
     this.proceduralMotion?.reset();
     this.preReadyCues.splice(0);
     await this.renderer.unload();
+    if (lifecycle !== this.lifecycle) return;
     this.telemetry.reset();
     this.runtime = initialRuntimeState();
     this.status = "idle";
@@ -221,6 +230,8 @@ export class AvatarController {
 
   dispose(): void {
     if (this.status === "disposed") return;
+    ++this.lifecycle;
+    this.status = "disposed";
     this.stopRenderLoop();
     this.proceduralMotion?.reset();
     this.proceduralMotion = null;
@@ -229,11 +240,10 @@ export class AvatarController {
     this.preReadyCues.splice(0);
     this.stateListeners.clear();
     this.interactionListeners.clear();
-    this.status = "disposed";
   }
 
   private startRenderLoop(): void {
-    if (this.frameHandle !== null) return;
+    if (this.status !== "ready" || this.frameHandle !== null) return;
     const renderFrame: FrameRequestCallback = (nowMs) => {
       if (this.status !== "ready") {
         this.frameHandle = null;
@@ -263,7 +273,8 @@ export class AvatarController {
         this.lastTelemetryPublishedAt = nowMs;
         this.publish();
       }
-      this.frameHandle = this.clock.requestFrame(renderFrame);
+      if (this.frameHandle !== null)
+        this.frameHandle = this.clock.requestFrame(renderFrame);
     };
     this.frameHandle = this.clock.requestFrame(renderFrame);
   }

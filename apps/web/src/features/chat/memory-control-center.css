@@ -1,13 +1,3 @@
-.memory-dialog {
-  --ink: var(--settings-text);
-  --muted: var(--settings-muted);
-  --faint: var(--settings-muted);
-  --accent: var(--settings-accent);
-  --line: var(--settings-line);
-  --line-strong: var(--settings-line);
-  overflow-wrap: anywhere;
-}
-
 .memory-notice {
   margin-top: 12px;
   padding: 10px 12px;
@@ -182,18 +172,6 @@
   color: var(--faint);
   background: var(--settings-card, #f7f2fa);
   font: 0.75rem/1.6 var(--mono);
-}
-
-.memory-proposal-badge {
-  display: inline-grid;
-  min-width: 17px;
-  height: 17px;
-  margin-left: 5px;
-  place-items: center;
-  border-radius: 999px;
-  color: var(--settings-text, white);
-  background: var(--settings-danger-soft, #be185d);
-  font: 0.56rem var(--mono);
 }
 
 .memory-filters,

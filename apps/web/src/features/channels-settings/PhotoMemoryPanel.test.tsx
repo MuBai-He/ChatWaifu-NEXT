@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 
+import type { PhotoMemorySnapshot } from "@chatwaifu/protocol";
 import { PhotoMemoryPanel } from "./PhotoMemoryPanel";
 import {
   getPhotoMemory,
@@ -22,6 +23,37 @@ vi.mock("../chat/runtimeClient", () => ({
   deleteSavedPhoto: vi.fn(),
   fetchPhotoImageUrl: vi.fn(),
 }));
+
+function singlePhotoSnapshot(): PhotoMemorySnapshot {
+  return {
+    schema_version: "1.0",
+    settings: { schema_version: "1.0", retention_enabled: true, revision: 1 },
+    items: [
+      {
+        schema_version: "1.0",
+        photo_id: "photo-1",
+        sha256: "hash",
+        mime_type: "image/png",
+        byte_size: 100,
+        width: 100,
+        height: 100,
+        title: "Title 1",
+        description: "Desc 1",
+        confidence: 0.9,
+        keywords: [],
+        caption: "",
+        received_at: "2026-09-01T12:00:00Z",
+        saved_at: "2026-09-01T12:00:00Z",
+        source_connection_id: "conn-1",
+        source_session_id: "sess-1",
+        source_turn_id: "turn-1",
+        source_generation_id: "gen-1",
+      },
+    ],
+    total_bytes: 100,
+    capacity: 200,
+  };
+}
 
 describe("PhotoMemoryPanel", () => {
   const revokeObjectURL = vi.fn();
@@ -109,34 +141,7 @@ describe("PhotoMemoryPanel", () => {
   });
 
   it("handles delete", async () => {
-    vi.mocked(getPhotoMemory).mockResolvedValueOnce({
-      schema_version: "1.0",
-      settings: { schema_version: "1.0", retention_enabled: true, revision: 1 },
-      items: [
-        {
-          schema_version: "1.0",
-          photo_id: "photo-1",
-          sha256: "hash",
-          mime_type: "image/png",
-          byte_size: 100,
-          width: 100,
-          height: 100,
-          title: "Title 1",
-          description: "Desc 1",
-          confidence: 0.9,
-          keywords: [],
-          caption: "",
-          received_at: "2026-09-01T12:00:00Z",
-          saved_at: "2026-09-01T12:00:00Z",
-          source_connection_id: "conn-1",
-          source_session_id: "sess-1",
-          source_turn_id: "turn-1",
-          source_generation_id: "gen-1",
-        },
-      ],
-      total_bytes: 100,
-      capacity: 200,
-    });
+    vi.mocked(getPhotoMemory).mockResolvedValueOnce(singlePhotoSnapshot());
 
     render(<PhotoMemoryPanel characterId="default" runtimeOnline={true} />);
 
@@ -166,34 +171,7 @@ describe("PhotoMemoryPanel", () => {
   });
 
   it("delete refresh failure hides previous photo immediately", async () => {
-    vi.mocked(getPhotoMemory).mockResolvedValueOnce({
-      schema_version: "1.0",
-      settings: { schema_version: "1.0", retention_enabled: true, revision: 1 },
-      items: [
-        {
-          schema_version: "1.0",
-          photo_id: "photo-1",
-          sha256: "hash",
-          mime_type: "image/png",
-          byte_size: 100,
-          width: 100,
-          height: 100,
-          title: "Title 1",
-          description: "Desc 1",
-          confidence: 0.9,
-          keywords: [],
-          caption: "",
-          received_at: "2026-09-01T12:00:00Z",
-          saved_at: "2026-09-01T12:00:00Z",
-          source_connection_id: "conn-1",
-          source_session_id: "sess-1",
-          source_turn_id: "turn-1",
-          source_generation_id: "gen-1",
-        },
-      ],
-      total_bytes: 100,
-      capacity: 200,
-    });
+    vi.mocked(getPhotoMemory).mockResolvedValueOnce(singlePhotoSnapshot());
 
     render(<PhotoMemoryPanel characterId="default" runtimeOnline={true} />);
 
@@ -219,34 +197,7 @@ describe("PhotoMemoryPanel", () => {
   });
 
   it("preview dialog open close", async () => {
-    vi.mocked(getPhotoMemory).mockResolvedValueOnce({
-      schema_version: "1.0",
-      settings: { schema_version: "1.0", retention_enabled: true, revision: 1 },
-      items: [
-        {
-          schema_version: "1.0",
-          photo_id: "photo-1",
-          sha256: "hash",
-          mime_type: "image/png",
-          byte_size: 100,
-          width: 100,
-          height: 100,
-          title: "Title 1",
-          description: "Desc 1",
-          confidence: 0.9,
-          keywords: [],
-          caption: "",
-          received_at: "2026-09-01T12:00:00Z",
-          saved_at: "2026-09-01T12:00:00Z",
-          source_connection_id: "conn-1",
-          source_session_id: "sess-1",
-          source_turn_id: "turn-1",
-          source_generation_id: "gen-1",
-        },
-      ],
-      total_bytes: 100,
-      capacity: 200,
-    });
+    vi.mocked(getPhotoMemory).mockResolvedValueOnce(singlePhotoSnapshot());
     vi.mocked(fetchPhotoImageUrl).mockResolvedValue("blob:fake-url");
 
     render(<PhotoMemoryPanel characterId="default" runtimeOnline={true} />);
@@ -271,34 +222,7 @@ describe("PhotoMemoryPanel", () => {
   });
 
   it("cleans up URL object and aborts on unmount", async () => {
-    vi.mocked(getPhotoMemory).mockResolvedValueOnce({
-      schema_version: "1.0",
-      settings: { schema_version: "1.0", retention_enabled: true, revision: 1 },
-      items: [
-        {
-          schema_version: "1.0",
-          photo_id: "photo-1",
-          sha256: "hash",
-          mime_type: "image/png",
-          byte_size: 100,
-          width: 100,
-          height: 100,
-          title: "Title 1",
-          description: "Desc 1",
-          confidence: 0.9,
-          keywords: [],
-          caption: "",
-          received_at: "2026-09-01T12:00:00Z",
-          saved_at: "2026-09-01T12:00:00Z",
-          source_connection_id: "conn-1",
-          source_session_id: "sess-1",
-          source_turn_id: "turn-1",
-          source_generation_id: "gen-1",
-        },
-      ],
-      total_bytes: 100,
-      capacity: 200,
-    });
+    vi.mocked(getPhotoMemory).mockResolvedValueOnce(singlePhotoSnapshot());
     vi.mocked(fetchPhotoImageUrl).mockResolvedValue("blob:fake-url");
 
     const { unmount } = render(

@@ -6,13 +6,10 @@ import { bootstrapChatSession } from "./chatSessionBootstrap";
 import { PlaybackCoordinator } from "./playbackCoordinator";
 import {
   initialRuntimeViewState,
+  isTranscriptionError,
   runtimeEventReducer,
 } from "./runtimeEventReducer";
-import {
-  acknowledgePlayback,
-  getMemory,
-  sendCharacterInteraction,
-} from "./runtimeClient";
+import { acknowledgePlayback, sendCharacterInteraction } from "./runtimeClient";
 import { audioPayloadSchema } from "./runtime-client/contracts";
 import { loadRuntimeAudio, runtimeAssetUrl } from "./runtimeEndpoint";
 import { RuntimeSocketClient } from "./runtimeSocketClient";
@@ -20,7 +17,6 @@ import { StreamingTextProjector } from "./streamingTextProjector";
 import type { SubtitlePlaybackProgress } from "./subtitlePlayback";
 import type {
   CharacterProfile,
-  MemoryItem,
   RuntimeHealth,
   TtsProviderSnapshot,
   TtsStreamMessage,
@@ -54,7 +50,6 @@ export function useChatSession({
   const [character, setCharacter] = useState<CharacterProfile | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [eventCursor, setEventCursor] = useState<number | null>(null);
-  const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [connection, setConnection] = useState<
     "connecting" | "connected" | "offline"
   >("connecting");
@@ -239,7 +234,6 @@ export function useChatSession({
           setInterruptNotice("");
           playbackCoordinator.current?.resetSubtitles();
           setSubtitlePlayback(null);
-          setMemories([]);
           resetAvatar();
           break;
         }
@@ -316,9 +310,6 @@ export function useChatSession({
             generationId,
             payloadText(event.payload.text),
           );
-          void getMemory(event.session_id)
-            .then(setMemories)
-            .catch(() => undefined);
           setAvatarState("idle");
           break;
         }
@@ -334,15 +325,7 @@ export function useChatSession({
           break;
         }
         case "system.error_raised": {
-          const nested = event.payload.error;
-          if (
-            typeof nested === "object" &&
-            nested !== null &&
-            "message" in nested &&
-            typeof nested.message === "string" &&
-            nested.message.includes("语音转写")
-          )
-            setAvatarState("idle");
+          if (isTranscriptionError(event.payload.error)) setAvatarState("idle");
           break;
         }
       }
@@ -389,7 +372,6 @@ export function useChatSession({
           setCharacter(result.character);
           setSessionId(result.sessionId);
           setEventCursor(result.eventCursor);
-          setMemories(result.memories);
           setTtsProviders(result.ttsProviders);
           setTtsProviderId(result.ttsProviderId);
           dispatch({ type: "bootstrap", messages: result.messages });
@@ -490,7 +472,6 @@ export function useChatSession({
     latestReply.current = null;
     setInterruptNotice("");
     dispatch({ type: "reset" });
-    setMemories([]);
     playbackCoordinator.current?.resetSubtitles();
     setSubtitlePlayback(null);
     resetAvatar();
@@ -503,7 +484,6 @@ export function useChatSession({
     changeTtsProvider,
     refreshTtsProviders,
     resetAll,
-    refreshMemories,
   } = useChatSessionCommands({
     sessionId,
     connection,
@@ -523,7 +503,6 @@ export function useChatSession({
     setTtsSwitching,
     onTtsProviders: setTtsProviders,
     onTtsSelected,
-    onMemories: setMemories,
     onReset,
     onInterruptResult: (generationId, notice) => {
       if (latestReply.current === generationId) setInterruptNotice(notice);
@@ -549,7 +528,6 @@ export function useChatSession({
     character,
     sessionId,
     messages: view.messages,
-    memories,
     connection,
     error: view.error,
     resetting,
@@ -584,7 +562,6 @@ export function useChatSession({
     interrupting,
     interruptNotice,
     resetAll,
-    refreshMemories,
   };
 }
 

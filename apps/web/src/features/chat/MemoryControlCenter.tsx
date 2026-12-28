@@ -3,9 +3,7 @@ import type {
   MemoryRecord,
   MemorySource,
 } from "@chatwaifu/protocol";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
-import { ProductIcon } from "../../components/ProductIcon";
-import { SettingsDialog } from "../settings/SettingsDialog";
+import { useCallback, useEffect, useRef, useState } from "react";
 import "./memory-control-center.css";
 import {
   correctMemory,
@@ -16,12 +14,9 @@ import {
   getMemorySources,
   setMemoryPinned,
 } from "./runtimeClient";
-import type { MemoryItem } from "./types";
 
 interface MemoryControlCenterProps {
   sessionId: string | null;
-  onChanged: () => Promise<void>;
-  embedded?: boolean;
   active?: boolean;
 }
 
@@ -30,71 +25,127 @@ interface EditState {
   text: string;
 }
 
-export function MemoryControlCenter({
+export function MemoryControlCenter(props: MemoryControlCenterProps) {
+  return <SessionMemoryCenter key={props.sessionId} {...props} />;
+}
+
+function SessionMemoryCenter({
   sessionId,
-  onChanged,
-  embedded = false,
   active = true,
 }: MemoryControlCenterProps) {
-  const [open, setOpen] = useState(false);
-  const [opener, setOpener] = useState<HTMLElement | null>(null);
-  const [records, setRecords] = useState<MemoryItem[]>([]);
+  const [records, setRecords] = useState<MemoryRecord[]>([]);
   const [proposals, setProposals] = useState<MemoryProposal[]>([]);
   const [sources, setSources] = useState<Record<string, MemorySource[]>>({});
   const [kind, setKind] = useState("");
   const [sensitivity, setSensitivity] = useState("");
   const [showHistory, setShowHistory] = useState(false);
   const [editing, setEditing] = useState<EditState | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  const requestSequence = useRef(0);
+  const [needsRefresh, setNeedsRefresh] = useState(false);
+  const requests = useRef({ sequence: 0, visible: false });
 
-  const refresh = async (
-    filters: {
-      kind?: string;
-      sensitivity?: string;
-      includeTombstoned?: boolean;
-    } = {},
-  ) => {
-    if (!sessionId) return;
-    const sequence = ++requestSequence.current;
-    const [nextRecords, nextProposals] = await Promise.all([
-      getMemoryRecords({
-        sessionId,
-        includeTombstoned: filters.includeTombstoned ?? showHistory,
-        kind: (filters.kind ?? kind) || undefined,
-        sensitivity: (filters.sensitivity ?? sensitivity) || undefined,
-      }),
-      getMemoryProposals("pending", sessionId),
-    ]);
-    if (sequence !== requestSequence.current) return;
-    setRecords(nextRecords);
-    setProposals(nextProposals);
-  };
+  const clearSnapshot = useCallback(() => {
+    // A draft can be shown again only after a fresh list confirms its record is active.
+    setRecords([]);
+    setProposals([]);
+    setSources({});
+  }, []);
 
-  const readOnEntry = useEffectEvent(
-    () => void refresh().catch((e) => setNotice(errorMessage(e))),
+  const refresh = useCallback(
+    (afterWrite?: "confirmed" | "uncertain") => {
+      const current = requests.current;
+      if (!sessionId || !current.visible) return;
+      const sequence = ++current.sequence;
+      return Promise.all([
+        getMemoryRecords({
+          sessionId,
+          includeTombstoned: showHistory,
+          kind: kind || undefined,
+          sensitivity: sensitivity || undefined,
+        }),
+        getMemoryProposals("pending", sessionId),
+      ]).then(
+        ([nextRecords, nextProposals]) => {
+          if (sequence !== current.sequence) return;
+          // Source lookups begun on the previous list must not reopen retired records.
+          ++current.sequence;
+          const activeIds = new Set(
+            nextRecords
+              .filter((item) => item.state === "active")
+              .map((item) => item.memory_id),
+          );
+          setRecords(nextRecords);
+          setProposals(nextProposals);
+          setEditing((draft) =>
+            draft && activeIds.has(draft.memoryId) ? draft : null,
+          );
+          setSources((current) =>
+            Object.fromEntries(
+              Object.entries(current).filter(([id]) => activeIds.has(id)),
+            ),
+          );
+          setNeedsRefresh(false);
+          if (afterWrite !== "uncertain") setNotice(null);
+        },
+        (error: unknown) => {
+          if (sequence !== current.sequence) return;
+          clearSnapshot();
+          setNeedsRefresh(true);
+          if (afterWrite === "confirmed")
+            setNotice("修改已生效，但列表刷新失败，请重新读取。");
+          else if (afterWrite === "uncertain")
+            setNotice("操作结果未确认，请先重新读取记忆核对。");
+          else setNotice(errorMessage(error));
+        },
+      );
+    },
+    [sessionId, kind, sensitivity, showHistory, clearSnapshot],
   );
-  useEffect(() => {
-    if (embedded && active && sessionId) readOnEntry();
-  }, [embedded, active, sessionId]);
-  const openCenter = () => {
-    setOpen(true);
-    setNotice(null);
-    void refresh().catch((error: unknown) => setNotice(errorMessage(error)));
-  };
 
-  const act = async (key: string, action: () => Promise<unknown>) => {
-    setBusy(key);
+  useEffect(() => {
+    if (!active || !sessionId) return;
+    const current = requests.current;
+    current.visible = true;
+    void refresh();
+    return () => {
+      current.visible = false;
+      clearSnapshot();
+      ++current.sequence;
+    };
+  }, [active, sessionId, refresh, clearSnapshot]);
+
+  const blocked = busy || needsRefresh;
+  const mutate = async (action: () => Promise<unknown>) => {
+    if (blocked) return;
+    ++requests.current.sequence;
+    setBusy(true);
     setNotice(null);
+    let outcome: "confirmed" | "uncertain" = "confirmed";
     try {
       await action();
-      await Promise.all([refresh(), onChanged()]);
-    } catch (error: unknown) {
+    } catch (error) {
+      outcome = "uncertain";
       setNotice(errorMessage(error));
-    } finally {
-      setBusy(null);
     }
+    await refresh(outcome);
+    setBusy(false);
+  };
+
+  const hideSources = (memoryId: string) => {
+    setSources((current) => {
+      const next = { ...current };
+      delete next[memoryId];
+      return next;
+    });
+  };
+
+  const retire = (memoryId: string) => {
+    setEditing((draft) => (draft?.memoryId === memoryId ? null : draft));
+    setRecords((current) =>
+      current.filter((item) => item.memory_id !== memoryId),
+    );
+    hideSources(memoryId);
   };
 
   const decide = async (
@@ -108,37 +159,36 @@ export function MemoryControlCenter({
       !window.confirm("这条建议包含敏感信息。确定允许保存到本地记忆吗？")
     )
       return;
-    await act(`proposal:${proposal.proposal_id}`, () =>
+    await mutate(() =>
       decideMemoryProposal(sessionId, proposal.proposal_id, decision),
     );
   };
 
   const loadSources = async (memoryId: string) => {
-    if (sources[memoryId]) {
-      setSources((current) => {
-        const next = { ...current };
-        delete next[memoryId];
-        return next;
-      });
-      return;
-    }
-    await act(`sources:${memoryId}`, async () => {
+    if (!sessionId) return;
+    if (sources[memoryId]) return hideSources(memoryId);
+    const sequence = requests.current.sequence;
+    try {
       const items = await getMemorySources(memoryId, sessionId);
-      setSources((current) => ({ ...current, [memoryId]: items }));
-    });
+      if (sequence === requests.current.sequence)
+        setSources((current) => ({ ...current, [memoryId]: items }));
+    } catch (error) {
+      if (sequence === requests.current.sequence)
+        setNotice(errorMessage(error));
+    }
   };
 
   const saveCorrection = async () => {
     if (!sessionId || !editing?.text.trim()) return;
-    await act(`edit:${editing.memoryId}`, () =>
-      correctMemory(sessionId, editing.memoryId, editing.text.trim()),
-    );
-    setEditing(null);
+    await mutate(async () => {
+      await correctMemory(sessionId, editing.memoryId, editing.text.trim());
+      retire(editing.memoryId);
+    });
   };
 
   const togglePinned = async (record: MemoryRecord) => {
     if (!sessionId) return;
-    await act(`pin:${record.memory_id}`, () =>
+    await mutate(() =>
       setMemoryPinned(sessionId, record.memory_id, !record.pinned),
     );
   };
@@ -149,16 +199,22 @@ export function MemoryControlCenter({
       !window.confirm("确定忘记这条记忆吗？它会保留审计墓碑，但不会再被召回。")
     )
       return;
-    await act(`forget:${record.memory_id}`, () =>
-      forgetMemory(sessionId, record.memory_id),
-    );
+    await mutate(async () => {
+      await forgetMemory(sessionId, record.memory_id);
+      retire(record.memory_id);
+    });
   };
 
-  const content = (
-    <>
+  return (
+    <section aria-label="宁宁的记忆">
       {notice ? (
         <div className="memory-notice" role="alert">
           {notice}
+          {needsRefresh && (
+            <button type="button" onClick={() => void refresh()}>
+              重新读取
+            </button>
+          )}
         </div>
       ) : null}
 
@@ -189,7 +245,7 @@ export function MemoryControlCenter({
                 <div className="memory-card-actions">
                   <button
                     type="button"
-                    disabled={busy === `proposal:${proposal.proposal_id}`}
+                    disabled={blocked}
                     onClick={() => void decide(proposal, "accept")}
                   >
                     接受
@@ -197,7 +253,7 @@ export function MemoryControlCenter({
                   <button
                     type="button"
                     className="danger"
-                    disabled={busy === `proposal:${proposal.proposal_id}`}
+                    disabled={blocked}
                     onClick={() => void decide(proposal, "reject")}
                   >
                     拒绝
@@ -216,13 +272,8 @@ export function MemoryControlCenter({
               类型
               <select
                 value={kind}
-                onChange={(event) => {
-                  const nextKind = event.target.value;
-                  setKind(nextKind);
-                  void refresh({ kind: nextKind }).catch((error: unknown) =>
-                    setNotice(errorMessage(error)),
-                  );
-                }}
+                disabled={busy}
+                onChange={(event) => setKind(event.target.value)}
               >
                 <option value="">全部</option>
                 <option value="semantic.fact">事实</option>
@@ -235,13 +286,8 @@ export function MemoryControlCenter({
               隐私
               <select
                 value={sensitivity}
-                onChange={(event) => {
-                  const nextSensitivity = event.target.value;
-                  setSensitivity(nextSensitivity);
-                  void refresh({ sensitivity: nextSensitivity }).catch(
-                    (error: unknown) => setNotice(errorMessage(error)),
-                  );
-                }}
+                disabled={busy}
+                onChange={(event) => setSensitivity(event.target.value)}
               >
                 <option value="">全部</option>
                 <option value="private">私有</option>
@@ -252,13 +298,8 @@ export function MemoryControlCenter({
               <input
                 type="checkbox"
                 checked={showHistory}
-                onChange={(event) => {
-                  const next = event.target.checked;
-                  setShowHistory(next);
-                  void refresh({ includeTombstoned: next }).catch(
-                    (error: unknown) => setNotice(errorMessage(error)),
-                  );
-                }}
+                disabled={busy}
+                onChange={(event) => setShowHistory(event.target.checked)}
               />
               显示修订与遗忘历史
             </label>
@@ -281,11 +322,13 @@ export function MemoryControlCenter({
                 </div>
                 <small>{Math.round(record.importance * 100)}%</small>
               </div>
-              {editing?.memoryId === record.memory_id ? (
+              {record.state === "active" &&
+              editing?.memoryId === record.memory_id ? (
                 <div className="memory-edit">
                   <textarea
                     rows={3}
                     value={editing.text}
+                    disabled={busy}
                     aria-label="修正记忆内容"
                     onChange={(event) =>
                       setEditing({
@@ -294,7 +337,11 @@ export function MemoryControlCenter({
                       })
                     }
                   />
-                  <button type="button" onClick={() => void saveCorrection()}>
+                  <button
+                    type="button"
+                    disabled={blocked}
+                    onClick={() => void saveCorrection()}
+                  >
                     保存修正
                   </button>
                   <button type="button" onClick={() => setEditing(null)}>
@@ -323,7 +370,7 @@ export function MemoryControlCenter({
               <div className="memory-card-actions">
                 <button
                   type="button"
-                  disabled={record.state !== "active"}
+                  disabled={blocked || record.state !== "active"}
                   onClick={() =>
                     setEditing({
                       memoryId: record.memory_id,
@@ -335,13 +382,14 @@ export function MemoryControlCenter({
                 </button>
                 <button
                   type="button"
-                  disabled={record.state !== "active"}
+                  disabled={blocked || record.state !== "active"}
                   onClick={() => void togglePinned(record)}
                 >
                   {record.pinned ? "取消核心" : "设为核心"}
                 </button>
                 <button
                   type="button"
+                  disabled={blocked || record.state === "tombstoned"}
                   onClick={() => void loadSources(record.memory_id)}
                 >
                   {sources[record.memory_id] ? "收起来源" : "查看来源"}
@@ -349,13 +397,13 @@ export function MemoryControlCenter({
                 <button
                   className="danger"
                   type="button"
-                  disabled={record.state !== "active"}
+                  disabled={blocked || record.state !== "active"}
                   onClick={() => void remove(record)}
                 >
                   忘记
                 </button>
               </div>
-              {sources[record.memory_id] ? (
+              {record.state !== "tombstoned" && sources[record.memory_id] ? (
                 <ul className="memory-sources">
                   {sources[record.memory_id]?.map((source) => (
                     <li key={source.source_id}>{formatMemorySource(source)}</li>
@@ -369,39 +417,7 @@ export function MemoryControlCenter({
           ) : null}
         </div>
       </div>
-    </>
-  );
-  if (embedded) return <section aria-label="宁宁的记忆">{content}</section>;
-  return (
-    <>
-      <button
-        type="button"
-        onClick={(event) => {
-          setOpener(event.currentTarget);
-          openCenter();
-        }}
-        disabled={!sessionId}
-      >
-        <ProductIcon name="memory" />
-        记忆中心
-        {proposals.length ? (
-          <span className="memory-proposal-badge">{proposals.length}</span>
-        ) : null}
-      </button>
-      {open ? (
-        <SettingsDialog
-          className="memory-dialog"
-          title="结构化记忆"
-          description="普通对话先建议；明确记住立即提交；敏感内容逐条确认。"
-          label="结构化记忆中心"
-          closeLabel="关闭记忆中心"
-          returnFocusTo={opener}
-          onClose={() => setOpen(false)}
-        >
-          {content}
-        </SettingsDialog>
-      ) : null}
-    </>
+    </section>
   );
 }
 

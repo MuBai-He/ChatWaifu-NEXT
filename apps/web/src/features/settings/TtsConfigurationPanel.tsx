@@ -1,8 +1,7 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import {
   getTtsConfiguration,
-  getTtsConfigurationRegistrations,
   testTtsConfiguration,
   updateTtsConfiguration,
 } from "../chat/runtimeClient";
@@ -19,98 +18,54 @@ import "./tts-configuration.css";
 const INTERNAL_FIELDS = new Set(["provider_id", "updated_at"]);
 
 type TtsConfigurationPanelProps = {
-  preferredProviderId?: string;
-  registrations?: TtsConfigurationRegistration[];
-  onBusyChange?: (busy: boolean) => void;
-  onProviderIdChange?: (providerId: string) => Promise<void> | void;
+  registration: TtsConfigurationRegistration;
+  registrations: TtsConfigurationRegistration[];
+  onBusyChange: (busy: boolean) => void;
+  onProviderIdChange: (providerId: string) => void;
   onSaved: () => Promise<void>;
 };
 
-export function TtsConfigurationPanel(props: TtsConfigurationPanelProps) {
-  return (
-    <TtsConfigurationEditor
-      key={props.preferredProviderId ?? "default"}
-      {...props}
-    />
-  );
-}
-
-function TtsConfigurationEditor({
-  preferredProviderId,
-  registrations: providedRegistrations,
+export function TtsConfigurationPanel({
+  registration,
+  registrations,
   onProviderIdChange,
   onBusyChange,
   onSaved,
 }: TtsConfigurationPanelProps) {
-  const [loadedRegistrations, setRegistrations] = useState<
-    TtsConfigurationRegistration[]
-  >([]);
-  const [chosenProviderId, setProviderId] = useState(preferredProviderId ?? "");
-  const registrations = providedRegistrations ?? loadedRegistrations;
-  const providerId =
-    chosenProviderId ||
-    (preferredProviderId === undefined
-      ? (registrations[0]?.provider_id ?? "")
-      : "");
-  const [storedConfiguration, setConfiguration] =
+  const {
+    provider_id: providerId,
+    credential,
+    ui_schema: { fields },
+  } = registration;
+  const [configuration, setConfiguration] =
     useState<TtsConfigurationSnapshot | null>(null);
-  const [secretValues, setSecretValues] = useState<Record<string, string>>({});
-  const [clearedSecrets, setClearedSecrets] = useState<Set<string>>(
-    () => new Set(),
-  );
+  const [secret, setSecret] = useState("");
+  const [clearSecret, setClearSecret] = useState(false);
   const { busy, notice, setNotice, run } = useSettingsOperation<
     "save" | "test"
   >();
 
-  const configuration =
-    storedConfiguration?.provider_id === providerId
-      ? storedConfiguration
-      : null;
   const mounted = useRef(false);
-  const currentProvider = useRef(providerId);
   useLayoutEffect(() => {
-    currentProvider.current = providerId;
     mounted.current = true;
     return () => {
       mounted.current = false;
     };
-  }, [providerId]);
-  useEffect(() => {
-    onBusyChange?.(Boolean(busy));
-    return () => onBusyChange?.(false);
+  }, []);
+  useLayoutEffect(() => {
+    if (!busy) return;
+    onBusyChange(true);
+    return () => onBusyChange(false);
   }, [busy, onBusyChange]);
 
   useEffect(() => {
-    if (providedRegistrations) return;
-    let active = true;
-    void getTtsConfigurationRegistrations()
-      .then((items) => {
-        if (!active) return;
-        setRegistrations(items);
-        setNotice(null);
-      })
-      .catch((error: unknown) => {
-        if (!active) return;
-        setNotice({
-          tone: "error",
-          text: errorMessage(error, "读取 TTS 配置注册表失败"),
-        });
-      });
-    return () => {
-      active = false;
-    };
-  }, [providedRegistrations, setNotice]);
-
-  useEffect(() => {
-    if (
-      !providerId ||
-      !registrations.some((item) => item.provider_id === providerId)
-    )
-      return;
     let active = true;
     void getTtsConfiguration(providerId)
       .then((item) => {
-        if (active) setConfiguration(item);
+        if (!active) return;
+        if (item.provider_id !== providerId)
+          throw new Error("返回的配置与所选语音不符。");
+        setConfiguration(item);
       })
       .catch((error: unknown) => {
         if (active)
@@ -122,20 +77,7 @@ function TtsConfigurationEditor({
     return () => {
       active = false;
     };
-  }, [providerId, registrations, setNotice]);
-
-  const registration = useMemo(
-    () => registrations.find((item) => item.provider_id === providerId) ?? null,
-    [providerId, registrations],
-  );
-
-  const selectProvider = async (nextProviderId: string) => {
-    setProviderId(nextProviderId);
-    setConfiguration(null);
-    setSecretValues({});
-    setClearedSecrets(new Set());
-    await onProviderIdChange?.(nextProviderId);
-  };
+  }, [providerId, setNotice]);
 
   const change = (field: string, value: string | number | boolean) => {
     setConfiguration((current) =>
@@ -144,28 +86,27 @@ function TtsConfigurationEditor({
   };
 
   const persist = async () => {
-    if (!configuration || !registration) throw new Error("TTS 配置尚未加载");
+    if (!configuration) throw new Error("TTS 配置尚未加载");
     const updated = await updateTtsConfiguration(
-      registration.provider_id,
+      providerId,
       editableConfiguration(
         configuration,
-        registration.ui_schema.fields,
-        registration.credential,
-        secretValues,
-        clearedSecrets,
+        registration,
+        secret.trim(),
+        clearSecret,
       ),
     );
-    if (!mounted.current || currentProvider.current !== updated.provider_id)
-      return updated;
+    if (!mounted.current) return;
+    if (updated.provider_id !== providerId)
+      throw new Error("返回的配置与所选语音不符。");
     setConfiguration(updated);
-    setSecretValues({});
-    setClearedSecrets(new Set());
+    setSecret("");
+    setClearSecret(false);
     await onSaved();
-    return updated;
   };
 
   const save = async () => {
-    if (!configuration || !registration || busy) return;
+    if (!configuration || busy) return;
     await run(
       "save",
       persist,
@@ -173,19 +114,18 @@ function TtsConfigurationEditor({
         success: `${registration.display_name}配置已保存。`,
         error: "保存失败",
       },
-      () => mounted.current && currentProvider.current === providerId,
+      () => mounted.current,
     );
   };
 
   const test = async () => {
-    if (!configuration || !registration || busy) return;
+    if (!configuration || busy) return;
     await run(
       "test",
       async () => {
-        const updated = await persist();
-        if (!mounted.current || currentProvider.current !== updated.provider_id)
-          throw new Error("配置目标已切换，请重新测试。");
-        return testTtsConfiguration(updated.provider_id);
+        await persist();
+        if (!mounted.current) throw new Error("配置目标已切换，请重新测试。");
+        return testTtsConfiguration(providerId);
       },
       {
         pending: "正在保存配置并生成一小段测试语音…",
@@ -195,36 +135,35 @@ function TtsConfigurationEditor({
             : `测试结果：${result.status}`,
         error: "连接测试失败",
       },
-      () => mounted.current && currentProvider.current === providerId,
+      () => mounted.current,
     );
   };
 
-  const preferredRegistration = registrations.find(
-    (item) => item.provider_id === preferredProviderId,
-  );
-  const availableRegistrations = preferredRegistration
-    ? registrations.filter((item) =>
-        preferredRegistration.presentation?.group_id
-          ? item.presentation?.group_id ===
-            preferredRegistration.presentation.group_id
-          : item.provider_id === preferredRegistration.provider_id,
-      )
-    : registrations;
-  if (preferredProviderId !== undefined && !preferredRegistration) return null;
+  const groupId = registration.presentation.group_id;
+  const availableRegistrations = groupId
+    ? registrations.filter((item) => item.presentation.group_id === groupId)
+    : [registration];
+  const secretField =
+    credential && configuration?.[credential.configured_field] === true
+      ? fields.find(
+          (field) =>
+            field.key === credential.field_key && field.control === "secret",
+        )
+      : undefined;
+  const advanced = advancedFields(fields);
 
   return (
     <section className="tts-configuration-panel" aria-label="TTS Provider 设置">
       <header>
         <div>
           <h2>
-            {registration?.presentation?.group_display_name ??
-              registration?.display_name ??
-              "语音服务"}
+            {registration.presentation.group_display_name ??
+              registration.display_name}
             设置
           </h2>
           <p>
-            {registration?.display_name ?? "正在读取配置注册表"}
-            {registration?.configuration_schema.description
+            {registration.display_name}
+            {registration.configuration_schema.description
               ? `：${registration.configuration_schema.description}`
               : ""}
           </p>
@@ -235,9 +174,9 @@ function TtsConfigurationEditor({
             <select
               aria-label="TTS 配置入口"
               value={providerId}
-              disabled={Boolean(busy) || !registrations.length}
+              disabled={Boolean(busy)}
               onChange={(event) =>
-                void selectProvider(event.currentTarget.value)
+                onProviderIdChange(event.currentTarget.value)
               }
             >
               {availableRegistrations.map((item) => (
@@ -248,7 +187,7 @@ function TtsConfigurationEditor({
             </select>
           </label>
           {configuration &&
-          registration?.ui_schema.fields.some(
+          fields.some(
             (field) => field.key === "enabled" && field.control === "toggle",
           ) ? (
             <SettingsToggle
@@ -262,30 +201,19 @@ function TtsConfigurationEditor({
         </div>
       </header>
 
-      {configuration && registration ? (
+      {configuration ? (
         <fieldset className="tts-configuration-fields" disabled={Boolean(busy)}>
-          {regularFields(
-            registration.ui_schema.fields,
-            registration.credential,
-          ).map((field) =>
-            field.control === "secret" && registration.credential ? (
+          {regularFields(fields, credential).map((field) =>
+            field.control === "secret" && credential ? (
               <SettingsSecretField
                 key={field.key}
                 label={field.label}
                 ariaLabel={field.label}
-                configured={
-                  configuration[registration.credential.configured_field] ===
-                  true
-                }
-                value={secretValues[field.key] ?? ""}
+                configured={configuration[credential.configured_field] === true}
+                value={secret}
                 disabled={Boolean(busy)}
                 help={field.help_text}
-                onChange={(value) =>
-                  setSecretValues((current) => ({
-                    ...current,
-                    [field.key]: value,
-                  }))
-                }
+                onChange={setSecret}
               />
             ) : (
               <ConfigurationField
@@ -296,11 +224,11 @@ function TtsConfigurationEditor({
               />
             ),
           )}
-          {advancedFields(registration.ui_schema.fields).length ? (
+          {advanced.length ? (
             <details className="tts-configuration-wide-field">
               <summary>高级设置</summary>
               <div className="tts-configuration-fields">
-                {advancedFields(registration.ui_schema.fields).map((field) => (
+                {advanced.map((field) => (
                   <ConfigurationField
                     key={field.key}
                     field={field}
@@ -318,37 +246,17 @@ function TtsConfigurationEditor({
         </p>
       )}
 
-      {configuration && registration
-        ? credentialField(registration)
-            .filter(
-              () =>
-                registration.credential !== null &&
-                configuration[registration.credential.configured_field] ===
-                  true,
-            )
-            .map((field) => (
-              <label
-                className="tts-configuration-clear-key"
-                key={`clear-${field.key}`}
-              >
-                <input
-                  type="checkbox"
-                  disabled={Boolean(busy)}
-                  checked={clearedSecrets.has(field.key)}
-                  onChange={(event) => {
-                    const checked = event.currentTarget.checked;
-                    setClearedSecrets((current) => {
-                      const next = new Set(current);
-                      if (checked) next.add(field.key);
-                      else next.delete(field.key);
-                      return next;
-                    });
-                  }}
-                />
-                移除此 Provider 单独保存的 {field.label}
-              </label>
-            ))
-        : null}
+      {secretField && (
+        <label className="tts-configuration-clear-key">
+          <input
+            type="checkbox"
+            disabled={Boolean(busy)}
+            checked={clearSecret}
+            onChange={(event) => setClearSecret(event.currentTarget.checked)}
+          />
+          移除此 Provider 单独保存的 {secretField.label}
+        </label>
+      )}
 
       <footer data-settings-target="test-voice" tabIndex={-1}>
         <span role={notice ? "status" : undefined} data-tone={notice?.tone}>
@@ -486,11 +394,14 @@ function advancedFields(fields: TtsConfigurationUiField[]) {
 
 function editableConfiguration(
   configuration: TtsConfigurationSnapshot,
-  fields: TtsConfigurationUiField[],
-  credential: TtsConfigurationCredential | null,
-  secretValues: Record<string, string>,
-  clearedSecrets: ReadonlySet<string>,
+  registration: TtsConfigurationRegistration,
+  secret: string,
+  clearSecret: boolean,
 ): Record<string, unknown> {
+  const {
+    credential,
+    ui_schema: { fields },
+  } = registration;
   const payload = Object.fromEntries(
     fields
       .filter(
@@ -502,25 +413,10 @@ function editableConfiguration(
       .map((field) => [field.key, configuration[field.key]]),
   );
   if (credential) {
-    const secret = secretValues[credential.field_key]?.trim();
     if (secret) payload[credential.field_key] = secret;
-    if (clearedSecrets.has(credential.field_key)) {
-      payload[credential.clear_field] = true;
-    }
+    if (clearSecret) payload[credential.clear_field] = true;
   }
   return payload;
-}
-
-function credentialField(
-  registration: TtsConfigurationRegistration,
-): TtsConfigurationUiField[] {
-  const credential = registration.credential;
-  if (!credential) return [];
-  const field = registration.ui_schema.fields.find(
-    (candidate) =>
-      candidate.key === credential.field_key && candidate.control === "secret",
-  );
-  return field ? [field] : [];
 }
 
 function scalarText(value: unknown): string {

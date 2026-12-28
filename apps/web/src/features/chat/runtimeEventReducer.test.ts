@@ -7,6 +7,35 @@ import {
 } from "./runtimeEventReducer";
 
 describe("runtimeEventReducer", () => {
+  it.each([
+    ["stt_worker_error", "realtime.stt", "Transcription failed", "idle"],
+    [
+      "tts_worker_error",
+      "realtime.tts",
+      "语音转写提示播放失败",
+      "transcribing",
+    ],
+  ])(
+    "classifies %s independently of translated text",
+    (code, component, message, activity) => {
+      const view = runtimeEventReducer(
+        { ...initialRuntimeViewState, voiceActivity: "transcribing" },
+        {
+          type: "runtime_event",
+          event: {
+            event_type: "system.error_raised",
+            event_id: "error",
+            source: "runtime",
+            occurred_at: "2026-01-01T00:00:00Z",
+            payload: { error: { code, component, message, retryable: true } },
+          },
+        },
+      );
+      expect(view.voiceActivity).toBe(activity);
+      expect(view.error).toBe(message);
+    },
+  );
+
   it("projects streamed text only into its matching generation", () => {
     const state = {
       ...initialRuntimeViewState,

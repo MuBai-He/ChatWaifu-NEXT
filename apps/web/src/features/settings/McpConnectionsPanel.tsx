@@ -1,8 +1,5 @@
-import { useState } from "react";
-
 import { ProductIcon } from "../../components/ProductIcon";
-import { SettingsDialog } from "./SettingsDialog";
-import { SettingsStatus } from "../settings/SettingsFields";
+import { SettingsStatus } from "./SettingsFields";
 import {
   McpCapabilitiesBrowser,
   McpConnectionEditor,
@@ -14,30 +11,18 @@ import "./mcp-connections.css";
 import "./settings-extensions.css";
 
 interface Props {
-  sessionId?: string | null;
-  presentation?: "embedded" | "dialog";
-  active?: boolean;
+  sessionId: string | null;
+  active: boolean;
 }
+
 export function McpConnectionsPanel(props: Props) {
   return <McpPanel key={props.sessionId} {...props} />;
 }
-function McpPanel({
-  sessionId = null,
-  presentation = "dialog",
-  active = true,
-}: Props) {
-  const [open, setOpen] = useState(false);
-  const [opener, setOpener] = useState<HTMLElement | null>(null);
-  const controller = useMcpConnectionsController(
-    active && (presentation === "embedded" || open),
-    sessionId,
-  );
-  const close = () => {
-    controller.clearSensitiveState();
-    setOpen(false);
-  };
 
-  const content = (
+function McpPanel({ sessionId, active }: Props) {
+  const controller = useMcpConnectionsController(active, sessionId);
+
+  return (
     <section className="extensions-mcp" aria-label="MCP 服务管理">
       <SettingsStatus
         notice={controller.notice}
@@ -132,32 +117,5 @@ function McpPanel({
         </div>
       </div>
     </section>
-  );
-  if (presentation === "embedded") return content;
-  return (
-    <>
-      <button
-        type="button"
-        onClick={(event) => {
-          setOpener(event.currentTarget);
-          setOpen(true);
-        }}
-      >
-        <ProductIcon name="plugin" />
-        MCP 连接
-      </button>
-      {open ? (
-        <SettingsDialog
-          title="MCP 连接"
-          description="管理本地 stdio 与远程 MCP 服务，查看连接状态和服务提供的能力。"
-          label="MCP 连接管理"
-          closeLabel="关闭 MCP 连接管理"
-          returnFocusTo={opener}
-          onClose={close}
-        >
-          {content}
-        </SettingsDialog>
-      ) : null}
-    </>
   );
 }
