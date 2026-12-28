@@ -22,6 +22,16 @@ def playback_state(body: JsonObject) -> JsonObject:
     return state if isinstance(state, dict) else {}
 
 
+def _inactive_reply(state: JsonObject) -> str | None:
+    phase = state.get("phase")
+    if not state or phase in ("idle", "ended"):
+        return "现在没有在放歌。"
+    session = state.get("sessionId")
+    if phase not in ("playing", "paused") or not isinstance(session, str) or not session.strip():
+        return "暂时无法确认播放器状态，请稍后再试。"
+    return None
+
+
 def music_request(text: str) -> JsonObject | None:
     speech = text.strip().rstrip("。？！.!?").strip()
     speech = re.sub(r"^(?:你好)?宁宁[，,、\s]*", "", speech)
@@ -97,11 +107,16 @@ class RkMusic:
                 if request["action"] not in {"status", "list", "clock"}:
                     first = await client.post(endpoint, headers=headers, json={"action": "status"})
                     first.raise_for_status()
-                    state = playback_state(_DEVICE_REPLY.validate_json(first.content))
-                    if state:
-                        request["sessionId"] = state.get("sessionId")
-                    if music_request(await self._read_turn(context) or "") is None:
+                    status = _DEVICE_REPLY.validate_json(first.content)
+                    if status.get("status") != "ok" or "current" not in status:
+                        return {"reply": "暂时无法确认播放器状态，请稍后再试。"}
+                    if music_request(await self._read_turn(context) or "") != request:
                         raise SkillExecutionError("stale_music_turn", "这轮音乐指令已经结束")
+                    if status["current"] is not None or request["action"] != "play_local":
+                        state = playback_state(status)
+                        if reply := _inactive_reply(state):
+                            return {"reply": reply}
+                        request["sessionId"] = state["sessionId"]
                 result = await client.post(endpoint, headers=headers, json=request)
                 if result.status_code not in {200, 409, 502}:
                     result.raise_for_status()
@@ -131,9 +146,9 @@ class RkMusic:
                 "reply": "本地曲库有 " + "、".join(tracks) if tracks else "本地曲库还没有歌曲。"
             }
         state = playback_state(body)
+        if reply := _inactive_reply(state):
+            return {"reply": reply}
         track = state.get("track")
         title = str(track.get("title") or "这首歌")[:128] if isinstance(track, dict) else "这首歌"
-        if not state:
-            return {"reply": "现在没有在放歌。"}
         verb = "已暂停" if state.get("phase") == "paused" else "正在播放"
         return {"reply": f"{verb}《{title}》。"}

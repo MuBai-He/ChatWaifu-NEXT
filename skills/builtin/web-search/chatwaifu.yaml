@@ -4,7 +4,7 @@
   "definition":
     {
       "skill_id": "web.search",
-      "version": "1.3.6",
+      "version": "1.3.7",
       "name": "Public Source Search 公开来源搜索",
       "description": "Search public source URLs to verify information, regulations, technical specifications, protocol or algorithm behavior, and API documentation. 搜索公开来源，核查最新资料、法规、技术规范、协议、算法机制与 API 文档；搜索片段须用 web.read 读取原文后核实。",
       "capabilities":

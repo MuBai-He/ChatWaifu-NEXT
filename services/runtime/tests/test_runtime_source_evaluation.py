@@ -325,7 +325,10 @@ async def test_searxng_query_receipts_pass_real_skill_output_validation(
         assert outcome.reply == "实际读取的完整资料。"
         runs = outcome.trace["tool_runs"]
         assert [r["state"] for r in runs] == ["succeeded", "succeeded"]
-        assert runs[0]["skill_version"] == "1.3.6"
+        search = next(
+            skill for skill in container.runtime_skills.list() if skill.skill_id == "web.search"
+        )
+        assert runs[0]["skill_version"] == search.version
         data = runs[0]["result"]["data"]
         assert [q["query"] for q in data["provider_queries"]] == ["国内航班充电宝规定"]
         assert [q.get("error_code") for q in data["provider_queries"]] == [None]

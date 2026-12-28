@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections.abc import Callable
 from typing import cast
 
@@ -479,10 +480,14 @@ async def test_jina_sogou_format_change_with_scope_falls_back_without_masking_ot
 
     assert queries == ["official site:docs.example", "official"]
     assert result["total_matched"] == 1
+    assert result["provider_queries"] == [
+        {"query": queries[0], "error_code": "web_provider_format_changed"},
+        {"query": queries[1], "body_sha256": hashlib.sha256(b"canonical").hexdigest()},
+    ]
 
 
 @pytest.mark.asyncio
-async def test_jina_sogou_complements_power_bank_threshold_evidence(
+async def test_jina_sogou_refinements_are_distinct_scoped_calls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     queries: list[str] = []
@@ -495,107 +500,38 @@ async def test_jina_sogou_complements_power_bank_threshold_evidence(
             queries.append(query)
             assert kwargs == {"dns_resolver": "cloudflare"}
             source = (
-                ProviderSearchResult(
-                    "https://docs.example/2025-safety",
-                    "2025 3C 召回通知",
-                    "禁止无 3C 或召回型号",
-                )
-                if len(queries) < 4
-                else ProviderSearchResult(
-                    "https://docs.example/2015-threshold",
-                    "2015 额定能量公告",
-                    "100Wh、160Wh 和数量规则",
-                )
+                ProviderSearchResult("https://docs.example/2015-threshold", "公告", "100Wh、160Wh")
+                if "100Wh" in query
+                else ProviderSearchResult("https://docs.example/2025-safety", "3C", "召回通知")
             )
             return ProviderSearchResponse(
                 provider="jina_sogou",
                 endpoint="https://r.jina.ai",
                 retrieved_at="2026-10-03T00:00:00+00:00",
-                body=b"provider response",
+                body=query.encode(),
                 results=(source,),
             )
 
     monkeypatch.setattr(public_web_search, "JinaSogouSearchClient", FakeJinaSogou)
-    result = await PublicWebSearch(
+    search = PublicWebSearch(
         PublicWebReader(), provider_config=PublicWebConfig(search_provider="jina_sogou")
-    ).search(
-        {
-            "query": "民航局 充电宝 额定能量",
-            "domains": ["docs.example"],
-            "dns_resolver": "cloudflare",
-        }
     )
-
-    assert queries == [
-        "民航局 充电宝 额定能量 site:docs.example",
-        "民航局 充电宝 3C 召回",
-        "民航局 充电宝 额定能量",
-        "民航局 充电宝 额定能量 规定",
-    ]
-    rows = cast(list[dict[str, object]], result["results"])
-    assert [row["url"] for row in rows] == [
-        "https://docs.example/2025-safety",
-        "https://docs.example/2015-threshold",
-    ]
-
-
-@pytest.mark.asyncio
-async def test_jina_sogou_uses_numeric_power_bank_threshold_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    queries: list[str] = []
-
-    class FakeJinaSogou:
-        def __init__(self, _: PublicWebConfig) -> None:
-            pass
-
-        async def search(self, query: str, _: int, **kwargs: object) -> ProviderSearchResponse:
-            queries.append(query)
-            assert kwargs == {"dns_resolver": "cloudflare"}
-            source = (
-                ProviderSearchResult(
-                    "https://docs.example/2025-safety",
-                    "2025 3C 召回通知",
-                    "禁止无 3C 或召回型号",
-                )
-                if len(queries) < 5
-                else ProviderSearchResult(
-                    "https://docs.example/2015-threshold",
-                    "2015 额定能量公告",
-                    "100Wh、160Wh 和数量规则",
-                )
-            )
-            return ProviderSearchResponse(
-                provider="jina_sogou",
-                endpoint="https://r.jina.ai",
-                retrieved_at="2026-10-03T00:00:00+00:00",
-                body=b"provider response",
-                results=(source,),
-            )
-
-    monkeypatch.setattr(public_web_search, "JinaSogouSearchClient", FakeJinaSogou)
-    result = await PublicWebSearch(
-        PublicWebReader(), provider_config=PublicWebConfig(search_provider="jina_sogou")
-    ).search(
-        {
-            "query": "民航局 充电宝 额定能量",
-            "domains": ["docs.example"],
-            "dns_resolver": "cloudflare",
-        }
-    )
-
-    assert queries == [
-        "民航局 充电宝 额定能量 site:docs.example",
-        "民航局 充电宝 3C 召回",
-        "民航局 充电宝 额定能量",
-        "民航局 充电宝 额定能量 规定",
-        "民航局 充电宝 100Wh 160Wh 托运 数量",
-    ]
-    rows = cast(list[dict[str, object]], result["results"])
-    assert [row["url"] for row in rows] == [
-        "https://docs.example/2025-safety",
-        "https://docs.example/2015-threshold",
-    ]
+    for query, slug in [
+        ("民航局 充电宝 额定能量", "2025-safety"),
+        ("民航局 充电宝 100Wh 160Wh 托运 数量", "2015-threshold"),
+    ]:
+        result = await search.search(
+            {"query": query, "domains": ["docs.example"], "dns_resolver": "cloudflare"}
+        )
+        scoped = query + " site:docs.example"
+        assert queries == [scoped]
+        queries.clear()
+        digest = hashlib.sha256(scoped.encode()).hexdigest()
+        assert result["provider_queries"] == [{"query": scoped, "body_sha256": digest}]
+        assert result["body_sha256"] == digest
+        assert [row["url"] for row in cast(list[dict[str, object]], result["results"])] == [
+            f"https://docs.example/{slug}"
+        ]
 
 
 @pytest.mark.asyncio

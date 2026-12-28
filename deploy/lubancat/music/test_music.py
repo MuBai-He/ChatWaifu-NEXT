@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 from bridge import KodiOutput, Music, read_airplay, udp_packets
+from control import Controls, Refused
 from metadata import MediaResources, parse_lyrics
 from receivers import DLNA, AirPlay
 
@@ -437,6 +438,34 @@ class MusicTests(unittest.TestCase):
         music.update(source.snapshot())
         self.assertEqual(music.current()["state"]["phase"], "unavailable")
         output.open.assert_called_once_with("airplay")
+        controls = Controls(music, None, Mock())
+        with patch("control.airplay_command") as send:
+            for session_id in (None, "", source.session):
+                with self.assertRaises(Refused):
+                    controls.operate({"action": "pause", "sessionId": session_id})
+            with self.assertRaises(Refused):
+                controls.operate({"action": "play_local", "switch": True})
+            send.assert_not_called()
+
+    def test_remote_control_checks_the_session_and_waits_for_the_matching_state(self):
+        music = Music()
+        source = AirPlay()
+        source.start()
+        source.phase = "playing"
+        music.update(source.snapshot())
+        controls = Controls(music, None, None)
+
+        def pause(action):
+            self.assertEqual(action, "pause")
+            source.pause()
+            music.update(source.snapshot())
+
+        with patch("control.airplay_command", side_effect=pause) as send:
+            with self.assertRaises(Refused):
+                controls.operate({"action": "pause", "sessionId": "stale"})
+            result = controls.operate({"action": "pause", "sessionId": source.session})
+            self.assertEqual(result["current"]["state"]["phase"], "paused")
+            send.assert_called_once_with("pause")
 
     def test_kodi_is_paused_before_open_and_never_resumed(self):
         output = KodiOutput(9090, "physical", {"airplay": "air"}, "kodi")

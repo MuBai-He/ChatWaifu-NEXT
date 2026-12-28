@@ -1,6 +1,6 @@
 ---
 id: web.search
-version: 1.3.6
+version: 1.3.7
 name: Public Source Search
 ---
 
@@ -47,11 +47,14 @@ Do not bypass provider challenges or modify system networking.
 The Runtime preserves the query's wording, language and search operators, exposing
 it as `effective_query` alongside `query`. It does not append generic update terms;
 refine the query explicitly when the returned sources do not cover the question.
-Requested domain filters remain explicit; SearXNG adds no implicit supplement.
+Jina Sogou may retry the same query once without the site operator if the scoped
+response cannot be parsed or yields no usable links. Returned hosts must still
+match the requested domains. Each attempt in `provider_queries` carries its own
+digest or format error. All returned links come from the final successful attempt.
+Search for missing topics in separate calls within the remaining budget.
 Providers other than SearXNG may use explicit result dates: newer dated candidates are
 ranked first as a discovery hint; this does not verify the source or establish its
 effective scope.
-
 
 For technical specifications, protocol/algorithm requirements and API contracts,
 prefer the original specification, research paper or owning project's official

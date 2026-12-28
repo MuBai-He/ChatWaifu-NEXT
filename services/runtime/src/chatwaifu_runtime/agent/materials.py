@@ -4,7 +4,20 @@ import asyncio
 import json
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
+
+# Explicit worker outcomes. Other nonzero exits include import/startup failures.
+_INVALID_INPUT = 65
+_LIMIT_EXCEEDED = 66
+
+
+class MaterialLimitExceeded(ValueError):
+    pass
+
+
+class MaterialReaderUnavailable(RuntimeError):
+    pass
 
 
 async def extract_material(name: str, content: bytes) -> str:
@@ -25,12 +38,19 @@ async def extract_material(name: str, content: bytes) -> str:
         try:
             async with asyncio.timeout(25):
                 output, _ = await process.communicate()
-            if process.returncode or len(output) > 400_000:
-                raise ValueError("material extraction failed or exceeded output limit")
-            value = json.loads(output)
-            if not isinstance(value, str):
-                raise ValueError("invalid material extraction result")
-            return value
+            if process.returncode == _INVALID_INPUT:
+                raise ValueError("invalid material")
+            if process.returncode == _LIMIT_EXCEEDED or len(output) > 400_000:
+                raise MaterialLimitExceeded("material exceeds extraction limits")
+            if process.returncode:
+                raise MaterialReaderUnavailable("material reader exited unexpectedly")
+            try:
+                value = json.loads(output)
+                if not isinstance(value, str):
+                    raise MaterialReaderUnavailable("invalid material reader response")
+                return value
+            except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                raise MaterialReaderUnavailable("invalid material reader response") from error
         except BaseException:
             if process.returncode is None:
                 process.kill()
@@ -65,18 +85,32 @@ def extract(path: Path) -> str:
                 for n in names
             )
     elif path.suffix == ".pdf":
-        from pypdf import PdfReader
-
-        reader = PdfReader(path)
-        if len(reader.pages) > 200:
-            raise ValueError("PDF exceeded page bound")
-        text = "\n".join(p.extract_text() for p in reader.pages)
+        text = "\n".join(pdf_pages(path))
     else:
         text = path.read_text(encoding="utf-8")
     return text[:96000]
 
 
+def pdf_pages(path: Path) -> Iterator[str]:
+    from pypdf import PdfReader
+    from pypdf.errors import PyPdfError
+
+    try:
+        reader = PdfReader(path)
+        if len(reader.pages) > 200:
+            raise MaterialLimitExceeded("PDF exceeded page bound")
+        for page in reader.pages:
+            yield page.extract_text()
+    except PyPdfError as error:
+        raise ValueError("unreadable PDF") from error
+
+
 if __name__ == "__main__":
-    sys.stdout.buffer.write(
-        (json.dumps(extract(Path(sys.argv[1])), ensure_ascii=False) + "\n").encode("utf-8")
-    )
+    path = Path(sys.argv[1])
+    try:
+        value = extract(path)
+    except MaterialLimitExceeded:
+        raise SystemExit(_LIMIT_EXCEEDED) from None
+    except ValueError:
+        raise SystemExit(_INVALID_INPUT) from None
+    sys.stdout.buffer.write((json.dumps(value, ensure_ascii=False) + "\n").encode("utf-8"))
