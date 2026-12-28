@@ -199,6 +199,49 @@ test("index retry reports the actual batch and respects a local-only refresh", a
   await expect(panel.getByRole("button", { name: /重试/ })).toHaveCount(0);
 });
 
+test("mixed evidence shows its span and privacy boundary without editing the record", async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 393, height: 852 });
+  await fixture(page);
+  const memory = {
+    ...item,
+    record_id: "memo:fixture",
+    kind: "memory",
+    title: "青禾项目资料",
+    state: "active",
+    source_summary: {
+      authors: "mixed",
+      count: 2,
+      earliest: 1791800000000,
+      latest: 1791886400000,
+      cross_room: true,
+      restricted: true,
+      needs_review: true,
+    },
+    source_refs: [
+      ...item.source_refs,
+      { record_id: "source:other", revision: 1 },
+    ],
+  };
+  await page.route("**/v1/knowledge/records?**", (route) =>
+    route.fulfill({ json: { items: [memory], next_cursor: null } }),
+  );
+  await page.getByRole("button", { name: "记忆与事项", exact: true }).click();
+  await page.getByRole("button", { name: memory.title, exact: true }).click();
+  const drawer = page.getByRole("dialog");
+  await expect(drawer).toContainText("包含本人和他人的发言 · 2 条出处");
+  await expect(drawer).toContainText("跨会话");
+  await expect(drawer).toContainText("仅供本地核对");
+  await expect(drawer).toContainText(" 至 ");
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBe(true);
+  await page.screenshot({ path: info.outputPath("source-summary.png") });
+});
+
 test("web edit sends the original revision and typed record, then shows phone synchronization state", async ({
   page,
 }) => {

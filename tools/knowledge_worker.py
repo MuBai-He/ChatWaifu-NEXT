@@ -78,7 +78,7 @@ async def run(
             settings.knowledge.neo4j_user,
             settings.knowledge.neo4j_password.get_secret_value(),
             models,
-            source_allowed=sources.eligible,
+            source_allowed=sources.may_disclose,
         )
         stack.push_async_callback(index.close)
         current = asyncio.current_task()

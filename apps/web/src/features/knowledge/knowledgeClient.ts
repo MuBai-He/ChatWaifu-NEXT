@@ -41,6 +41,17 @@ export type KnowledgeGraph = z.infer<typeof graphSchema>;
 export type KnowledgeNode = z.infer<typeof nodeSchema>;
 export type KnowledgeEdge = z.infer<typeof edgeSchema>;
 export const recordSchema = z.object({
+  source_summary: z
+    .object({
+      authors: z.enum(["owner", "others", "mixed", "unknown"]),
+      count: z.number().int().nonnegative(),
+      earliest: z.number().nullable(),
+      latest: z.number().nullable(),
+      cross_room: z.boolean(),
+      restricted: z.boolean(),
+      needs_review: z.boolean(),
+    })
+    .optional(),
   sync: z
     .object({
       applied_devices: z.number(),
@@ -202,7 +213,13 @@ export class KnowledgeClient {
   ) {
     const revision = record.revision;
     const draft = recordSchema
-      .omit({ revision: true, deleted: true, updated_at: true, sync: true })
+      .omit({
+        revision: true,
+        deleted: true,
+        updated_at: true,
+        sync: true,
+        source_summary: true,
+      })
       .parse(record);
     return this.request("/commands", receiptSchema, {
       session_id: this.session,

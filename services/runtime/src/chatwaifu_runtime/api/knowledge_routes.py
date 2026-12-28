@@ -17,6 +17,7 @@ from chatwaifu_runtime.knowledge.contracts import (
     MergeRequest,
     PushRequest,
     QueryRequest,
+    Record,
     RelationCorrection,
     ReviewRequest,
 )
@@ -218,6 +219,15 @@ async def graph(
         raise HTTPException(409, str(e)) from None
 
 
+async def _record_view(app: KnowledgeService, owner: str, item: Record) -> JsonObject:
+    view: JsonObject = item.model_dump(mode="json")
+    view["sync"] = await app.repository.record_ack(owner, item.record_id, item.revision)
+    if item.kind == "memory":
+        summary = await app.repository.source_summary(owner, item)
+        view["source_summary"] = summary.model_dump(mode="json")
+    return view
+
+
 @router.get("/records")
 async def records(
     request: Request,
@@ -240,13 +250,7 @@ async def records(
             items = await app.repository.records(owner, query=q, kind=kind, limit=limit)
             next_cursor, epoch = None, await app.repository.epoch(owner)
         return {
-            "items": [
-                {
-                    **r.model_dump(mode="json"),
-                    "sync": await app.repository.record_ack(owner, r.record_id, r.revision),
-                }
-                for r in items
-            ],
+            "items": [await _record_view(app, owner, r) for r in items],
             "next_cursor": next_cursor,
             "policy_epoch": epoch,
         }
@@ -284,10 +288,7 @@ async def record(
             )
         ):
             raise HTTPException(403, "source_excluded")
-        return {
-            **item.model_dump(mode="json"),
-            "sync": await app.repository.record_ack(owner, item.record_id, item.revision),
-        }
+        return await _record_view(app, owner, item)
     except KnowledgeAccessError:
         raise HTTPException(403, "private_owner_required") from None
 

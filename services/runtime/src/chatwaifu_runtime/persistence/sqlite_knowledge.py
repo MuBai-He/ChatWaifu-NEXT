@@ -23,6 +23,7 @@ from chatwaifu_runtime.knowledge.contracts import (
     Record,
     RecordDraft,
 )
+from chatwaifu_runtime.knowledge.disclosure import SourceSummary, summarize_sources
 from chatwaifu_runtime.knowledge.errors import KnowledgeAccessError, KnowledgeConflict
 from chatwaifu_runtime.persistence.database import Database
 from chatwaifu_runtime.persistence.harness_reminders import accept_download_in, native_receipt_in
@@ -1194,13 +1195,45 @@ class SQLiteKnowledgeRepository:
             )
         return Record.model_validate_json(str(row[0])) if row else None
 
+    async def source_summary(self, owner: str, record: Record) -> SourceSummary:
+        async with self.db.transaction() as c:
+            return await self.source_summary_in(c, owner, record)
+
+    @staticmethod
+    async def source_summary_in(
+        c: aiosqlite.Connection, owner: str, record: Record
+    ) -> SourceSummary:
+        if not record.source_refs:
+            return summarize_sources(record, [])
+        # Keep the at-most-30 references on the outer side. Reversing the
+        # join scans every message in the archive once per displayed summary.
+        rows = await c.execute_fetchall(
+            """SELECT r.payload FROM json_each(?) AS e
+            CROSS JOIN knowledge_records r ON r.owner=?
+                AND r.record_id=json_extract(e.value,'$.record_id')
+                AND r.revision=json_extract(e.value,'$.revision')
+            LEFT JOIN knowledge_policies p ON p.owner=r.owner AND p.room_id=r.room_id
+            WHERE r.kind='source' AND r.deleted=0 AND coalesce(p.excluded,0)=0""",
+            (encode([ref.model_dump() for ref in record.source_refs]), owner),
+        )
+        return summarize_sources(record, [Record.model_validate_json(row[0]) for row in rows])
+
+    async def may_disclose(self, owner: str, citation: Citation) -> bool:
+        async with self.db.transaction() as c:
+            return await self.eligible_in(c, owner, citation, for_model=True)
+
     async def eligible(self, owner: str, citation: Citation, *, historical: bool = False) -> bool:
         async with self.db.transaction() as c:
             return await self.eligible_in(c, owner, citation, historical=historical)
 
     @staticmethod
     async def eligible_in(
-        c: aiosqlite.Connection, owner: str, citation: Citation, *, historical: bool = False
+        c: aiosqlite.Connection,
+        owner: str,
+        citation: Citation,
+        *,
+        historical: bool = False,
+        for_model: bool = False,
     ) -> bool:
         row = await one(
             c,
@@ -1222,6 +1255,9 @@ class SQLiteKnowledgeRepository:
         if not version:
             return False
         item = Record.model_validate_json(str(version[0]))
+        if for_model:
+            summary = await SQLiteKnowledgeRepository.source_summary_in(c, owner, item)
+            return not item.deleted and not summary.restricted
         for ref in item.source_refs:
             source = await one(
                 c,

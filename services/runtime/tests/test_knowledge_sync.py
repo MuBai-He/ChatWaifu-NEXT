@@ -200,6 +200,53 @@ def test_sensitive_archive_stays_readable_without_tool_summary_or_graph_export(
         "SELECT state,attempts FROM knowledge_jobs WHERE record_id='source:protected'",
     )
     assert state is not None and tuple(state) == ("held", 0)
+    # A neutral title does not declassify a summary of a protected source.
+    assert (
+        push(
+            mutation(
+                "source:other",
+                text="下周再讨论",
+                sent_by_owner=True,
+                room_id="room:two",
+                occurred_at=1791800000000 + 86400000,
+            )
+        ).status_code
+        == 200
+    )
+    assert (
+        push(
+            mutation(
+                "memo:mixed",
+                kind="memory",
+                title="屋顶规划",
+                text="提议维修",
+                confirmed=True,
+                source_refs=[
+                    {"record_id": key, "revision": 1}
+                    for key in ("source:protected", "source:other")
+                ],
+            )
+        ).status_code
+        == 200
+    )
+    info = c.get("/v1/knowledge/records/memo:mixed", params={"session_id": session}).json()
+    assert info["source_summary"] == {
+        "authors": "mixed",
+        "count": 2,
+        "cross_room": True,
+        "restricted": True,
+        "earliest": 1791800000000,
+        "latest": 1791886400000,
+        "needs_review": True,
+    }
+    packet = c.portal.call(
+        runtime.memory.retrieve_context, UUID(session), uuid4(), "default", "屋顶规划"
+    )
+    assert not packet.knowledge_evidence
+    with pytest.raises(SkillExecutionError, match="本地"):
+        query_params: JsonObject = {"reference": "memo:mixed", "revision": 1}
+        c.portal.call(skill.__call__, session, query_params)
+    assert not calls
 
 
 def test_local_only_fences_saved_background_routes(

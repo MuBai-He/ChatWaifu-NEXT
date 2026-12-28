@@ -42,6 +42,39 @@ const recordsPage = z.object({
   policy_epoch: z.number().optional(),
 });
 const recordKinds = ["memory", "reference", "todo", "event"];
+const authors = {
+  owner: "来自本人发言",
+  others: "来自他人发言",
+  mixed: "包含本人和他人的发言",
+  unknown: "发言者待核对",
+};
+
+function SourceDetails({
+  summary,
+}: {
+  summary: NonNullable<KnowledgeRecord["source_summary"]>;
+}) {
+  return (
+    <div className="km-notice">
+      <strong>
+        {authors[summary.authors]} · {summary.count} 条出处
+      </strong>
+      {summary.cross_room && " · 跨会话"}
+      {summary.earliest !== null && (
+        <div>
+          {stamp(summary.earliest)}
+          {summary.latest !== null &&
+            summary.latest !== summary.earliest &&
+            ` 至 ${stamp(summary.latest)}`}
+        </div>
+      )}
+      {summary.needs_review && (
+        <div>请核对原话中的人物和时间，再判断是否适用于本人。</div>
+      )}
+      {summary.restricted && <div>资料或出处受限，仅供本地核对。</div>}
+    </div>
+  );
+}
 const stateLabels: Record<string, string> = {
   active: "有效",
   open: "待办",
@@ -1208,6 +1241,9 @@ export function KnowledgePage({
                   ),
               )}
               <h3>来源证据</h3>
+              {record.source_summary && (
+                <SourceDetails summary={record.source_summary} />
+              )}
               {sourceButtons(record.source_refs)}
               <small>
                 版本 {record.revision} · {stamp(record.updated_at)}

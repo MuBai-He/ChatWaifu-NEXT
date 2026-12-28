@@ -134,7 +134,10 @@ class SQLiteKnowledgeGraph:
                     )
                 if row["action"] == "index":
                     record = Record.model_validate_json(str(row["payload"]))
-                    if restricted(record):
+                    if restricted(record) or (
+                        record.source_refs
+                        and (await self.sources.source_summary_in(c, owner, record)).restricted
+                    ):
                         await c.execute(
                             "UPDATE knowledge_jobs SET state='held',error_code='sensitive_source' "
                             "WHERE job_id=?",

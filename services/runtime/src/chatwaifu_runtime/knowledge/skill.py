@@ -43,7 +43,9 @@ class KnowledgeSearchSkill:
                 )
                 if original is None or args.offset > len(original.text):
                     raise ValueError("evidence_not_available")
-                if restricted(original):
+                if restricted(original) or not await self.service.repository.may_disclose(
+                    owner, Citation(record_id=args.reference, revision=args.revision)
+                ):
                     raise SkillExecutionError(
                         "knowledge_restricted", "请在本地个人资料页核对原文。"
                     )

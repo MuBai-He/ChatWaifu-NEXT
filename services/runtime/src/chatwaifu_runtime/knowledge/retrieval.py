@@ -29,6 +29,7 @@ def pdf_location(record: Record) -> JsonObject:
 
 
 class EvidenceStore(Protocol):
+    async def may_disclose(self, owner: str, citation: Citation) -> bool: ...
     async def epoch(self, owner: str) -> int: ...
     async def records(
         self, owner: str, *, query: str = "", kind: str | None = None, limit: int = 100
@@ -157,6 +158,14 @@ class KnowledgeRetrieval:
         # synthesis model is a separate recipient, including graph labels.
         protected = private_query or any(restricted(selected[key]) for key in evidence)
         protected = protected or contains_sensitive_text(json.dumps(graph, ensure_ascii=False))
+        if not protected:
+            for key in evidence:
+                item = selected[key]
+                if item.source_refs and not await self.sources.may_disclose(
+                    owner, Citation(record_id=item.record_id, revision=item.revision)
+                ):
+                    protected = True
+                    break
         if protected:
             result["restricted"] = True
         # A proposed edge may be shown for review, never used to assert an answer.

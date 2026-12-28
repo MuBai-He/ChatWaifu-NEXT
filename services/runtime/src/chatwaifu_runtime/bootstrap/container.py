@@ -1499,7 +1499,7 @@ class RuntimeContainer:
             ):
                 continue
             record = await self.knowledge.repository.get(owner, identifier, revision)
-            if record is None or not await self.knowledge.repository.eligible(
+            if record is None or not await self.knowledge.repository.may_disclose(
                 owner, Citation(record_id=identifier, revision=revision)
             ):
                 continue
@@ -1550,7 +1550,7 @@ class RuntimeContainer:
         result: list[KnowledgeExcerpt] = []
         for record in rank_confirmed(query, rows):
             item = excerpt(record, budget)
-            if item is None or not await self.knowledge.repository.eligible(
+            if item is None or not await self.knowledge.repository.may_disclose(
                 owner, Citation(record_id=record.record_id, revision=record.revision)
             ):
                 continue
