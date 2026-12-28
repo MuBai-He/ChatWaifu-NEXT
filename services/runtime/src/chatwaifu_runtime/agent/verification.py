@@ -117,3 +117,11 @@ def _result_data(step: JsonObject) -> JsonObject:
     result = snapshot.get("result") if isinstance(snapshot, dict) else None
     data = result.get("data") if isinstance(result, dict) else None
     return data if isinstance(data, dict) else {}
+
+
+def verified_step_data(step: JsonObject) -> JsonObject:
+    """A candidate found while reconciling an unknown write is not a settled result."""
+    if step.get("state") != "settled" or step.get("ok") is not True or "owner_outcome" in step:
+        return {}
+    data = _result_data(step)
+    return data if data.get("verified") is True else {}
