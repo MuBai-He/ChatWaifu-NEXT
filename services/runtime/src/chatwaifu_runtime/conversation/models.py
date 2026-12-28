@@ -262,6 +262,14 @@ class ConversationQuotedMessage:
 
 
 @dataclass(frozen=True, slots=True)
+class ChannelKnowledgeReply:
+    text: str
+    # Relevance-selected background can be delivered only as part of an ordinary model turn.
+    as_context: bool = False
+    allowed: Callable[[], Awaitable[bool]] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ConversationTurnOptions:
     """Surface-neutral controls for one submitted conversation turn.
 
@@ -290,6 +298,13 @@ class ConversationTurnOptions:
     quoted_message_loader: Callable[[], Awaitable[ConversationQuotedMessage | None]] | None = field(
         default=None, repr=False, compare=False
     )
+    knowledge_reply: (
+        Callable[
+            [UUID, UUID, str, tuple[ConversationHistoryEntry, ...]],
+            Awaitable[ChannelKnowledgeReply | None],
+        ]
+        | None
+    ) = field(default=None, repr=False, compare=False)
     before_generation: Callable[[], Awaitable[bool]] | None = field(
         default=None, repr=False, compare=False
     )

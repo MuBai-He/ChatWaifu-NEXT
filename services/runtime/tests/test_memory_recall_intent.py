@@ -14,7 +14,7 @@ Verifies:
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -529,6 +529,25 @@ async def test_pinned_records_and_hybrid_scoring(
     assert "temporal" in hybrid_item.retrieval_sources
     assert hybrid_item.semantic_relevance == 0.8
     assert hybrid_item.temporal_relevance == 0.6
+
+
+@pytest.mark.asyncio
+async def test_forget_during_index_lookup_revokes_earlier_fts_hit(
+    sqlite_retriever_setup: _RetrieverFixture,
+) -> None:
+    db, repository, policy, _, session = sqlite_retriever_setup
+    record = await _insert_test_record(db, repository, session, text="春日野餐")
+
+    class ForgetDuringSearch(NullSemanticMemoryIndex):
+        async def search(
+            self, query: str, namespaces: Sequence[str], limit: int
+        ) -> list[ScoredMemoryReference]:
+            await repository.tombstone(record.memory_id, datetime.now(UTC))
+            return [ScoredMemoryReference(record.memory_id, 1)]
+
+    retriever = MemoryRetriever(repository, policy, ForgetDuringSearch(), NullTemporalMemoryGraph())
+    packet = await retriever.retrieve_context("野餐", [record.namespace])
+    assert not packet.relevant_memories and not packet.provenance_ids
 
 
 @pytest.mark.asyncio

@@ -110,9 +110,11 @@ from chatwaifu_runtime.index_orchestration.service import IndexRebuildService
 from chatwaifu_runtime.information.service import PersonalInformationService
 from chatwaifu_runtime.knowledge.contracts import Citation, QueryRequest
 from chatwaifu_runtime.knowledge.memory_graph import KnowledgeMemoryGraph
+from chatwaifu_runtime.knowledge.recall import excerpt, rank_confirmed
 from chatwaifu_runtime.knowledge.retrieval import KnowledgeRetrieval
 from chatwaifu_runtime.knowledge.service import KnowledgeService
 from chatwaifu_runtime.knowledge.skill import KnowledgeSearchSkill
+from chatwaifu_runtime.knowledge.weixin import WeixinKnowledge
 from chatwaifu_runtime.memory.service import MemoryService
 from chatwaifu_runtime.memory.spoken_observer import SpokenMemoryObserver
 from chatwaifu_runtime.persistence.database import Database
@@ -244,10 +246,16 @@ class RuntimeContainer:
         self.companion_settings = CompanionSettingsService(self.database)
         self.model_configurations = ModelConfigurationService(self.database, settings)
         knowledge_repository = SQLiteKnowledgeRepository(self.database)
-        self.knowledge = KnowledgeService(knowledge_repository)
+        self.knowledge = KnowledgeService(
+            knowledge_repository, local_only=settings.knowledge.local_only
+        )
         self.knowledge_graph = SQLiteKnowledgeGraph(self.database, knowledge_repository)
         self.knowledge.enabled = settings.knowledge.enabled
-        if settings.knowledge.enabled and settings.knowledge.neo4j_password is not None:
+        if (
+            settings.knowledge.enabled
+            and not settings.knowledge.local_only
+            and settings.knowledge.neo4j_password is not None
+        ):
             from chatwaifu_runtime.knowledge.adapters.graphiti_index import GraphitiIndex
 
             self.knowledge.index = GraphitiIndex(
@@ -259,11 +267,13 @@ class RuntimeContainer:
         self.knowledge.retrieval = KnowledgeRetrieval(
             knowledge_repository,
             self.knowledge_graph,
-            self.model_configurations,
+            None if settings.knowledge.local_only else self.model_configurations,
             self.knowledge.index,
         )
         self.information = PersonalInformationService(
-            self.model_configurations, SQLiteAssistantRepository(self.database)
+            self.model_configurations,
+            SQLiteAssistantRepository(self.database),
+            local_only=settings.knowledge.local_only,
         )
         self.tts_configurations = TtsConfigurationService(
             self.database, settings, TTS_PROVIDER_REGISTRATIONS
@@ -294,7 +304,7 @@ class RuntimeContainer:
             )
             if settings.knowledge.enabled
             else None,
-            models=self.model_configurations,
+            models=None if settings.knowledge.local_only else self.model_configurations,
         )
         self.playback = PlaybackService(
             self.database,
@@ -425,6 +435,7 @@ class RuntimeContainer:
             self.providers.llm,
             model_factory=self._agent_model,
             context_builder=self._agent_task_context,
+            knowledge_local_only=settings.knowledge.local_only,
         )
         recovery = AgendaActionRecovery(self.personal_assistant)
         self.agent_tasks.operation_metadata = recovery.prepare
@@ -549,6 +560,11 @@ class RuntimeContainer:
             sticker_catalog=self.sticker_catalog,
             sticker_library=self.sticker_library,
             photo_observer=self.photo_observer,
+            weixin_knowledge=WeixinKnowledge(
+                self.knowledge,
+                knowledge_repository,
+                enabled=settings.knowledge.allow_owner_channel_lookup,
+            ),
         )
         self.channel_proactive = ChannelProactiveService(
             self.channel_proactive_repository,
@@ -589,6 +605,9 @@ class RuntimeContainer:
         ).on_record = self.harness.activity_changed.set
         self.harness.metrics = SQLiteHarnessMetricsRepository(self.database)
         self.model_configurations.usage_observer = self.harness.metrics.record_usage
+        self.information.route_pause = self.model_configurations.extraction_pause
+        self.information.record_validation = self.harness.metrics.record_validation
+        self.information.record_outcome = self.model_configurations.note_extraction_output
         self.harness.context_epoch = lambda: self.memory.knowledge_epoch
         self.harness.context_changed = self._harness_context_changed
         self.memory.knowledge_forget = self.forget_external_memory
@@ -638,7 +657,8 @@ class RuntimeContainer:
         self.agent_tasks.context_fence = self._task_context_current
         self.agent_tasks.context_release = self._release_task_context
         self.information.processing_owned = self._processing_owned
-        self.memory.knowledge_recall = self._knowledge_context
+        if not self.knowledge.local_only:
+            self.memory.knowledge_recall = self._knowledge_context
         self.group_autonomy = GroupAutonomyService(
             SQLiteBehaviorRepository(self.database), self.behavior_decisions, self.characters
         )
@@ -1324,13 +1344,12 @@ class RuntimeContainer:
         if task_id is None:
             return None
         task = await self.agent_tasks.repository.get(task_id)
-        if task is None:
-            raise PermissionError("task no longer current")
-        return (
-            frozenset(task.authorization.tasklist_ids)
-            if task.authorization.tasklist_ids is not None
-            else None
-        )
+        if task is None or task.authorization.expires_at <= datetime.now(UTC):
+            raise PermissionError("task list authorization expired")
+        grant = task.authorization
+        if grant.intent_id is not None or grant.tasklist_ids is not None:
+            return frozenset(grant.tasklist_ids or [])
+        return None
 
     async def _task_calendar_scope(self) -> frozenset[str] | None:
         task_id = authorized_task.get()
@@ -1339,9 +1358,12 @@ class RuntimeContainer:
         task = await self.agent_tasks.repository.get(task_id)
         if task is None or task.authorization.expires_at <= datetime.now(UTC):
             raise PermissionError("task calendar authorization expired")
-        return (
-            frozenset(task.authorization.calendar_ids) if task.authorization.calendar_ids else None
-        )
+        grant = task.authorization
+        # Legacy explicit tasks may omit this restriction. An unattended task
+        # with only a task-list grant has no calendar access, including reads.
+        if grant.intent_id is not None or grant.calendar_ids:
+            return frozenset(grant.calendar_ids)
+        return None
 
     async def _task_capability_gap(self, task: AgentTask, missing: str) -> UUID | None:
         if task.scope != "local" or not (await self.agent_development.repository.policy()).enabled:
@@ -1477,7 +1499,7 @@ class RuntimeContainer:
             ):
                 continue
             record = await self.knowledge.repository.get(owner, identifier, revision)
-            if record is None or not await self.knowledge.repository.eligible(
+            if record is None or not await self.knowledge.repository.may_disclose(
                 owner, Citation(record_id=identifier, revision=revision)
             ):
                 continue
@@ -1515,58 +1537,27 @@ class RuntimeContainer:
     async def _knowledge_context(
         self, session_id: UUID, query: str, budget: int
     ) -> list[KnowledgeExcerpt]:
-        if not self.knowledge.enabled or budget <= 0:
+        if (
+            not self.knowledge.enabled
+            or self.knowledge.local_only
+            or not query.strip()
+            or budget <= 0
+        ):
             return []
         owner = await self.knowledge.owner(session_id)
-        rows = await self.knowledge.repository.records(owner, query=query, limit=12)
+        query = query.strip()[:500]
+        rows = await self.knowledge.repository.recall_candidates(owner, query)
         result: list[KnowledgeExcerpt] = []
-        for record in rows:
-            if (
-                not record.confirmed
-                or record.kind == "source"
-                or record.origin.get("source_type") == "formal_memory"
+        for record in rank_confirmed(query, rows):
+            item = excerpt(record, budget)
+            if item is None or not await self.knowledge.repository.may_disclose(
+                owner, Citation(record_id=record.record_id, revision=record.revision)
             ):
                 continue
-            text = (
-                json.dumps(
-                    {
-                        "summary": record.title,
-                        "evidence_or_assertion": record.text,
-                        "acceptance": record.origin.get("acceptance", "human"),
-                        "source_type": record.origin.get("source_type", "legacy_import"),
-                    },
-                    ensure_ascii=False,
-                )
-                if record.kind == "memory"
-                else record.text or record.title
-            )
-            if record.kind in {"todo", "event"}:
-                text = json.dumps(
-                    {
-                        "description": text,
-                        "state": record.state,
-                        "timezone": record.timezone,
-                        "starts_at": record.starts_at,
-                        "ends_at": record.ends_at,
-                        "due_at": record.due_at,
-                    },
-                    ensure_ascii=False,
-                )
-            cost = max(1, len(text))
-            if cost > budget or len(text) > 2400:
-                continue
-            budget -= cost
-            result.append(
-                KnowledgeExcerpt(
-                    evidence=EvidenceRef(
-                        kind="knowledge", reference=record.record_id, revision=record.revision
-                    ),
-                    text=text[:2400],
-                    confirmed=record.confirmed,
-                    subject=str(record.origin.get("subject_policy") or "reported_legacy"),
-                    occurred_at=record.occurred_at,
-                )
-            )
+            result.append(item)
+            budget -= len(item.text)
+            if budget <= 0:
+                break
         return result
 
     def _task_context_current(self, task: AgentTask) -> None:
@@ -1577,6 +1568,8 @@ class RuntimeContainer:
             raise TaskContextChanged("knowledge_context_changed")
 
     async def _agent_task_context(self, task: AgentTask) -> tuple[str, str]:
+        if not await self.agent_tasks.context_export_allowed(task):
+            raise PermissionError("knowledge_local_only")
         session = await self.sessions.get_session(task.session_id)
         if session is None:
             raise KeyError("task session no longer available")

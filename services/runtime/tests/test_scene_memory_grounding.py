@@ -1,6 +1,7 @@
 """Scene memory grounding probes use real SQLite and a schema-valid fake LLM."""
 
 # pyright: reportPrivateUsage=false
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -9,12 +10,21 @@ from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
+from chatwaifu_protocol.events import (
+    AssistantSpokenTextCommittedEvent,
+    AssistantSpokenTextCommittedPayload,
+)
 from chatwaifu_protocol.memory import MemoryProposal, MemoryRecordDraft
 from chatwaifu_runtime.bootstrap.container import RuntimeContainer
 from chatwaifu_runtime.config.settings import Settings
 from chatwaifu_runtime.memory.extractor import ExtractedMemoryCandidate
 from chatwaifu_runtime.memory.inference import LlmMemoryCandidateExtractor
-from chatwaifu_runtime.memory.service import deserialize_candidates, serialize_candidates
+from chatwaifu_runtime.memory.service import (
+    UserTurnMemoryObservation,
+    deserialize_candidates,
+    serialize_candidates,
+)
+from chatwaifu_runtime.providers.failures import ModelRouteFailure
 from chatwaifu_runtime.providers.model_config import ModelConfigurationService
 
 from services.runtime.tests.test_scene_memory_subjects import _members, _observe, _source
@@ -317,3 +327,167 @@ async def test_durable_valid_retry_keeps_grounded_self_subject_and_is_idempotent
     assert len(active) == 1 and active[0].memory_id == memory_id
     assert active[0].subject_id == f"participant:{alice.participant_id}"
     assert active[0].source_event_ids == [event.event_id]
+
+
+async def test_owner_projection_requires_grounded_assertion_even_with_confident_model(
+    runtime: RuntimeContainer,
+) -> None:
+    owner = await runtime.sessions.create_session("default")
+    models = Models([])
+    runtime.memory._inference = LlmMemoryCandidateExtractor(cast(ModelConfigurationService, models))
+    for text in (
+        "我喜欢什么颜色？",
+        "我不喜欢跑步吗",
+        "我叫什么名字?",
+        "我的专业是什么",
+        "我喜欢这周暂时用蓝色",
+        "如果我喜欢蓝色，就选它",
+        "我喜欢蓝色，开玩笑的",
+        "小明说，“我喜欢蓝色”",
+        "假装我喜欢蓝色",
+        "I like blue?",
+    ):
+        models.memories = [_candidate(text), _candidate("我喜欢蓝色")]
+        await _observe(runtime, owner, text)
+        assert await runtime.memory.grade_external_fact(owner.session_id, text) is None
+    await _observe(runtime, owner, "请记住小明喜欢蓝色")
+    assert all(
+        p.candidate and p.candidate.subject_id is None
+        for p in await runtime.memory.list_proposals(session_id=owner.session_id)
+    )
+    assert await runtime.memory.list(session_id=owner.session_id) == []
+
+    models.memories = [_candidate("我不喜欢咖啡", predicate="profile.name")]
+    await _observe(runtime, owner, "我不喜欢咖啡")
+    own = [r for r in await runtime.memory.list() if r.subject_id == "user"]
+    assert len(own) == 1 and own[0].predicate == "preference.like.咖啡" and own[0].value is False
+
+
+async def test_matching_facts_keep_distinct_sources_and_respect_later_corrections(
+    runtime: RuntimeContainer,
+) -> None:
+    owner = await runtime.sessions.create_session("default")
+    await _observe(runtime, owner, "我叫甲")
+    duplicate = await _source(runtime, owner, "我的名字是甲。")
+    assert duplicate.turn_id
+    for _ in range(2):
+        await runtime.memory.observe_user_turn(
+            owner.session_id, duplicate.turn_id, duplicate.event_id, "default", "请记住我叫乙"
+        )
+    [record] = await runtime.memory.list()
+    assert len(set(record.source_event_ids)) == 2
+    assert len(await runtime.memory.list_sources(record.memory_id)) == 2
+    delayed = await _source(runtime, owner, "请记住我叫乙")
+    assert delayed.turn_id
+    current = await runtime.memory.correct(owner.session_id, record.memory_id, "我叫丙")
+    await runtime.memory.observe_user_turn(
+        owner.session_id, delayed.turn_id, delayed.event_id, "default", delayed.payload.text
+    )
+    assert await runtime.memory.list() == [current]
+    await _observe(runtime, owner, "忘记我叫丙")
+    await _observe(runtime, owner, "我的名字是丙")
+    assert await runtime.memory.list() == []
+    await _observe(runtime, owner, "我喜欢蓝色")
+    await _observe(runtime, owner, "我喜欢红色")
+    await _observe(runtime, owner, "忘记我喜欢蓝色")
+    assert [r.text for r in await runtime.memory.list()] == ["我喜欢红色"]
+
+
+async def test_projection_overflow_restart_and_reset_keep_only_eligible_work(
+    runtime: RuntimeContainer,
+) -> None:
+    owner = await runtime.sessions.create_session("default")
+    alice, _ = await _members(runtime)
+    started = asyncio.Event()
+    calls: list[str] = []
+
+    class Responses(Models):
+        async def complete(self, role: str, system: str, user: str) -> str:
+            text = json.loads(user)["new_user_text"]
+            calls.append(text)
+            if text == "进行中":
+                started.set()
+                await asyncio.Event().wait()
+            return "{}" if text == "无效格式" else '{"memories":[]}'
+
+    async def queue(text: str, *, other: bool = False) -> bool:
+        session = alice if other else owner
+        e = await _source(runtime, session, text)
+        assert e.turn_id
+        return await runtime.memory.enqueue_user_turn(
+            UserTurnMemoryObservation(session.session_id, e.turn_id, e.event_id, "default", text)
+        )
+
+    memory = runtime.memory
+    await memory.stop()
+    memory._projection_queue = asyncio.Queue(maxsize=1)
+    memory._inference = LlmMemoryCandidateExtractor(cast(ModelConfigurationService, Responses([])))
+    await memory.start()
+    assert await queue("进行中")
+    await asyncio.wait_for(started.wait(), 2)
+    assert await queue("无效格式")
+    assert not await queue("没有事实")
+    assert not await queue("我喜欢蓝色", other=True)
+    await memory.stop()
+    await memory.clear_scope("default", alice.user_scope)
+    await memory.start()
+    await asyncio.wait_for(memory._projection_queue.join(), 2)
+    assert calls == ["进行中", "无效格式", "没有事实"]
+    rows = await runtime.database.fetchall(
+        "SELECT state,error_code,deferred FROM memory_turn_projections ORDER BY rowid"
+    )
+    assert [tuple(row) for row in rows] == [
+        ("failed", "interrupted", 0),
+        ("failed", "invalid_response", 0),
+        ("no_facts", None, 1),
+        ("skipped", "source_unavailable", 1),
+    ]
+
+
+async def test_permanent_spoken_failure_is_not_replayed_after_restart_or_reset(
+    runtime: RuntimeContainer,
+) -> None:
+    class BadRequest(Models):
+        async def complete(self, role: str, system: str, user: str) -> str:
+            self.calls += 1
+            raise ModelRouteFailure("http_400")
+
+    models = BadRequest([])
+    runtime.memory._inference = LlmMemoryCandidateExtractor(cast(ModelConfigurationService, models))
+    observer = runtime.spoken_memory_observer
+    await observer.stop()
+    owner = await runtime.sessions.create_session("default")
+    user = await _source(runtime, owner, "你好")
+    assert user.turn_id
+    spoken = await runtime.event_store.append(
+        AssistantSpokenTextCommittedEvent(
+            event_id=uuid4(),
+            session_id=owner.session_id,
+            turn_id=user.turn_id,
+            occurred_at=datetime.now(UTC),
+            source="test",
+            generation_id=uuid4(),
+            payload=AssistantSpokenTextCommittedPayload(
+                spoken_text="合成播报",
+                text="合成播报",
+                stream_id=uuid4(),
+                segment_id=uuid4(),
+            ),
+        )
+    )
+    for _ in range(2):
+        await observer.start()
+        await asyncio.wait_for(observer.wait_until_idle(), 2)
+        await observer.stop()
+    repo = runtime.spoken_memory_repository
+    fact = await repo.get_fact(spoken.event_id)
+    assert fact and fact.state == "failed" and fact.last_error == "http_400"
+    assert models.calls == fact.retry_count == 1
+    await runtime.memory.clear_scope("default")
+    assert not await repo.record_fact_if_new(
+        source_event_id=spoken.event_id,
+        session_id=owner.session_id,
+        turn_id=user.turn_id,
+        spoken_text="迟到的播报",
+    )
+    assert await repo.get_fact(spoken.event_id) is None

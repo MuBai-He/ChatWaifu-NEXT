@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
-from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import cast
 from uuid import UUID
 
 from chatwaifu_protocol.photo_memory import SavedPhoto
 
+from chatwaifu_runtime.embedding_vectors import (
+    MAX_VECTOR_DIM as MAX_VECTOR_DIM,
+)
+from chatwaifu_runtime.embedding_vectors import (
+    cosine_similarity as cosine_similarity,
+)
+from chatwaifu_runtime.embedding_vectors import (
+    validate_embedding_vector as validate_embedding_vector,
+)
 from chatwaifu_runtime.photo_memory.ports import (
     DocumentRepresentationKind,
     EmbeddingDescriptor,
@@ -35,9 +41,6 @@ SEMANTIC_AMBIGUITY_GAP: float = 0.08
 # Strict bounded query budget for whole semantic recall operation <= 1.5s.
 SEMANTIC_QUERY_BUDGET_SECONDS: float = 1.5
 
-# Upper bound on vector dimension for sanity and memory limits.
-MAX_VECTOR_DIM: int = 8192
-
 # Bounded incremental indexing tasks and per-task timeout
 MAX_INCREMENTAL_TASKS: int = 2
 INCREMENTAL_TIMEOUT_SECONDS: float = 5.0
@@ -54,60 +57,6 @@ def photo_embedding_text(photo: SavedPhoto) -> str:
     parts = [photo.title, photo.description, " ".join(photo.keywords), photo.caption]
     parts.extend(a.quote for a in photo.user_annotations if not a.superseded)
     return " ".join(part.strip() for part in parts if part.strip())
-
-
-def validate_embedding_vector(vector: object, expected_dim: int | None = None) -> bool:
-    """Validate vector type, dimensions, non-emptiness, finite numeric values, and safe norm.
-
-    Rejects bools (which are int subclasses in Python), strings, nulls, NaNs, infinities,
-    and overflowing norms.
-    """
-    if not isinstance(vector, (list, tuple)):
-        return False
-    items = list(cast(Sequence[object], vector))
-    if len(items) == 0 or len(items) > MAX_VECTOR_DIM:
-        return False
-    if expected_dim is not None and len(items) != expected_dim:
-        return False
-
-    float_vals: list[float] = []
-    for val in items:
-        if isinstance(val, bool) or not isinstance(val, (int, float)):
-            return False
-        fval = float(val)
-        if not math.isfinite(fval):
-            return False
-        float_vals.append(fval)
-
-    try:
-        norm = math.hypot(*float_vals)
-    except OverflowError:
-        return False
-
-    if not math.isfinite(norm) or norm <= 1e-12:
-        return False
-
-    return True
-
-
-def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
-    """Compute cosine similarity safely without float overflow using unit components."""
-    if len(a) != len(b) or len(a) == 0:
-        raise ValueError(f"vector dimension mismatch: {len(a)} vs {len(b)}")
-
-    try:
-        norm_a = math.hypot(*a)
-        norm_b = math.hypot(*b)
-    except OverflowError:
-        return 0.0
-
-    if norm_a <= 1e-12 or norm_b <= 1e-12 or not math.isfinite(norm_a) or not math.isfinite(norm_b):
-        return 0.0
-
-    dot = sum((x / norm_a) * (y / norm_b) for x, y in zip(a, b, strict=True))
-    if not math.isfinite(dot):
-        return 0.0
-    return max(-1.0, min(1.0, dot))
 
 
 class PhotoSemanticService:
@@ -240,7 +189,7 @@ class PhotoSemanticService:
         except asyncio.CancelledError:
             raise
         except Exception as err:
-            logger.warning("incremental indexing for photo %s failed: %s", photo.photo_id, err)
+            logger.warning("incremental photo indexing failed: %s", type(err).__name__)
             return False
 
     async def _index_single_photo(
@@ -251,70 +200,62 @@ class PhotoSemanticService:
         desc: EmbeddingDescriptor,
         generation: int,
     ) -> bool:
-        """Embed and commit a saved photo outside DB transaction with strict fence checks."""
-        text = photo_embedding_text(photo)
-        if not text.strip():
+        if not self._running:
             return False
+        return await self.ensure_current(
+            scope, character_id, photo, desc, generation, incremental=True
+        )
 
-        if self._route_generation != generation or not self._running:
-            return False
+    async def ensure_current(
+        self,
+        scope: str,
+        character_id: str,
+        photo: SavedPhoto,
+        desc: EmbeddingDescriptor,
+        generation: int,
+        *,
+        incremental: bool = False,
+    ) -> bool:
+        """Manual and incremental indexing use the same source and route fences."""
 
-        input_item = PhotoEmbeddingInput.from_text(text)
-        try:
-            vectors = await self._embedding.embed([input_item])
-        except asyncio.CancelledError:
-            raise
-        except Exception as err:
-            logger.warning("failed to embed photo %s: %s", photo.photo_id, err)
-            return False
-
-        # Reject count != 1 for single embeds
-        if len(vectors) != 1:
-            logger.warning(
-                "single photo embed returned %d vectors instead of 1 for photo %s",
-                len(vectors),
-                photo.photo_id,
-            )
-            return False
-
-        # Post-await check 1: route generation or vector space changed during network call
-        post_desc = self._embedding.describe()
-        if (
-            self._route_generation != generation
-            or post_desc.vector_space_id != desc.vector_space_id
-            or post_desc.opaque_fingerprint != desc.opaque_fingerprint
-            or not self._running
-        ):
-            logger.warning(
-                "model route changed during embedding photo %s; discarding vector", photo.photo_id
-            )
-            return False
-
-        if not validate_embedding_vector(vectors[0]):
-            logger.warning("invalid or corrupt vector returned for photo %s", photo.photo_id)
-            return False
-
-        # Transaction guard immediately checked INSIDE awaited SQL transaction before commit
         def guard() -> bool:
             return (
-                self._running
+                (not incremental or self._running)
                 and self._route_generation == generation
-                and self._embedding.describe().vector_space_id == desc.vector_space_id
-                and self._embedding.describe().opaque_fingerprint == desc.opaque_fingerprint
+                and self._embedding.describe() == desc
             )
 
+        text = photo_embedding_text(photo)
+        if not text.strip() or not guard() or not desc.enabled or not desc.semantic_capability:
+            return False
+        representation = DocumentRepresentationKind.PHOTO_DESCRIPTION_V1.value
+        current, vector = await self._persistence.projection_snapshot(
+            scope, character_id, photo, representation, desc.vector_space_id
+        )
+        if not current or not guard():
+            return False
+        if vector is None or not validate_embedding_vector(vector):
+            vectors = await self._embedding.embed([PhotoEmbeddingInput.from_text(text)])
+            if not guard():
+                return False
+            if len(vectors) != 1 or not validate_embedding_vector(vectors[0]):
+                raise ValueError("invalid_photo_embedding")
+            vector = vectors[0]
+        elif not incremental:
+            return True
+        # Incremental writes also advance the durable generation when reusing a projection.
         return await self._persistence.upsert_embedding(
             scope,
             character_id,
             photo.photo_id,
             photo.sha256,
-            DocumentRepresentationKind.PHOTO_DESCRIPTION_V1.value,
+            representation,
             desc.vector_space_id,
             desc.opaque_fingerprint,
             generation,
-            vectors[0],
+            vector,
             guard=guard,
-            expected_annotation_count=len(photo.user_annotations),
+            expected_photo=photo,
         )
 
     async def search(
@@ -340,7 +281,7 @@ class PhotoSemanticService:
             )
             return [], False
         except Exception as err:
-            logger.warning("photo semantic search encountered error: %s", err)
+            logger.warning("photo semantic search encountered error: %s", type(err).__name__)
             return [], False
 
     async def _bounded_search(
@@ -380,7 +321,7 @@ class PhotoSemanticService:
             logger.warning("model route changed during search query embedding; discarding result")
             return [], False
 
-        if not vectors or not validate_embedding_vector(vectors[0]):
+        if len(vectors) != 1 or not validate_embedding_vector(vectors[0]):
             return [], False
 
         query_vec = vectors[0]

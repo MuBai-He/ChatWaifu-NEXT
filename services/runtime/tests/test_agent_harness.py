@@ -146,6 +146,33 @@ def test_initial_processing_status_matches_android_contract(
     assert {key: status.json()[key] for key in expected} == expected
 
 
+def test_mixed_handoff_keeps_denial_and_advertises_only_live_rooms(
+    harness: tuple[TestClient, RuntimeContainer, str, str],
+) -> None:
+    c, _, session, device = harness
+    path = "/v1/personal-information/processing"
+    request = {
+        "session_id": session,
+        "device_id": device,
+        "room_ids": [ROOM, "b" * 64],
+        "action": "prepare",
+    }
+    rejected = c.post(path, json=request)
+    assert rejected.status_code == 403
+    assert rejected.json()["detail"] == "processing_sources_not_available"
+    params = {"session_id": session, "include_eligible_rooms": "true"}
+    status = c.get(path, params=params).json()
+    assert status["items"] == []
+    assert status["eligible_room_ids"] == [ROOM]
+    request["room_ids"] = [ROOM]
+    assert c.post(path, json=request).status_code == 200
+    forgotten = source("source:seed", revision=1)
+    forgotten["action"] = "forget"
+    assert push(c, session, device, forgotten, epoch=1).status_code == 200
+    assert c.get(path, params=params).json()["eligible_room_ids"] == []
+    assert c.post(path, json={**request, "expected_epoch": 1}).status_code == 403
+
+
 def test_handoff_preserves_done_progress_and_fences_an_old_client(
     harness: tuple[TestClient, RuntimeContainer, str, str],
 ) -> None:
@@ -252,6 +279,231 @@ def test_runtime_extracts_grounded_memory_once_and_keeps_native_receipts(
         r.memory.retrieve_context, __import__("uuid").UUID(s), uuid4(), "default", "喝茶"
     )
     assert any(e.evidence.reference == record.record_id for e in packet.knowledge_evidence)
+
+
+def test_duplicate_owner_quotes_keep_only_independent_surviving_evidence(
+    harness: tuple[TestClient, RuntimeContainer, str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c, runtime, session, device = harness
+    assert c.portal
+    origin = {"source_type": "wechat_root"}
+    for index in range(2):
+        item = source(f"source:duplicate{index}", text="我喜欢乌龙茶")
+        item["record"]["origin"] = origin
+        assert push(c, session, device, item).status_code == 200
+    activate(c, session, device, [{"kind": "knowledge", "reference": "source:seed", "revision": 1}])
+
+    async def repeated(role: str, system: str, user: str) -> str:
+        rows = json.loads(user)["records"]
+        return json.dumps(
+            {
+                "items": [
+                    {
+                        "title": "茶饮",
+                        "kind": "memory",
+                        "importance": "low",
+                        "reason": "自述",
+                        "source_refs": [row["ref"]],
+                        "involvement": "self",
+                        "details": row["text"],
+                        "sensitivity": "private",
+                        "confidence": 0.97,
+                    }
+                    for row in rows
+                    if not row["context_only"]
+                ]
+            },
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(runtime.model_configurations, "complete", repeated)
+    assert c.portal.call(runtime.harness.run_once)
+    visible = c.portal.call(runtime.harness.repository.work_items, "local")
+    assert len(visible) == 1 and len(visible[0].evidence) == 2
+    key = "harness:" + visible[0].work_item_id
+    epoch = 0
+    for removed in range(2):
+        revoke = source(f"source:duplicate{removed}", text="", revision=1)
+        revoke["record"].update(origin=origin, sender_id=None, sent_by_owner=False)
+        revoke["action"] = "withdraw"
+        result = push(c, session, device, revoke, epoch=1, policy_epoch=epoch)
+        assert result.status_code == 200, result.text
+        epoch = result.json()["policy_epoch"]
+        record = c.portal.call(runtime.knowledge.repository.get, "local", key)
+        assert record is not None
+        if removed == 0:
+            assert not record.deleted and [r.record_id for r in record.source_refs] == [
+                "source:duplicate1"
+            ]
+        else:
+            assert record.deleted and not record.text
+
+
+@pytest.mark.parametrize("uncited", [False, True])
+def test_lookup_must_add_independent_evidence_before_automatic_acceptance(
+    harness: tuple[TestClient, RuntimeContainer, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    uncited: bool,
+) -> None:
+    c, runtime, session, device = harness
+    assert c.portal
+    runtime.knowledge.enabled = True
+    if uncited:
+        background = source("source:elsewhere", "喝茶的杯子")
+        background["record"].update(room_id="d" * 64, occurred_at=1)
+        assert push(c, session, device, background).status_code == 200
+    activate(c, session, device)
+    analyze = runtime.model_configurations.complete
+    requests: list[dict[str, Any]] = []
+
+    async def incomplete(role: Any, system: str, user: str) -> str:
+        requests.append(json.loads(user))
+        data = json.loads(await analyze(role, system, user))
+        if len(requests) == 1:
+            data["queries"] = [{"question": "喝茶"}]
+        return json.dumps(data)
+
+    monkeypatch.setattr(runtime.model_configurations, "complete", incomplete)
+    assert c.portal.call(runtime.harness.run_once)
+    assert len(requests) == (2 if uncited else 1)
+    saved = c.portal.call(runtime.harness.repository.work_items, "local")
+    assert len(saved) == 1 and saved[0].acceptance == "pending"
+    assert saved[0].state == "proposed" and not saved[0].task_id
+    assert not c.portal.call(
+        runtime.knowledge.repository.get, "local", "harness:" + saved[0].work_item_id
+    )
+
+
+def test_paused_extraction_keeps_due_sources_unclaimed(
+    harness: tuple[TestClient, RuntimeContainer, str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c, runtime, session, device = harness
+    assert c.portal
+    activate(c, session, device)
+    config = runtime.model_configurations.get
+
+    def disabled(role: ModelRole):
+        return config(role).model_copy(update={"enabled": False})
+
+    monkeypatch.setattr(runtime.model_configurations, "get", disabled)
+    assert not c.portal.call(runtime.harness.run_once)
+    pending = c.portal.call(runtime.harness.repository.claim)
+    assert pending and pending.attempts == 0 and pending.revision == 2
+
+
+def test_interrupted_long_source_resumes_after_the_last_completed_page(
+    harness: tuple[TestClient, RuntimeContainer, str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c, runtime, session, device = harness
+    assert c.portal
+    msg = source("source:long", "字" * 10399 + "🍵" + "最后")
+    assert push(c, session, device, msg).status_code == 200
+    activate(c, session, device, [{"kind": "knowledge", "reference": "source:seed", "revision": 1}])
+    pages: list[str] = []
+
+    async def read_page(request: Any, **kwargs: Any) -> Any:
+        from chatwaifu_runtime.information.contracts import RuntimeUnderstandingResult
+
+        pages.append("".join(r.text for r in request.records if not r.context_only))
+        if len(pages) == 2:
+            raise ValueError("temporary test failure")
+        return RuntimeUnderstandingResult(items=[])
+
+    monkeypatch.setattr(runtime.information, "understand", read_page)
+    with pytest.raises(ValueError, match="temporary test failure"):
+        c.portal.call(runtime.harness.run_once)
+    db = runtime.database
+    assert not c.portal.call(db.fetchall, "SELECT reference FROM harness_processing_receipts")
+    c.portal.call(db.execute, "UPDATE harness_observations SET available_at=0")
+    assert c.portal.call(runtime.harness.run_once)
+    assert pages == ["字" * 10399, "🍵最后", "🍵最后"]
+    assert [
+        row[0]
+        for row in c.portal.call(db.fetchall, "SELECT reference FROM harness_processing_receipts")
+    ] == ["source:long"]
+
+
+def test_lost_lease_cannot_apply_or_acknowledge_a_model_response(
+    harness: tuple[TestClient, RuntimeContainer, str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c, runtime, session, device = harness
+    assert c.portal
+    activate(c, session, device)
+    repository = runtime.harness.repository
+    save = repository.save_work
+
+    async def late(*args: Any, **kwargs: Any) -> bool:
+        await runtime.database.execute("UPDATE harness_observations SET lease_until=0")
+        return await save(*args, **kwargs)
+
+    monkeypatch.setattr(repository, "save_work", late)
+    assert not c.portal.call(runtime.harness.run_once)
+    assert not c.portal.call(repository.work_items, "local")
+    assert not c.portal.call(runtime.database.fetchall, "SELECT 1 FROM harness_processing_receipts")
+    pending = c.portal.call(repository.claim)
+    assert pending and pending.attempts == 0
+
+
+def test_history_limits_fresh_evidence_and_never_imports_future_or_sensitive_context(
+    harness: tuple[TestClient, RuntimeContainer, str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c, runtime, session, device = harness
+    assert c.portal
+    start = int(time.time() * 1000) - 10 * 86400000
+    for i in range(22):
+        item = source(f"source:past{i}", "我的密码是合成标记" if i == 0 else f"历史记录{i}")
+        item["record"]["occurred_at"] = start + i * 1000
+        assert push(c, session, device, item).status_code == 200
+    activate(c, session, device)
+    requests: list[dict[str, Any]] = []
+
+    async def collect(role: str, system: str, user: str) -> str:
+        requests.append(json.loads(user))
+        return '{"items":[]}'
+
+    monkeypatch.setattr(runtime.model_configurations, "complete", collect)
+    for _ in range(8):
+        if not c.portal.call(runtime.harness.run_once):
+            break
+    new: list[str] = []
+    for request in requests:
+        rows = request["records"]
+        recent = [row for row in rows if not row["context_only"]]
+        assert len(recent) <= 20
+        assert max(row["message_time_ms"] for row in rows) == max(
+            row["message_time_ms"] for row in recent
+        )
+        assert (
+            max(row["message_time_ms"] for row in rows)
+            - min(row["message_time_ms"] for row in rows)
+            <= 1800000
+        )
+        new.extend(row["ref"] for row in recent)
+    assert len(new) == len(set(new)) == 22
+    assert "合成标记" not in json.dumps(requests, ensure_ascii=False)
+    held = c.portal.call(runtime.harness.repository.failed_observations, "local")
+    assert len(held) == 1 and held[0].error_code == "sensitive_source"
+
+
+def test_expired_observation_cannot_ack_a_new_lease(
+    harness: tuple[TestClient, RuntimeContainer, str, str],
+) -> None:
+    c, runtime, session, device = harness
+    assert c.portal
+    activate(c, session, device)
+    repository = runtime.harness.repository
+    old = c.portal.call(repository.claim)
+    assert old
+    c.portal.call(runtime.database.execute, "UPDATE harness_observations SET lease_until=0", ())
+    current = c.portal.call(repository.claim)
+    assert current and current.observation_id == old.observation_id
+    c.portal.call(repository.settle, old)
+    assert not c.portal.call(runtime.database.fetchall, "SELECT 1 FROM harness_processing_receipts")
+    c.portal.call(repository.settle, current)
+    assert (
+        len(c.portal.call(runtime.database.fetchall, "SELECT 1 FROM harness_processing_receipts"))
+        == 1
+    )
 
 
 def test_simple_self_fact_uses_original_quote_instead_of_model_paraphrase(
@@ -559,6 +811,38 @@ def test_failed_understanding_has_versioned_review_and_bounded_recovery(
     assert state == ("pending" if decision == "retry" else "done")
     assert payload["attempts"] == (0 if decision == "retry" else 5)
     assert payload["revision"] > item["revision"]
+
+
+def test_rate_limited_observation_resumes_with_the_same_source_and_retry_budget(
+    harness: tuple[TestClient, RuntimeContainer, str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from chatwaifu_runtime.information import service
+    from chatwaifu_runtime.providers.model_config import ExtractionRateLimited
+
+    c, r, session, device = harness
+    assert c.portal is not None
+    activate(c, session, device)
+    now = 0
+    monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=lambda: now))
+    complete = r.model_configurations.complete
+
+    async def limited(*args: object) -> str:
+        raise ExtractionRateLimited("")
+
+    monkeypatch.setattr(r.model_configurations, "complete", limited)
+    assert not c.portal.call(r.harness.run_once)
+    assert r.information.retry_after_seconds() == 300
+    pending = c.portal.call(r.harness.repository.claim)
+    assert pending is not None and pending.attempts == 0
+    assert pending.evidence.reference == "source:seed"
+    c.portal.call(r.harness.repository.release_observation, pending)
+    monkeypatch.setattr(r.model_configurations, "complete", complete)
+    assert not c.portal.call(r.harness.run_once)
+    now = 300
+    assert c.portal.call(r.harness.run_once)
+    assert c.portal.call(r.harness.repository.claim) is None
 
 
 def test_cancelled_understanding_releases_lease_without_spending_retry_budget(
@@ -907,8 +1191,9 @@ def test_missing_facts_use_bounded_shared_context_with_real_evidence(
     monkeypatch.setattr(r.model_configurations, "complete", complete)
     c.portal.call(r.database.execute, "UPDATE harness_observations SET available_at=0", ())
     if revoke_context:
-        with pytest.raises(ValueError, match="understanding_context_changed"):
-            c.portal.call(r.harness.run_once)
+        assert not c.portal.call(r.harness.run_once)
+        pending = c.portal.call(r.harness.repository.claim)
+        assert pending and pending.attempts == 0
         assert len(calls) == 2
         assert c.portal.call(r.harness.repository.work_items, "local") == []
         return
@@ -1052,11 +1337,65 @@ def test_handoff_requires_drained_native_leases(
     assert response.status_code == 422
 
 
-@pytest.mark.parametrize("binding_recheck", [False, True])
+def _test_calendar(
+    c: TestClient, runtime: RuntimeContainer, account: str, monkeypatch: pytest.MonkeyPatch
+) -> list[str]:
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from chatwaifu_runtime.persistence.sqlite_personal_assistant import SQLiteAssistantRepository
+    from chatwaifu_runtime.personal_assistant.accounts import (
+        AccountStatus,
+        GoogleAccountService,
+        GoogleClient,
+    )
+    from chatwaifu_runtime.personal_assistant.agenda import AgendaService
+    from chatwaifu_runtime.personal_assistant.google_calendar import Calendar, GoogleCalendarAdapter
+    from chatwaifu_runtime.personal_assistant.repository import WriteDestination
+    from chatwaifu_runtime.runtime_skills.execution_context import authorized_action
+
+    calls: list[str] = []
+    event: JsonObject = {}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        assert "/calendars/calendar/events" in request.url.path
+        if request.method == "POST":
+            assert not event
+            event.update(json.loads(request.content), status="confirmed", etag="v1")
+            action = authorized_action.get()
+            assert action and event["id"] == action.hex
+        else:
+            assert request.method == "GET" and request.url.path.endswith("/" + str(event["id"]))
+        return httpx.Response(200, json=event)
+
+    assert c.portal is not None
+    repo = SQLiteAssistantRepository(runtime.database)
+    c.portal.call(repo.connect, "local", account, "fixture-only")
+    c.portal.call(repo.add_calendar, "local", account, Calendar("calendar", "测试", "UTC", "owner"))
+    c.portal.call(repo.select, "local", account, "calendar", True)
+    c.portal.call(
+        repo.set_destination,
+        "local",
+        WriteDestination("calendar", "google", account, "calendar", None),
+    )
+    app = runtime.personal_assistant
+    app._adapter = GoogleCalendarAdapter(transport=httpx.MockTransport(handle))
+    app.accounts = GoogleAccountService(repo, AsyncMock(), app._adapter, GoogleClient("fixture"))
+    monkeypatch.setattr(
+        app.accounts, "status", AsyncMock(return_value=(AccountStatus(account, "connected", True),))
+    )
+    monkeypatch.setattr(app.accounts, "_access", AsyncMock(return_value="synthetic"))
+    app.agenda = AgendaService(repo, app.accounts, None)
+    app.state = "ready"
+    return calls
+
+
+@pytest.mark.parametrize("flow", ["automatic", "binding_recheck", "confirmed", "todo_only"])
 def test_live_source_uses_existing_task_kernel_and_stable_operation_id(
     harness: tuple[TestClient, RuntimeContainer, str, str],
     monkeypatch: pytest.MonkeyPatch,
-    binding_recheck: bool,
+    flow: str,
 ) -> None:
     import asyncio
     from datetime import UTC, datetime, timedelta
@@ -1068,15 +1407,17 @@ def test_live_source_uses_existing_task_kernel_and_stable_operation_id(
         LlmToolCall,
         LlmToolCallRequested,
     )
-    from chatwaifu_runtime.runtime_skills.execution_context import authorized_action
 
     c, r, s, d = harness
-
+    assert c.portal is not None
+    binding_recheck = flow == "binding_recheck"
+    confirmed = flow == "confirmed"
     account = str(UUID(int=1))
     calendar_scope = account + "/calendar"
+    todo_scope = account + "/tasks"
 
     async def resources(session: UUID):
-        return {"calendar_ids": [calendar_scope], "tasklist_ids": []}
+        return {"calendar_ids": [calendar_scope], "tasklist_ids": [todo_scope]}
 
     monkeypatch.setattr(r.harness, "resources", resources)
     activate(c, s, d, [{"kind": "knowledge", "reference": "source:seed", "revision": 1}])
@@ -1087,7 +1428,8 @@ def test_live_source_uses_existing_task_kernel_and_stable_operation_id(
             "goal": "维护我的日程",
             "room_ids": [ROOM],
             "allowed_skill_ids": ["agenda.manage"],
-            "calendar_ids": [calendar_scope],
+            "calendar_ids": [] if flow == "todo_only" else [calendar_scope],
+            "tasklist_ids": [todo_scope] if flow == "todo_only" else [],
             "allow_writes": True,
             "shadow": False,
         },
@@ -1097,7 +1439,7 @@ def test_live_source_uses_existing_task_kernel_and_stable_operation_id(
     end = start + timedelta(hours=1)
 
     async def complete(role: str, system: str, user: str) -> str:
-        message = next(value for value in json.loads(user)["records"] if not value["context_only"])
+        refs = [v["ref"] for v in json.loads(user)["records"] if not v["context_only"]]
         return json.dumps(
             {
                 "items": [
@@ -1106,7 +1448,10 @@ def test_live_source_uses_existing_task_kernel_and_stable_operation_id(
                         "kind": "event",
                         "importance": "high",
                         "reason": "明确日程",
-                        "source_refs": [message["ref"]],
+                        "source_refs": refs,
+                        "remind_at": (start - timedelta(minutes=10)).isoformat()
+                        if confirmed
+                        else None,
                         "involvement": "self",
                         "details": "明天开会",
                         "starts_at": start.isoformat(),
@@ -1120,36 +1465,15 @@ def test_live_source_uses_existing_task_kernel_and_stable_operation_id(
         assert "task" in situation["available_actions"]
         assert situation["task"]["goal"] == "维护我的日程"
         assert situation["standing_authority"]["source_in_scope"] is True
+        if confirmed and situation["work_item"]["acceptance"] == "pending":
+            return DecisionRecord(action="wait", reason="等主人确认", source_refs=list(refs))
         return DecisionRecord(
             action="task", goal="创建日程", reason="主人已委托维护日程", source_refs=list(refs)
         )
 
     monkeypatch.setattr(r.model_configurations, "complete", complete)
     monkeypatch.setattr(r.behavior_decisions, "decide", decide)
-    calls: list[UUID | None] = []
-
-    async def manage(session: str, arguments: Any) -> dict[str, Any]:
-        assert arguments["account_id"] == account
-        assert arguments["collection_id"] == "calendar"
-        calls.append(authorized_action.get())
-        return {
-            "provider": "google",
-            "verified": True,
-            "state": "saved",
-            "item": {
-                "id": "verified-event",
-                "title": arguments["title"],
-                "start": {"timestamp": start.isoformat()},
-                "end": {"timestamp": end.isoformat()},
-            },
-        }
-
-    monkeypatch.setitem(r.runtime_skills._builtin._session_handlers, "agenda_manage", manage)
-
-    def available(skill: str, name: str) -> None:
-        return None
-
-    monkeypatch.setattr(r.capabilities, "_availability", available)
+    calls = _test_calendar(c, r, account, monkeypatch)
 
     class AgendaModel:
         kind = "scripted"
@@ -1167,9 +1491,10 @@ def test_live_source_uses_existing_task_kernel_and_stable_operation_id(
                         "verify",
                         "verify_completion",
                         {
-                            "complete": True,
-                            "evidence_keys": [operations[-1]["step_key"]],
-                            "remaining_work": "",
+                            "complete": bool(operations),
+                            "evidence_keys": [op["step_key"] for op in operations],
+                            "remaining_work": "" if operations else "需要日历授权",
+                            "blocked_on": None if operations else "authorization",
                         },
                     )
                 )
@@ -1203,17 +1528,36 @@ def test_live_source_uses_existing_task_kernel_and_stable_operation_id(
                     )
                 )
             else:
-                yield LlmTextDelta("日程已建立并核验。")
+                yield LlmTextDelta("手机已呈现提醒。" if confirmed else "日程已建立并核验。")
             yield LlmResponseCompleted("tool_calls" if tool_finish else "stop")
 
     model = AgendaModel()
     r.agent_tasks.model_factory = lambda: model
     assert push(c, s, d, source("source:live-event", "明天开会"), epoch=2).status_code == 200
-    assert c.portal is not None
+    if confirmed:
+        update = source("source:end", "开一小时，提前十分钟提醒。")
+        for _ in range(2):
+            assert push(c, s, d, update, epoch=2).status_code == 200
+    c.portal.call(r.database.execute, "UPDATE harness_observations SET available_at=0")
+    assert c.portal.call(r.harness.run_once)
+    params = {"session_id": s}
+    path = "/v1/personal-assistant/work-items"
+    if confirmed:
+        (work,) = c.get(path, params=params).json()["items"]
+        assert {e["reference"]: e["revision"] for e in work["evidence"]} == {
+            "source:live-event": 1,
+            "source:end": 1,
+        }
+        assert not calls and work["task_id"] is None
+        command = dict(
+            params, operation_id=str(uuid4()), action="confirm", expected_revision=work["revision"]
+        )
+        for _ in range(2):
+            response = c.post(path + "/" + work["work_item_id"], json=command)
+            assert response.json()["state"] == "waiting" and not calls
+        c.portal.call(r.harness.reconcile)
 
     async def run() -> None:
-        await r.database.execute("UPDATE harness_observations SET available_at=0")
-        assert await r.harness.run_once()
         rows = await r.harness.repository.work_items("local")
         assert len(rows) == 1 and rows[0].task_id
         worker = r.agent_tasks._workers.get(rows[0].task_id)
@@ -1221,7 +1565,16 @@ def test_live_source_uses_existing_task_kernel_and_stable_operation_id(
             async with asyncio.timeout(5):
                 await worker
         pending = await r.harness.repository.work_item(rows[0].work_item_id)
+        if flow == "todo_only":
+            denied = await r.agent_tasks.repository.get(rows[0].task_id)
+            assert denied and denied.state.value == "waiting_authorization"
+            assert denied.result_text == "需要日历授权"
+            assert not calls and pending is not None and not pending.bindings
+            return
         assert pending is not None and pending.state == "waiting" and pending.bindings
+        if confirmed:
+            await r.harness.reconcile()
+            return
         if binding_recheck:
             # A later native readback of the same object supersedes its write
             # receipt. Replay both durable facts, as restart reconciliation does.
@@ -1292,7 +1645,49 @@ def test_live_source_uses_existing_task_kernel_and_stable_operation_id(
         assert not await r.harness.run_once()
 
     c.portal.call(run)
-    assert len(calls) == 1 and calls[0] is not None
+    if flow == "todo_only":
+        grant = intent.json()
+        revoked = c.post(
+            "/v1/agent/intents/" + grant["intent_id"],
+            json={**params, "action": "revoke", "expected_revision": grant["revision"]},
+        )
+        assert revoked.status_code == 200
+        c.portal.call(r.harness.reconcile)
+        c.portal.call(r.harness.reconcile)
+        (blocked,) = c.get(path, params=params).json()["items"]
+        assert blocked["acceptance"] == "pending"
+        assert not c.portal.call(
+            r.knowledge.repository.get, "local", "harness:" + blocked["work_item_id"]
+        )
+        return
+    if confirmed:
+        (saved,) = c.get(path, params=params).json()["items"]
+        task_path = "/v1/agent/tasks/" + saved["task_id"]
+        waiting = c.get(task_path, params=params).json()
+        assert waiting["state"] == "waiting_event"
+        assert "手机已呈现" not in (waiting["result_text"] or "")
+        assert saved["acceptance"] == "human"
+        c.portal.call(r.agent_tasks.stop)
+        c.portal.call(r.agent_tasks.start)
+        sync = "/v1/personal-information/sync/"
+        batch = c.get(sync + "pull", params={**params, "device_id": d}).json()
+        record = [v["value"] for v in batch["changes"] if v["value"].get("kind") == "event"][-1]
+        ack: dict[str, Any] = {**params, "device_id": d, "cursor": batch["cursor"]}
+        assert c.post(sync + "ack", json=ack).status_code == 200
+        c.portal.call(r.harness.reconcile)
+        assert c.get(task_path, params=params).json()["state"] == "waiting_event"
+        ack["applied"] = [{"record_id": record["record_id"], "revision": record["revision"]}]
+        for _ in range(2):
+            assert c.post(sync + "ack", json=ack).status_code == 200
+            c.portal.call(r.harness.reconcile)
+        assert c.get(task_path, params=params).json()["state"] == "succeeded"
+        (opened,) = c.get(path, params=params).json()["items"]
+        assert opened["acceptance"] == "human" and not opened["waiting_reason"]
+        (occurrence,) = c.get("/v1/personal-assistant/reminder-occurrences", params=params).json()[
+            "items"
+        ]
+        assert occurrence["state"] == "accepted" and occurrence["presented_at"] is None
+    assert calls == ["POST", "GET"]
 
 
 def test_bound_edit_is_a_persistent_proposal_not_an_unverified_local_change(
@@ -1342,6 +1737,12 @@ def test_bound_edit_is_a_persistent_proposal_not_an_unverified_local_change(
 
     async def no_inline_task(*args: Any, **kwargs: Any):
         raise AssertionError("Submission must return before task preparation or external access")
+
+    with monkeypatch.context() as local:
+        local.setattr(r.knowledge, "local_only", True)
+        denied = c.post("/v1/personal-assistant/work-items/work:bound", json=body)
+        assert denied.status_code == 403
+        assert not c.portal.call(r.harness.repository.pending_commands, "local")
 
     with monkeypatch.context() as pending:
         pending.setattr(r.agent_tasks, "create", no_inline_task)
@@ -1465,6 +1866,13 @@ def test_cancelled_unknown_operation_is_read_back_without_restarting_goal(
     monkeypatch.setattr(r.agent_tasks, "_launch", launches.append)
 
     async def recover(task: Any, step: Any):
+        if task.state.value != "cancelled":
+            # Cancellation audits the unknown effect while the original read is in flight.
+            await r.agent_tasks.action(
+                task.task_id,
+                UUID(s),
+                AgentTaskAction(action="cancel", expected_revision=task.revision),
+            )
         return {"provider": "google", "verified": True, "item": {"id": "actual"}}
 
     monkeypatch.setattr(r.agent_tasks, "operation_recoverer", recover)
@@ -1479,9 +1887,6 @@ def test_cancelled_unknown_operation_is_read_back_without_restarting_goal(
                 ),
             )
         )
-        task = await r.agent_tasks.action(
-            task.task_id, UUID(s), AgentTaskAction(action="cancel", expected_revision=task.revision)
-        )
         await r.agent_tasks.repository.begin_step(
             task.task_id,
             "lost",
@@ -1495,7 +1900,7 @@ def test_cancelled_unknown_operation_is_read_back_without_restarting_goal(
             },
         )
         launches.clear()
-        assert await r.agent_tasks.recover_uncertain(task.task_id, audit_only=True)
+        assert not await r.agent_tasks.recover_uncertain(task.task_id)
         latest = await r.agent_tasks.repository.get(task.task_id)
         assert latest is not None and latest.state.value == "cancelled"
         assert launches == []
@@ -1582,32 +1987,52 @@ def test_newer_metadata_does_not_present_the_same_reminder_twice(
             evidence=[EvidenceRef(kind="knowledge", reference="source:seed", revision=1)],
             updated_at=datetime.now(UTC),
         )
+        assert await r.harness.repository.save_work(work, 0)
+        await r.harness.publish_work(work)
+        record = await r.knowledge.repository.get("local", "harness:" + work.work_item_id)
+        assert record
         occurrence = await r.harness.repository.reminder(work)
         assert occurrence is not None
         async with r.database.transaction() as connection:
-            await native_receipt_in(
-                connection,
-                "local",
-                uuid4(),
-                {
-                    "occurrence_id": occurrence["occurrence_id"],
-                    "state": "presented",
-                    "observed_at": datetime.now(UTC).isoformat(),
-                },
-            )
+            for device, identifier, revision, state in (
+                (uuid4(), record.record_id, record.revision, "presented"),
+                (uuid4(), record.record_id, record.revision, "completed"),
+                (UUID(d), "source:seed", 1, "presented"),
+                (UUID(d), record.record_id, record.revision + 1, "presented"),
+            ):
+                await native_receipt_in(
+                    connection,
+                    "local",
+                    device,
+                    {
+                        "occurrence_id": occurrence["occurrence_id"],
+                        "state": state,
+                        "observed_at": int(time.time() * 1000),
+                    },
+                    record_id=identifier,
+                    revision=revision,
+                )
         unchanged = await r.harness.repository.reminder(work)
         assert unchanged is not None and unchanged["state"] == "scheduled"
         async with r.database.transaction() as connection:
-            await native_receipt_in(
-                connection,
-                "local",
-                UUID(d),
-                {
-                    "occurrence_id": occurrence["occurrence_id"],
-                    "state": "presented",
-                    "observed_at": datetime.now(UTC).isoformat(),
-                },
-            )
+            now = int(time.time() * 1000)
+            for state, observed in (
+                ("presented", now),
+                ("blocked", now - 2),
+                ("outcome_unknown", now - 1),
+            ):
+                await native_receipt_in(
+                    connection,
+                    "local",
+                    UUID(d),
+                    {
+                        "occurrence_id": occurrence["occurrence_id"],
+                        "state": state,
+                        "observed_at": observed,
+                    },
+                    record_id=record.record_id,
+                    revision=record.revision,
+                )
         changed = await r.harness.repository.reminder(
             work.model_copy(update={"revision": 2, "title": "提交作业"})
         )
@@ -1618,6 +2043,61 @@ def test_newer_metadata_does_not_present_the_same_reminder_twice(
         )
 
     c.portal.call(exercise)
+
+
+def test_interrupted_delivery_requires_the_matching_rule_and_current_task(
+    harness: tuple[TestClient, RuntimeContainer, str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+    from unittest.mock import AsyncMock
+
+    from chatwaifu_protocol.agent import AgentTask, AgentTaskAction
+    from chatwaifu_runtime.agent.verification import CompletionGate
+
+    c, r, s, d = harness
+    assert c.portal is not None
+    activate(c, s, d, [{"kind": "knowledge", "reference": "source:seed", "revision": 1}])
+    run = c.post(
+        f"/v1/sessions/{s}/skill-runs",
+        json={
+            "skill_id": "work.manage",
+            "capability": "execute",
+            "arguments": {
+                "title": "交作业",
+                "kind": "todo",
+                "remind_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+            },
+        },
+    ).json()
+    assert run["state"] == "waiting_for_confirmation"
+    confirmation = "/v1/skill-confirmations/" + run["confirmation_request_id"]
+    assert c.post(confirmation, json={"decision": "allow_once"}).status_code == 200
+    terminal = c.portal.call(r.runtime_skills.wait_for_terminal, UUID(run["skill_run_id"]))
+    assert terminal.state.value == "succeeded"
+    (work,) = c.portal.call(r.harness.repository.work_items, "local")
+    assert work.task_id and work.acceptance == "human"
+    tasks = r.agent_tasks
+    # Direct owner reminders can still check local receipts under local-only policy.
+    monkeypatch.setattr(tasks, "knowledge_local_only", True)
+    monkeypatch.setattr(r.knowledge, "local_only", True)
+    # A restart between creating the wait and saving the execution proof must
+    # never be mistaken for the device having acknowledged the plan.
+    with monkeypatch.context() as partial:
+        partial.setattr(tasks.repository, "steps", AsyncMock(return_value=[]))
+        assert not c.portal.call(tasks.complete_delivery, work.task_id)
+
+    async def cancel_during_check(current: AgentTask, steps: list[JsonObject]) -> CompletionGate:
+        await tasks.action(
+            current.task_id,
+            UUID(s),
+            AgentTaskAction(action="cancel", expected_revision=current.revision),
+        )
+        return CompletionGate("迟到的设备回执", delivery_verified=True)
+
+    monkeypatch.setattr(tasks, "completion_validator", cancel_during_check)
+    assert not c.portal.call(tasks.complete_delivery, work.task_id)
+    final = c.portal.call(tasks.get, work.task_id, UUID(s))
+    assert final.state.value == "cancelled" and not final.result_text
 
 
 def test_provider_change_updates_matter_and_relative_reminder_without_a_model(
@@ -1957,12 +2437,13 @@ def test_changed_source_requeues_its_unprocessed_coalesced_neighbors(
         await r.database.execute(
             "UPDATE harness_observations SET available_at=0 WHERE state='pending'"
         )
-        with pytest.raises(ValueError, match="source_batch_changed"):
-            await r.harness.run_once()
+        assert not await r.harness.run_once()
         pending = await r.database.fetchall(
-            "SELECT state FROM harness_observations WHERE reference='source:neighbor'"
+            "SELECT state,json_extract(payload,'$.attempts') FROM harness_observations "
+            "WHERE reference='source:neighbor'"
         )
-        assert pending[0][0] == "pending"
+        assert tuple(pending[0]) == ("pending", 0)
+        assert not await r.harness.repository.work_items("local")
         receipts = await r.harness.repository.progress("local", 0)
         assert not any(row["reference"] == "source:neighbor" for row in receipts)
         await r.database.execute(
@@ -2086,6 +2567,7 @@ def test_matching_an_uncancelled_event_does_not_verify_a_cancellation(
                 {
                     "work_item_id": work.work_item_id,
                     "skill_id": "work.match",
+                    "state": "settled",
                     "ok": True,
                     "snapshot": {
                         "result": {

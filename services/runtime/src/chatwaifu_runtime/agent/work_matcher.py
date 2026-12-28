@@ -34,12 +34,18 @@ class WorkMatcher:
         self.harness, self.integration = harness, integration
 
     async def __call__(self, session_id: str, arguments: JsonObject) -> JsonObject:
+        if self.harness.knowledge.local_only:
+            raise SkillExecutionError("knowledge_local_only", "本地模式下不关联外部日历。")
         binding_saved = False
         try:
             args = MatchArguments.model_validate(arguments)
             owner = await self.harness.owner(UUID(session_id))
             task_id = authorized_task.get()
             task = await self.harness.tasks.repository.get(task_id) if task_id else None
+            if task_id and task is None:
+                raise PermissionError("task_no_longer_current")
+            if task is not None:
+                await self.harness.validate_task(task)
             identifier = task.work_item_id if task else args.work_item_id
             work = await self.harness.repository.work_item(identifier) if identifier else None
             if (
@@ -56,7 +62,7 @@ class WorkMatcher:
             scopes = task.authorization.calendar_ids if task else [f"{account}/{args.calendar_id}"]
             if (
                 task
-                and args.calendar_id not in scopes
+                and (task.authorization.intent_id is not None or args.calendar_id not in scopes)
                 and f"{account}/{args.calendar_id}" not in scopes
             ):
                 raise PermissionError("calendar_outside_task_grant")

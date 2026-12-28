@@ -8,6 +8,7 @@ import java.util.UUID;
 /** Runtime connection credentials are separate from optional standalone model credentials. */
 public final class BackendSettings {
   private final ApiSettings secret;
+  private final SharedPreferences knowledge;
   private final SharedPreferences prefs;
 
   public BackendSettings(Context context) {
@@ -16,6 +17,7 @@ public final class BackendSettings {
 
   BackendSettings(Context context, String name, String alias) {
     secret = new ApiSettings(context, name, alias);
+    knowledge = context.getSharedPreferences("knowledge", Context.MODE_PRIVATE);
     prefs = context.getSharedPreferences(name, Context.MODE_PRIVATE);
   }
 
@@ -61,6 +63,20 @@ public final class BackendSettings {
     if (!prefs.edit().putString("owner_session", session).putBoolean("connected", true).commit())
       throw new IllegalStateException("连接状态保存失败");
   }
+
+  boolean rememberMode(String session, org.json.JSONObject status) {
+    synchronized (ConversationPolicy.SEND_LOCK) {
+      if (session.isEmpty() || !session.equals(session())) throw new IllegalStateException("连接已变化");
+      boolean paused = !Boolean.FALSE.equals(status.opt("local_only"));
+      String old = knowledge.getString("local_only_session", "");
+      String next = paused ? session : "";
+      if (!old.equals(next)) knowledge.edit().putString("local_only_session", next)
+          .putLong("mode_epoch", modeEpoch() + 1).commit();
+      return paused;
+    }
+  }
+
+  long modeEpoch() { return knowledge.getLong("mode_epoch", 0); }
 
   public static String normalize(String raw) throws Exception {
     String normalized = OpenAiClient.normalizeBase(raw);

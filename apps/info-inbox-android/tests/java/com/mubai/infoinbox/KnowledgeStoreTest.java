@@ -180,6 +180,27 @@ public class KnowledgeStoreTest {
   }
 
   @Test
+  public void localOnlyAnalysisPauseIsScopedToTheCurrentConnection() throws Exception {
+    String session = UUID.randomUUID().toString();
+    BackendSettings backend = new BackendSettings(context);
+    backend.connected(session);
+    context.getSharedPreferences("knowledge", Context.MODE_PRIVATE).edit()
+        .putString("local_only_session", session).commit();
+    assertTrue(AnalysisRouting.localOnly(context));
+    assertEquals(0, AnalysisEngine.runWave(context, true));
+    assertTrue(AnalysisEngine.run(context).contains("已暂停"));
+    backend.connected(UUID.randomUUID().toString());
+    assertFalse(AnalysisRouting.localOnly(context));
+    assertTrue(backend.rememberMode(backend.session(), new JSONObject()));
+    assertTrue(AnalysisRouting.localOnly(context));
+    long epoch = backend.modeEpoch();
+    assertFalse(backend.rememberMode(backend.session(), new JSONObject().put("local_only", false)));
+    assertTrue(backend.modeEpoch() > epoch);
+    assertThrows(IllegalStateException.class,
+        () -> backend.rememberMode(session, new JSONObject().put("local_only", false)));
+  }
+
+  @Test
   public void collectedRuntimeSourceUsesTimelyConnectionWithoutLegacyIntake() {
     readyRuntimeConnection(true);
     new CollectorReceiver().onReceive(context,
@@ -317,9 +338,133 @@ public class KnowledgeStoreTest {
     memory.close();
     memory = new MemoryStore(context, name);
     store = new KnowledgeStore(memory, "https://fixture.invalid");
-    assertEquals(9, memory.getReadableDatabase().getVersion());
+    assertEquals(10, memory.getReadableDatabase().getVersion());
     assertEquals("已有的长期记忆", memory.list().getJSONObject(0).getString("title"));
     assertEquals(0, store.mutations().length());
+  }
+
+  @Test
+  public void schemaNineUpgradeIndexesLocalLookupsWithoutLosingPendingSources() throws Exception {
+    store.intake(new JSONArray().put(source("升级前待同步")));
+    String operation = store.mutations().getJSONObject(0).getString("operation_id");
+    memory.getWritableDatabase().execSQL("DROP INDEX knowledge_shadow_local");
+    memory.getWritableDatabase().execSQL("DROP INDEX knowledge_outbox_priority");
+    memory.getWritableDatabase().setVersion(9);
+    memory.close();
+    memory = new MemoryStore(context, name);
+    store = new KnowledgeStore(memory, "https://fixture.invalid");
+    assertEquals(operation, store.mutations().getJSONObject(0).getString("operation_id"));
+    try (android.database.Cursor plan = store.db.rawQuery(
+        "EXPLAIN QUERY PLAN SELECT payload FROM knowledge_shadow WHERE space=? AND local_id=?"
+            + " AND local_id<>'' AND revision>0 LIMIT 1", new String[] {store.space, "missing"})) {
+      assertTrue(plan.moveToFirst());
+      assertTrue(plan.getString(3).contains("knowledge_shadow_local"));
+    }
+  }
+
+  @Test
+  public void unavailableServicePreservesRetryBudgetAndBacksOffOncePerWave() throws Exception {
+    OrganizerStore organizer = new OrganizerStore(memory);
+    long now = System.currentTimeMillis();
+    organizer.enqueue(new JSONArray().put(source("待整理").put("type", 1)));
+    store.db.execSQL("UPDATE queued_sources SET retries=4");
+    for (int minutes : new int[] {5, 10, 20, 40, 60, 60}) {
+      JSONObject batch = organizer.claim(now, 0);
+      organizer.fail(batch.getString("id"), now, false, "model_unavailable");
+      AnalysisEngine.deferService(context, now);
+      AnalysisEngine.deferService(context, now + 50);
+      assertEquals(minutes * 60000L, AnalysisEngine.retryDelay(context, now));
+      now += minutes * 60000L;
+      assertEquals(0, AnalysisEngine.retryDelay(context, now));
+    }
+    try (Cursor c = store.db.rawQuery("SELECT state,retries FROM queued_sources", null)) {
+      assertTrue(c.moveToFirst());
+      assertEquals("pending", c.getString(0));
+      assertEquals(4, c.getInt(1));
+    }
+    AnalysisEngine.resetBackoff(context);
+    AnalysisEngine.deferService(context, now);
+    assertEquals(300000L, AnalysisEngine.retryDelay(context, now));
+    AnalysisEngine.resetBackoff(context);
+  }
+
+  @Test
+  public void modelLimitWaitsWithoutChargingTheSourceOrConfusingOwnership() throws Exception {
+    RuntimeBackendClient.AnalysisFailure limited =
+        RuntimeBackendClient.unavailable("information_model_rate_limited", 420);
+    assertEquals("model_rate_limited", limited.code);
+    AnalysisEngine.deferService(context, 1000, limited.retryAfterMs);
+    assertEquals(420000L, AnalysisEngine.retryDelay(context, 1000));
+    assertEquals("backend_unavailable", RuntimeBackendClient.unavailable("proxy text", 0).code);
+    assertThrows(RuntimeBackendClient.AnalysisBusy.class,
+        () -> RuntimeBackendClient.unavailable("information_analysis_busy", 0));
+    OrganizerStore organizer = new OrganizerStore(memory);
+    organizer.enqueue(new JSONArray().put(source("待整理").put("type", 1)));
+    long now = System.currentTimeMillis();
+    for (String code : new String[] {limited.code,
+        RuntimeBackendClient.unavailable("information_processing_moved", 0).code}) {
+      JSONObject batch = organizer.claim(now, 0);
+      organizer.fail(batch.getString("id"), now, false, code);
+      now += 60000;
+    }
+    assertEquals(0, android.database.DatabaseUtils.longForQuery(store.db,
+        "SELECT retries FROM queued_sources", null));
+    AnalysisEngine.resetBackoff(context);
+  }
+
+  @Test
+  public void staleReceiptNeedsAnExactLiveReadbackBeforeAdvancing() throws Exception {
+    store.intake(new JSONArray().put(source("不可替换的原文")));
+    JSONObject op = store.mutations().getJSONObject(0);
+    JSONObject current = new JSONObject(op.getJSONObject("record").toString())
+        .put("revision", 1).put("deleted", false).put("updated_at", 100)
+        .put("due_date", JSONObject.NULL).put("sync", new JSONObject());
+    assertFalse(store.reconcileSource(op, new JSONObject(current.toString()).put("text", "另一版本")));
+    assertThrows(IllegalStateException.class, () -> store.receiveReceipt(new JSONObject()
+        .put("status", "accepted").put("operation_id", op.getString("operation_id"))
+        .put("record_id", current.getString("record_id"))
+        .put("record", new JSONObject(current.toString()).put("text", "错配回执"))));
+    assertFalse(store.reconcileSource(op, new JSONObject(current.toString()).put("revision", 2)));
+    assertFalse(store.reconcileSource(op, new JSONObject(current.toString()).put("deleted", true)));
+    assertFalse(store.reconcileSource(new JSONObject(op.toString()).put("operation_id", "later"), current));
+    assertEquals(op.getString("operation_id"), store.mutations().getJSONObject(0).getString("operation_id"));
+    KnowledgeSync.CatchUp progress = new KnowledgeSync.CatchUp();
+    progress.checkReceipt(store, op);
+    assertFalse("A rejected readback must not extend the job", progress.advanced);
+    assertTrue(store.reconcileSource(op, current));
+    progress.checkReceipt(store, op);
+    assertTrue("A verified prefix permits another bounded cycle", progress.advanced);
+    assertEquals(0, store.mutations().length());
+    assertEquals(1, store.applied().length());
+    assertEquals(1, store.shadow(current.getString("record_id")).getInt("revision"));
+  }
+
+  @Test
+  public void interruptedHistoryBatchRollsBackAndResumesOnce() throws Exception {
+    JSONObject first = source("旧消息一").put("msg_id", 111);
+    JSONObject second = source("旧消息二").put("msg_id", 112);
+    JSONArray interrupted = new JSONArray() {
+      @Override public JSONObject getJSONObject(int index) throws org.json.JSONException {
+        if (index == 0) Thread.currentThread().interrupt();
+        return super.getJSONObject(index);
+      }
+    };
+    interrupted.put(first).put(second);
+    try {
+      store.intake(interrupted);
+      fail("interrupted intake committed");
+    } catch (InterruptedException expected) {
+      // The transaction includes the native locator as well as the outbox operation.
+    } finally {
+      Thread.interrupted();
+    }
+    assertEquals(0, store.mutations().length());
+    assertEquals(0, android.database.DatabaseUtils.queryNumEntries(store.db, "knowledge_sources"));
+    JSONArray resumed = new JSONArray().put(first).put(second);
+    assertTrue(store.intake(resumed));
+    store.intake(resumed);
+    assertEquals(2, store.mutations().length());
+    assertEquals(2, android.database.DatabaseUtils.queryNumEntries(store.db, "knowledge_sources"));
   }
 
   @Test
@@ -347,7 +492,7 @@ public class KnowledgeStoreTest {
     memory.close();
     memory = new MemoryStore(context, name);
     store = new KnowledgeStore(memory, "https://fixture.invalid");
-    assertEquals(9, memory.getReadableDatabase().getVersion());
+    assertEquals(10, memory.getReadableDatabase().getVersion());
     assertEquals("用户已确认", memory.list().getJSONObject(0).getString("title"));
     String base = MemoryStore.reference(original);
     memory.getWritableDatabase().execSQL(
@@ -406,6 +551,66 @@ public class KnowledgeStoreTest {
         .put("conversation_title", "合成会话");
   }
 
+  @Test
+  public void chargedArchiveRespectsUploadLimitAndExclusionWithoutAcknowledgingRows()
+      throws Exception {
+    JSONArray batch = new JSONArray();
+    for (int i = 1; i <= 105; i++) batch.put(source("补录").put("msg_id", i));
+    assertTrue(store.intake(batch));
+    assertEquals(30, store.mutations(true, false).length());
+    JSONArray fast = store.mutations(true, false, true);
+    assertEquals(100, fast.length());
+    assertEquals(fast.getJSONObject(0).getString("operation_id"),
+        store.mutations(true, false, true).getJSONObject(0).getString("operation_id"));
+    new ConversationPolicy(memory).set(source("补录"), true);
+    assertEquals(0, store.mutations(true, false, true).length());
+  }
+
+  @org.junit.Test
+  public void handoffUsesOnlyMappedLiveRoomsAndHonorsLocalExclusion() throws Exception {
+    JSONObject included = source("已同步"), denied = source("排除").put("talker", "denied");
+    String room = store.registerRoom(included);
+    String blocked = store.registerRoom(denied);
+    store.registerRoom(source("未同步").put("talker", "pending"));
+    new ConversationPolicy(memory).set(denied, true);
+    JSONObject status = new JSONObject().put("eligible_room_ids",
+        new JSONArray().put(room).put(blocked).put("unknown"));
+    assertEquals(java.util.Collections.singleton(room), RuntimeProcessing.handoffRooms(store, status));
+    assertTrue(RuntimeProcessing.handoffRooms(store,
+        new JSONObject().put("eligible_room_ids", new JSONArray())).isEmpty());
+    assertEquals(2, RuntimeProcessing.handoffRooms(store, new JSONObject()).size());
+  }
+
+  @Test
+  public void processingReceiptRequiresEveryUploadedPartOfTheSameNativeVersion() throws Exception {
+    JSONObject original = source("长".repeat(60001)).put("type", 1);
+    OrganizerStore organizer = new OrganizerStore(memory);
+    organizer.enqueue(new JSONArray().put(original));
+    store.intake(new JSONArray().put(original));
+    JSONArray batch = store.mutations();
+    assertEquals(2, batch.length());
+    for (int i = 0; i < 2; i++) {
+      JSONObject op = batch.getJSONObject(i);
+      JSONObject receipt = new JSONObject().put("revision", 1)
+          .put("reference", op.getJSONObject("record").getString("record_id"));
+      RuntimeProcessing.applyProgress(store, new JSONObject().put("next_cursor", i + 1)
+          .put("items", new JSONArray().put(receipt)));
+      assertEquals(0, organizer.queueStats().optInt("done"));
+      accept(op, 1);
+    }
+    assertEquals(21, organizer.queueStats().getInt("done"));
+    store.db.execSQL("UPDATE queued_sources SET state='failed',retries=4 WHERE segment=0");
+    RuntimeProcessing.replayReceipts(store);
+    assertEquals(21, organizer.queueStats().getInt("done"));
+    organizer.enqueue(new JSONArray().put(source("新版本").put("type", 1)));
+    JSONObject late = new JSONObject().put("revision", 1)
+        .put("reference", batch.getJSONObject(0).getJSONObject("record").getString("record_id"));
+    RuntimeProcessing.applyProgress(store, new JSONObject().put("next_cursor", 3)
+        .put("items", new JSONArray().put(late)));
+    assertEquals(1, organizer.queueStats().getInt("pending"));
+    assertEquals("3", store.meta("processing_cursor", "0"));
+  }
+
   @org.junit.Test
   public void partialOwnershipStopsOnlyPreparedOrRuntimeSources() throws Exception {
     String base="https://fixture.invalid";
@@ -442,6 +647,9 @@ public class KnowledgeStoreTest {
         .put(new JSONObject().put("room_id",nativeRoom).put("state","runtime").put("epoch",4)));
     assertTrue(RuntimeProcessing.owns(context));
     assertNull(organizer.claim(System.currentTimeMillis(),0,false));
+    assertThrows(IllegalStateException.class, () -> organizer.requireActiveBatch(batch, System.currentTimeMillis()));
+    assertThrows(IllegalStateException.class, () -> RuntimeProcessing.rememberOwnership(context, store, backend,
+        new JSONArray().put(new JSONObject().put("room_id",nativeRoom).put("state","native").put("epoch",2))));
   }
 
   @org.junit.Test
@@ -548,6 +756,26 @@ public class KnowledgeStoreTest {
   }
 
   @Test
+  public void pulledSourceBeforeRetriedReceiptIsAcknowledgedOnlyAfterCommit() throws Exception {
+    store.intake(new JSONArray().put(source("确认原文")));
+    JSONObject op = store.mutations().getJSONObject(0);
+    JSONObject server = received(op.getJSONObject("record"), 1).put("due_date", JSONObject.NULL);
+    store.applyPull(pull("record", server, 1));
+    assertEquals(0, store.applied().length());
+    assertEquals(1, store.mutations().length());
+    memory.close();
+    memory = new MemoryStore(context, name);
+    store = new KnowledgeStore(memory, "https://fixture.invalid");
+    accept(op, 1);
+    JSONArray applied = store.applied();
+    assertEquals(1, applied.length());
+    assertEquals(server.getString("record_id"), applied.getJSONObject(0).getString("record_id"));
+    assertEquals(1, applied.getJSONObject(0).getLong("revision"));
+    store.acknowledged(applied);
+    assertEquals(0, store.applied().length());
+  }
+
+  @Test
   public void immutableOperationSurvivesDatabaseReopen() throws Exception {
     store.intake(new JSONArray().put(source("周四开会")));
     JSONObject first = store.mutations().getJSONObject(0);
@@ -564,6 +792,26 @@ public class KnowledgeStoreTest {
   }
 
   @Test
+  public void manualPdfKeepsOneSourceRevisionAndHonorsRevocation() throws Exception {
+    JSONObject input = source("本机附件消息").put("type", 49);
+    String id = KnowledgeSync.preparePdf(store, input, "会议.pdf");
+    JSONObject op = store.mutations().getJSONObject(0);
+    assertEquals(id, op.getJSONObject("record").getString("record_id"));
+    assertThrows(IllegalStateException.class,
+        () -> KnowledgeSync.preparePdf(store, input, "其他.pdf"));
+    assertEquals(op.getString("operation_id"), store.pending(id).getString("operation"));
+    accept(op, 1);
+    input.put("conversation_title", "新备注");
+    assertEquals(id, KnowledgeSync.preparePdf(store, input, "会议.pdf"));
+    assertNull(store.pending(id));
+    assertEquals(1, store.shadow(id).getLong("revision"));
+    new ConversationPolicy(memory).set(input, true);
+    assertThrows(IllegalStateException.class,
+        () -> KnowledgeSync.preparePdf(store, input, "会议.pdf"));
+    assertEquals("本机附件消息", store.localSource(id).getString("content"));
+  }
+
+  @Test
   public void changedSourceWaitsForOldReceiptWithoutLosingNewText() throws Exception {
     store.intake(new JSONArray().put(source("周四开会")));
     JSONObject old = store.mutations().getJSONObject(0);
@@ -576,6 +824,30 @@ public class KnowledgeStoreTest {
     JSONObject next = store.mutations().getJSONObject(0);
     assertEquals(1, next.getInt("expected_revision"));
     assertEquals("改到周五", next.getJSONObject("record").getString("text"));
+  }
+
+  @Test
+  public void projectedWorkRevisionDoesNotEchoOrHideAnOfflineEdit() throws Exception {
+    JSONObject work = KnowledgeWire.draft("work:project", "todo", "manual", 1791800000000L)
+        .put("title", "整理").put("state", "open").put("confirmed", true)
+        .put("origin", new JSONObject().put("source_type", "web_manual").put("work_revision", 1));
+    store.applyPull(pull("record", received(work, 1), 1));
+    store.db.execSQL("UPDATE work_items SET title='整理照片' WHERE id='work:project'");
+    store.captureConfirmed();
+    JSONObject sent = store.mutations().getJSONObject(0);
+    JSONObject accepted = received(sent.getJSONObject("record"), 2).put("due_date", JSONObject.NULL);
+    accepted.getJSONObject("origin").put("work_revision", 2);
+    store.receiveReceipt(new JSONObject().put("status", "accepted")
+        .put("record_id", "work:project").put("operation_id", sent.getString("operation_id"))
+        .put("record", accepted));
+    store.captureConfirmed();
+    assertEquals(0, store.mutations().length());
+    store.db.execSQL("UPDATE work_items SET title='重新整理' WHERE id='work:project'");
+    store.captureConfirmed();
+    JSONObject next = store.mutations().getJSONObject(0);
+    assertEquals(2, next.getInt("expected_revision"));
+    assertEquals("重新整理", next.getJSONObject("record").getString("title"));
+    assertEquals(2, next.getJSONObject("record").getJSONObject("origin").getInt("work_revision"));
   }
 
   @Test
@@ -701,6 +973,134 @@ public class KnowledgeStoreTest {
         store
             .localSource(KnowledgeWire.sourceRecords(input).getJSONObject(0).getString("record_id"))
             .getString("content"));
+  }
+
+  @Test
+  public void deferredArchiveDoesNotHideReadyEditsOrRewindTheCursor() throws Exception {
+    store.queue(KnowledgeWire.draft("note:ready", "memory", "room", 1).put("title", "已确认"),
+        "local", "upsert");
+    JSONArray archive = new JSONArray();
+    for (int i = 0; i < 101; i++)
+      archive.put(source("历史原文").put("msg_id", i + 1).put("created_at", 1));
+    store.intake(archive);
+    JSONArray ready = store.mutations(false);
+    assertEquals(1, ready.length());
+    assertEquals("note:ready", ready.getJSONObject(0).getJSONObject("record").getString("record_id"));
+    assertEquals(102, android.database.DatabaseUtils.queryNumEntries(store.db, "knowledge_outbox"));
+    assertEquals("source", store.mutations(true, false).getJSONObject(0)
+        .getJSONObject("record").getString("kind"));
+    store.meta("cursor", 99);
+    JSONObject stale = new JSONObject().put("cursor", 90).put("more", false)
+        .put("policy_epoch", 2).put("policies", new JSONArray()).put("changes", new JSONArray());
+    assertThrows(IllegalStateException.class, () -> store.applyPull(stale));
+    assertEquals("99", store.meta("cursor", "0"));
+  }
+
+  @Test
+  public void typedWithdrawalBlocksUseBeforeUploadAndOnlyRebasesTheMarker() throws Exception {
+    JSONObject original = source("敏感原文").put("type", 1);
+    store.intake(new JSONArray().put(original));
+    JSONObject op = store.mutations().getJSONObject(0);
+    accept(op, 1);
+    String id = op.getJSONObject("record").getString("record_id");
+    memory.save(original, "合成记录", "fact");
+    store.captureConfirmed();
+    store.db.execSQL("CREATE TABLE messages(account_id,msg_id INTEGER,talker,type INTEGER,is_send INTEGER,"
+        + " created_at INTEGER,server_id,content)");
+    store.db.execSQL("INSERT INTO messages VALUES('test-owner',1,'test-person',1,0,1791800000000,'','敏感原文'),"
+        + "('test-owner',2,'test-person',1,0,1000,'','撤回了一条消息'),"
+        + "('test-owner',3,'test-person',34,0,2000,'','语音'),"
+        + "('test-owner',4,'excluded',1,0,3000,'','排除')");
+    store.db.execSQL("INSERT INTO conversation_exclusions VALUES('test-owner','excluded','',1)");
+    String scan = SourceWithdrawal.scanSql(store.space).replace("appstate.", "");
+    try (Cursor c = store.db.rawQuery(scan, null)) { assertFalse(c.moveToFirst()); }
+    String conflict = UUID.randomUUID().toString();
+    store.db.execSQL("UPDATE knowledge_shadow SET conflict_id=? WHERE id=?", new Object[] {conflict, id});
+    String room = KnowledgeWire.room(original);
+    store.putMeta("processing_epoch:" + room, "1");
+    new ConversationPolicy(memory).set(original, true);
+    store.db.execSQL("UPDATE messages SET type=268445456,content='撤回了一条消息' WHERE msg_id=1");
+    JSONArray notices = new JSONArray();
+    try (Cursor c = store.db.rawQuery(scan, null)) {
+      while (c.moveToNext()) notices.put(KnowledgeStore.row(c));
+    }
+    assertEquals(1, notices.length());
+    SourceWithdrawal.capture(store, notices);
+    assertFalse(new ConversationPolicy(memory).allowsAiSource(original));
+    assertEquals(0, memory.memoryPage("", "全部", 0, 10).getInt("total"));
+    assertEquals(0, store.mutations().length());
+    assertFalse(HistoryImport.drained(new JSONObject(), store));
+    JSONObject marker = store.withdrawals().getJSONObject(0);
+    assertEquals("withdraw", marker.getString("action"));
+    assertEquals(1, marker.getInt("expected_revision"));
+    assertFalse(marker.toString().contains("敏感原文"));
+    assertFalse(marker.toString().contains("合成会话"));
+    SourceWithdrawal.capture(store, notices);
+    assertEquals(marker.getString("operation_id"), store.withdrawals().getJSONObject(0).getString("operation_id"));
+    JSONObject current = received(marker.getJSONObject("record"), 2);
+    store.applyPull(pull("conflict_resolved", new JSONObject().put("conflict_id", conflict)
+        .put("record", current), 1));
+    new ConversationPolicy(memory).set(original, false);
+    assertFalse(new ConversationPolicy(memory).allowsAiSource(original));
+    JSONObject rebased = store.withdrawals().getJSONObject(0);
+    assertEquals(2, rebased.getInt("expected_revision"));
+    assertNotEquals(marker.getString("operation_id"), rebased.getString("operation_id"));
+    JSONObject tombstone = received(rebased.getJSONObject("record"), 3).put("deleted",true);
+    tombstone.getJSONObject("origin").put("withdrawn", true);
+    store.applyPull(pull("record", tombstone, 2));
+    store.intake(new JSONArray().put(original));
+    assertEquals(0, store.withdrawals().length());
+    assertEquals(0, store.mutations().length());
+    assertEquals("敏感原文", store.localSource(id).getString("content"));
+    assertTrue(new JSONObject(store.shadow(id).getString("payload")).getBoolean("deleted"));
+  }
+
+  @Test
+  public void withdrawalOfUncertainFirstUploadRefusesWrongRoomAndAbsorbsLateReceipts() throws Exception {
+    JSONObject original = source("未确认上传").put("type", 1);
+    store.intake(new JSONArray().put(original));
+    JSONObject upload = store.mutations().getJSONObject(0);
+    JSONObject notice = new JSONObject(original, new String[] {"account_id", "talker", "msg_id"});
+    SourceWithdrawal.capture(store, new JSONArray().put(notice.put("type", 1)));
+    assertEquals(0, store.withdrawals().length());
+    SourceWithdrawal.capture(store, new JSONArray().put(notice.put("type", 268445456)));
+    JSONObject marker = store.withdrawals().getJSONObject(0);
+    assertEquals(0, marker.getInt("expected_revision"));
+    accept(upload, 1);
+    JSONObject current = received(marker.getJSONObject("record"), 1);
+    JSONObject conflict = new JSONObject().put("status","conflict").put("record_id",current.getString("record_id"))
+        .put("operation_id",marker.getString("operation_id"));
+    assertThrows(IllegalStateException.class, () -> store.receiveReceipt(conflict.put("current",
+        new JSONObject(current.toString()).put("room_id", "other"))));
+    store.receiveReceipt(conflict.put("current", current));
+    JSONObject retry = store.withdrawals().getJSONObject(0);
+    assertEquals(1, retry.getInt("expected_revision"));
+    assertFalse(retry.toString().contains("未确认上传"));
+    store.receiveReceipt(new JSONObject().put("status","accepted").put("record_id",current.getString("record_id"))
+        .put("operation_id",retry.getString("operation_id")).put("record",
+            received(retry.getJSONObject("record"), 2).put("deleted",true)));
+    assertEquals(0, store.withdrawals().length());
+    assertFalse(new ConversationPolicy(memory).allowsAiSource(original));
+  }
+
+  @Test
+  public void rejectedUploadStaysPendingUntilAnExactTombstoneIsReceived() throws Exception {
+    JSONObject input = source("本地原文");
+    store.intake(new JSONArray().put(input));
+    JSONObject op = store.mutations().getJSONObject(0);
+    JSONObject record = received(op.getJSONObject("record"), 1);
+    String id = record.getString("record_id");
+    JSONObject reply = new JSONObject().put("operation_id", op.getString("operation_id"))
+        .put("record_id", id).put("status", "blocked").put("reason", "conversation_excluded");
+    store.receiveReceipt(reply);
+    reply.put("status", "conflict").put("discarded", "forgotten_source").put("current", record);
+    assertThrows(IllegalStateException.class, () -> store.receiveReceipt(reply));
+    assertEquals(op.getString("operation_id"), store.pending(id).getString("operation"));
+    record.put("deleted", true).put("text", "");
+    store.receiveReceipt(reply);
+    store.intake(new JSONArray().put(input));
+    assertEquals(0, store.mutations().length());
+    assertEquals("本地原文", store.localSource(id).getString("content"));
   }
 
   @Test

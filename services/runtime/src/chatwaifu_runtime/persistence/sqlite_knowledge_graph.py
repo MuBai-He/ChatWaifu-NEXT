@@ -24,6 +24,9 @@ from chatwaifu_runtime.knowledge.contracts import (
     RelationCorrection,
     ReviewRequest,
 )
+from chatwaifu_runtime.knowledge.disclosure import restricted
+from chatwaifu_runtime.knowledge.indexer import INVALID_PROJECTION_CODES, PROVIDER_BACKOFF_CODES
+from chatwaifu_runtime.memory.extractor import contains_sensitive_text
 from chatwaifu_runtime.persistence.database import Database
 from chatwaifu_runtime.persistence.sqlite_knowledge import (
     KnowledgeConflict,
@@ -36,6 +39,8 @@ from chatwaifu_runtime.persistence.sqlite_knowledge import (
 
 
 class SQLiteKnowledgeGraph:
+    retry_limit = 20
+
     def __init__(
         self,
         db: Database,
@@ -49,8 +54,8 @@ class SQLiteKnowledgeGraph:
         self.history_enabled = history_enabled
 
     async def claim(self) -> JsonObject | None:
-        now = now_ms()
         async with self.db.transaction() as c:
+            now = now_ms()
             await c.execute(
                 (
                     "UPDATE knowledge_jobs SET state='pending',lease=NULL WHERE "
@@ -69,13 +74,30 @@ class SQLiteKnowledgeGraph:
             # Filter whole-room barriers and daily quotas *before* limiting the page.
             # Cleanup itself must remain runnable even when history is disabled.
             day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+            # A superseded episode still owns its room until cancellation/cleanup or expiry.
+            # A provider outage pauses new indexing, never source removals.
+            cooldown = ",".join("?" for _ in PROVIDER_BACKOFF_CODES)
             rows = await c.execute_fetchall(
-                """
+                f"""
+                WITH busy AS MATERIALIZED (
+                    SELECT a.owner,b.room_id FROM knowledge_jobs a
+                    JOIN knowledge_records b ON b.owner=a.owner AND b.record_id=a.record_id
+                    WHERE a.state IN ('leased','superseded') AND a.lease IS NOT NULL
+                      AND a.lease_until>?
+                )
                 SELECT j.*, r.payload FROM knowledge_jobs j
                 JOIN knowledge_records r ON r.owner=j.owner AND r.record_id=j.record_id
-                WHERE j.state='pending' AND j.next_attempt<=? AND (
+                WHERE j.state='pending' AND j.next_attempt<=?
+                AND (j.owner, r.room_id) NOT IN (SELECT owner,room_id FROM busy) AND (
                     j.action='remove' OR (
                         r.deleted=0 AND r.revision=j.revision
+                        AND NOT EXISTS (
+                            SELECT 1 FROM knowledge_jobs w WHERE w.state='pending'
+                              AND w.next_attempt>? AND (
+                                w.error_code IN ({cooldown})
+                                OR w.error_code GLOB 'provider_http_5??'
+                              )
+                        )
                         AND (j.owner, r.room_id) NOT IN (
                             SELECT d.owner, dr.room_id FROM knowledge_jobs d
                             JOIN knowledge_records dr
@@ -91,7 +113,16 @@ class SQLiteKnowledgeGraph:
                 ORDER BY CASE WHEN j.action='remove' THEN 0 ELSE 1 END,
                          j.historical, j.created_at DESC LIMIT 100
                 """,
-                (now, self.history_enabled, self.history_limit, day, self.history_limit),
+                (
+                    now,
+                    now,
+                    now,
+                    *PROVIDER_BACKOFF_CODES,
+                    self.history_enabled,
+                    self.history_limit,
+                    day,
+                    self.history_limit,
+                ),
             )
             for row in rows:
                 owner = str(row["owner"])
@@ -103,6 +134,16 @@ class SQLiteKnowledgeGraph:
                     )
                 if row["action"] == "index":
                     record = Record.model_validate_json(str(row["payload"]))
+                    if restricted(record) or (
+                        record.source_refs
+                        and (await self.sources.source_summary_in(c, owner, record)).restricted
+                    ):
+                        await c.execute(
+                            "UPDATE knowledge_jobs SET state='held',error_code='sensitive_source' "
+                            "WHERE job_id=?",
+                            (row["job_id"],),
+                        )
+                        continue
                     if not await self.sources.eligible_in(
                         c, owner, Citation(record_id=record.record_id, revision=record.revision)
                     ):
@@ -136,35 +177,60 @@ class SQLiteKnowledgeGraph:
                     "lease": lease,
                     "policy_epoch": epoch,
                     "action": str(row["action"]),
+                    "historical": bool(row["historical"]),
                     "record": document(str(row["payload"])),
                 }
             return None
 
     async def renew(self, job: JsonObject) -> bool:
-        count = await self.db.execute(
-            (
+        async with self.db.transaction() as c:
+            if job["action"] == "index":
+                record = Record.model_validate(job["record"])
+                if not await self.sources.eligible_in(
+                    c,
+                    str(job["owner"]),
+                    Citation(record_id=record.record_id, revision=record.revision),
+                ):
+                    return False
+            now = now_ms()
+            cursor = await c.execute(
                 "UPDATE knowledge_jobs SET lease_until=? WHERE job_id=? AND "
-                "state='leased' AND lease=? AND policy_epoch=(SELECT policy_epoch"
-                " FROM knowledge_owners WHERE owner=knowledge_jobs.owner)"
-            ),
-            (now_ms() + 600000, str(job["job_id"]), str(job["lease"])),
-        )
-        return count == 1
+                "state='leased' AND lease=? AND lease_until>? AND policy_epoch=("
+                "SELECT policy_epoch FROM knowledge_owners WHERE owner=knowledge_jobs.owner)",
+                (now + 600000, str(job["job_id"]), str(job["lease"]), now),
+            )
+            renewed = cursor.rowcount == 1
+            await cursor.close()
+            return renewed
 
     async def fail(
-        self, job: JsonObject, cancelled: bool = False, error_code: str = "index_failed"
+        self,
+        job: JsonObject,
+        cancelled: bool = False,
+        error_code: str = "index_failed",
+        *,
+        retry_seconds: int = 0,
     ) -> None:
+        # Outages are route-wide. Bad evidence or per-item failures have a separate budget.
+        outage = error_code in PROVIDER_BACKOFF_CODES or error_code.startswith("provider_http_5")
+        invalid = error_code in INVALID_PROJECTION_CODES or error_code.startswith("provider_http_4")
+        charge = int(not cancelled and not outage)
+        cooldown = min(3600, max(60, retry_seconds or 300))
+        delay = 0 if cancelled else cooldown * 1000 if outage else 60_000
         await self.db.execute(
+            """
+            UPDATE knowledge_jobs SET
+                state=CASE WHEN state='superseded' THEN state
+                           WHEN (attempts>=4 OR ?) AND ?=1 THEN 'failed' ELSE 'pending' END,
+                attempts=attempts+CASE WHEN state='superseded' THEN 0 ELSE ? END,
+                lease=NULL, next_attempt=?, error_code=?
+            WHERE job_id=? AND state IN ('leased','superseded') AND lease=?
+            """,
             (
-                "UPDATE knowledge_jobs SET state=CASE WHEN attempts>=4 AND ?=0 "
-                "THEN 'failed' ELSE 'pending' "
-                "END,attempts=attempts+?,lease=NULL,next_attempt=?,error_code=? "
-                "WHERE job_id=? AND state='leased' AND lease=?"
-            ),
-            (
-                int(cancelled),
-                0 if cancelled else 1,
-                now_ms() + (0 if cancelled else 60000),
+                invalid,
+                charge,
+                charge,
+                now_ms() + delay,
                 "cancelled" if cancelled else error_code[:80],
                 str(job["job_id"]),
                 str(job["lease"]),
@@ -182,17 +248,17 @@ class SQLiteKnowledgeGraph:
         return [Record.model_validate_json(str(row[0])) for row in rows]
 
     async def complete_removal(self, job: JsonObject) -> bool:
-        return (
-            await self.db.execute(
-                (
-                    "UPDATE knowledge_jobs SET "
-                    "state='done',lease=NULL,error_code=NULL WHERE job_id=? AND "
-                    "state='leased' AND lease=?"
-                ),
-                (str(job["job_id"]), str(job["lease"])),
+        async with self.db.transaction() as c:
+            cursor = await c.execute(
+                "UPDATE knowledge_jobs SET state='done',lease=NULL,error_code=NULL WHERE job_id=? "
+                "AND state='leased' AND action='remove' AND lease=? AND lease_until>? "
+                "AND policy_epoch=(SELECT policy_epoch FROM knowledge_owners "
+                "WHERE owner=knowledge_jobs.owner)",
+                (str(job["job_id"]), str(job["lease"]), now_ms()),
             )
-            == 1
-        )
+            completed = cursor.rowcount == 1
+            await cursor.close()
+            return completed
 
     async def publish(self, job: JsonObject, projection: Projection) -> bool:
         owner = str(job["owner"])
@@ -204,8 +270,9 @@ class SQLiteKnowledgeGraph:
         async with self.db.transaction() as c:
             ticket = await one(
                 c,
-                "SELECT state,lease,lease_until FROM knowledge_jobs WHERE job_id=?",
-                (str(job["job_id"]),),
+                "SELECT state,lease,lease_until FROM knowledge_jobs WHERE job_id=? "
+                "AND owner=? AND record_id=? AND revision=? AND action='index'",
+                (str(job["job_id"]), owner, record.record_id, record.revision),
             )
             state = await self.sources.ensure_owner_in(c, owner)
             row = await one(
@@ -228,17 +295,7 @@ class SQLiteKnowledgeGraph:
             # All cited versions are checked inside the same commit transaction.
             for edge in projection.relations:
                 for ref in edge.source_refs:
-                    r = await one(
-                        c,
-                        (
-                            "SELECT r.revision,r.deleted,coalesce(p.excluded,0) FROM "
-                            "knowledge_records r LEFT JOIN knowledge_policies p ON "
-                            "p.owner=r.owner AND p.room_id=r.room_id WHERE r.owner=? AND "
-                            "r.record_id=?"
-                        ),
-                        (owner, ref.record_id),
-                    )
-                    if not r or r[1] or r[2] or int(r[0]) != ref.revision:
+                    if ref != current and not await self.sources.eligible_in(c, owner, ref):
                         return False
             ids = {n.node_id for n in projection.nodes}
             if any(
@@ -447,6 +504,8 @@ class SQLiteKnowledgeGraph:
         async def node(key: str) -> str | None:
             seen: set[str] = set()
             while key not in seen:
+                if key in nodes:  # This query rechecks revision and policy before returning.
+                    return key
                 seen.add(key)
                 row = await self.db.fetchone(
                     "SELECT * FROM knowledge_nodes WHERE owner=? AND node_id=?", (owner, key)
@@ -822,14 +881,15 @@ class SQLiteKnowledgeGraph:
                 (owner,),
             )
 
-    async def retry_failed(self, owner: str) -> None:
-        await self.db.execute(
+    async def retry_failed(self, owner: str) -> int:
+        return await self.db.execute(
             (
-                "UPDATE knowledge_jobs SET "
-                "state='pending',attempts=0,next_attempt=0 WHERE owner=? AND "
-                "state='failed'"
+                # Recover a bounded sample, prioritizing cleanup over new model calls.
+                "UPDATE knowledge_jobs SET state='pending',attempts=0,next_attempt=0 "
+                "WHERE job_id IN (SELECT job_id FROM knowledge_jobs WHERE owner=? "
+                "AND state='failed' ORDER BY action='remove' DESC,created_at DESC,job_id LIMIT ?)"
             ),
-            (owner,),
+            (owner, self.retry_limit),
         )
 
     async def rebuild_revision(self) -> str:
@@ -871,7 +931,7 @@ class SQLiteKnowledgeGraph:
                     refs = [
                         Citation.model_validate(ref) for ref in json.loads(str(row["source_refs"]))
                     ]
-                    if not await self._evidence_allowed(owner, refs, True):
+                    if not await self._evidence_allowed(owner, refs, False):
                         continue
                     endpoints: list[Node] = []
                     for key in (str(row["source"]), str(row["target"])):
@@ -884,12 +944,20 @@ class SQLiteKnowledgeGraph:
                         )
                         if node:
                             endpoints.append(Node.model_validate(dict(node)))
-                    if len(endpoints) != 2:
+                    if (
+                        len(endpoints) != 2
+                        or any(contains_sensitive_text(node.label) for node in endpoints)
+                        or contains_sensitive_text(str(row["description"]))
+                    ):
+                        continue
+                    evidence = [
+                        await self.sources.get(owner, ref.record_id, ref.revision) for ref in refs
+                    ]
+                    if any(item is None or restricted(item) for item in evidence):
                         continue
                     for endpoint in endpoints:
                         nodes[endpoint.node_id] = endpoint
-                    for ref in refs:
-                        record = await self.sources.get(owner, ref.record_id, ref.revision)
+                    for ref, record in zip(refs, evidence, strict=True):
                         assert record is not None
                         records[(ref.record_id, ref.revision)] = record
                     fields = {k: v for k, v in dict(row).items() if k in Relation.model_fields}

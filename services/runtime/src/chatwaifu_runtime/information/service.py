@@ -3,12 +3,15 @@
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol, TypeVar
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from chatwaifu_protocol.harness import KnowledgeExcerpt
@@ -23,7 +26,16 @@ from chatwaifu_runtime.information.contracts import (
     RuntimeUnderstandingResult,
 )
 from chatwaifu_runtime.information.temporal import TEMPORAL_PROMPT, assess_work_relevance
+from chatwaifu_runtime.memory.extractor import contains_sensitive_text
 from chatwaifu_runtime.personal_assistant.repository import AssistantAccessError
+from chatwaifu_runtime.providers.admission import guard_model_send
+from chatwaifu_runtime.providers.failures import (
+    ModelInputChanged,
+    ModelInputTooLarge,
+    ModelRouteFailure,
+    RoutePause,
+)
+from chatwaifu_runtime.providers.metering import ModelTrace, model_scope, model_trace
 from chatwaifu_runtime.providers.model_config import ModelRoleConfig
 
 OutputT = TypeVar("OutputT", InformationModelOutput, RuntimeUnderstandingResult)
@@ -55,8 +67,42 @@ class InformationUnavailable(RuntimeError):
     """Fixed error codes never contain provider output, source text or credentials."""
 
 
+class InformationRateLimited(InformationUnavailable):
+    def __init__(self, seconds: int) -> None:
+        super().__init__("information_model_rate_limited")
+        self.retry_seconds = seconds
+
+
 class InvalidInformationOutput(ValueError):
     pass
+
+
+class SensitiveInformation(ValueError):
+    """Source or background must stay on the local review surface."""
+
+
+def _requires_private_review(
+    body: AnalyzeInformationRequest, context: list[KnowledgeExcerpt] | None
+) -> bool:
+    # Scan user-facing values before serializing. Opaque IDs and timestamp
+    # metadata are not telephone numbers or other personal identifiers.
+    return (
+        any(
+            contains_sensitive_text(value)
+            for row in body.records
+            for value in (row.text, row.previous_segment_context, row.sender_name, row.conversation)
+        )
+        or any(
+            contains_sensitive_text(row.text) or contains_sensitive_text(row.conversation)
+            for row in body.prior_context
+        )
+        or any(contains_sensitive_text(row.summary) for row in body.prior_knowledge)
+        or any(
+            contains_sensitive_text(row.title) or contains_sensitive_text(row.details)
+            for row in body.known_items
+        )
+        or any(contains_sensitive_text(row.text) for row in context or ())
+    )
 
 
 SYSTEM_PROMPT = (
@@ -161,31 +207,59 @@ def _validation_faults(error: ValueError) -> list[dict[str, object]]:
 class PersonalInformationService:
     MAX_CONCURRENCY = 4
 
-    def __init__(self, models: ModelPort, owners: OwnerPort) -> None:
+    def __init__(self, models: ModelPort, owners: OwnerPort, *, local_only: bool = False) -> None:
+        self.local_only = local_only
         self.processing_owned: Callable[[set[str]], Awaitable[bool]] | None = None
         self._models = models
         self._owners = owners
         self._slots = asyncio.Semaphore(self.MAX_CONCURRENCY)
         self._active_rooms: set[str] = set()
         self._active_batches = 0
+        self._limited_route: ModelRoleConfig | None = None
+        self._retry_at = 0.0
+        self.route_pause: Callable[[], RoutePause | None] | None = None
+        self.record_validation: Callable[[UUID, str], Awaitable[None]] | None = None
+        self.record_outcome: Callable[[ModelRoleConfig, UUID, bool], Awaitable[int]] | None = None
+
+    def retry_after_seconds(self) -> int:
+        if self.route_pause and (pause := self.route_pause()):
+            return pause.remaining
+        if self._limited_route is None or self._limited_route != self._models.get(
+            "memory_extraction"
+        ):
+            return 0
+        return max(0, math.ceil(self._retry_at - time.monotonic()))
 
     def status(self) -> dict[str, object]:
         config = self._models.get("memory_extraction")
+        pause = self.route_pause() if self.route_pause else None
         return {
             "schema_version": "1.1",
             "supported_schema_versions": ["1.1", "1.2"],
             "model_owner": "chatwaifu_runtime",
             "model_role": "memory_extraction",
-            "model_ready": config.enabled and config.provider == "openai_compatible",
+            "model_ready": not self.local_only
+            and not (pause and pause.manual)
+            and config.enabled
+            and config.provider == "openai_compatible",
+            "model_block_reason": pause.code if pause else None,
+            "model_requires_reconfiguration": bool(pause and pause.manual),
+            "local_only": self.local_only,
+            "model_retry_after_seconds": self.retry_after_seconds(),
             "provider_api_key_required_on_client": False,
             "requires_owner_session": True,
             "requires_confirmation": True,
             "max_concurrent_batches": self.MAX_CONCURRENCY,
             "active_batches": self._active_batches,
             "supports_prior_knowledge": True,
-            "runtime_processing_supported": True,
+            "supports_source_withdrawal": True,
+            "runtime_processing_supported": not self.local_only,
             "supported_sync_versions": ["1.0", "1.1"],
         }
+
+    @property
+    def extraction_revision(self) -> str:
+        return self._models.get("memory_extraction").updated_at.isoformat()
 
     async def analyze(
         self, body: AnalyzeInformationRequest, *, runtime_owned: bool = False
@@ -199,10 +273,15 @@ class PersonalInformationService:
         context: list[KnowledgeExcerpt] | None = None,
         *,
         allow_queries: bool = True,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> RuntimeUnderstandingResult:
         async with self._admit(body, runtime_owned=True):
             return await self._parse(
-                body, RuntimeUnderstandingResult, context=context, allow_queries=allow_queries
+                body,
+                RuntimeUnderstandingResult,
+                context=context,
+                allow_queries=allow_queries,
+                before_send=before_send,
             )
 
     @asynccontextmanager
@@ -247,6 +326,21 @@ class PersonalInformationService:
             processed_refs=[record.ref for record in body.records if not record.context_only],
         )
 
+    async def _validation(self, invocation: UUID, outcome: str) -> None:
+        if self.record_validation is not None:
+            try:
+                await self.record_validation(invocation, outcome)
+            except Exception as error:
+                logger.warning(
+                    "information_validation_telemetry_failed type=%s", type(error).__name__
+                )
+
+    async def _verdict(self, route: ModelRoleConfig, batch: UUID, valid: bool) -> None:
+        if self.record_outcome:
+            pause = await self.record_outcome(route, batch, valid)
+            if pause:
+                raise InformationRateLimited(pause)
+
     async def _parse(
         self,
         body: AnalyzeInformationRequest,
@@ -254,7 +348,10 @@ class PersonalInformationService:
         *,
         context: list[KnowledgeExcerpt] | None = None,
         allow_queries: bool = True,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> OutputT:
+        if _requires_private_review(body, context):
+            raise SensitiveInformation("sensitive_source")
         payload = body.model_dump(mode="json", exclude={"session_id", "request_id"})
         zone = ZoneInfo(body.timezone)
         evaluated_at = datetime.now(UTC)
@@ -281,20 +378,53 @@ class PersonalInformationService:
                 )
         prompt = base_prompt
         parsed: OutputT | None = None
+        route = self._models.get("memory_extraction")
         for attempt in range(2):
+            if delay := self.retry_after_seconds():
+                raise InformationRateLimited(delay)
+            if before_send is not None:
+                await before_send()
+            if self._models.get("memory_extraction") != route:
+                raise InformationRateLimited(1)
+            invocation = uuid4()
+            trace = replace(
+                model_trace.get() or ModelTrace(owner="local"),
+                batch_id=body.request_id,
+                invocation_id=invocation,
+                purpose="repair" if attempt else "supplement" if context else "extraction",
+            )
             try:
-                async with asyncio.timeout(max(0.001, deadline - time.monotonic())):
-                    result = await self._models.complete(
-                        "memory_extraction", prompt, json.dumps(payload, ensure_ascii=False)
-                    )
+                with model_scope(trace), guard_model_send(before_send):
+                    async with asyncio.timeout(max(0.001, deadline - time.monotonic())):
+                        result = await self._models.complete(
+                            "memory_extraction",
+                            prompt,
+                            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                        )
             except asyncio.CancelledError:
                 raise
+            except (ModelInputTooLarge, ModelInputChanged):
+                raise
+            except ModelRouteFailure as error:
+                # Secondary adapters may not have a persistent route gate.
+                delay = error.retry_seconds or 3600
+                if route == self._models.get("memory_extraction"):
+                    until = time.monotonic() + delay
+                    self._retry_at = (
+                        max(until, self._retry_at) if self._limited_route == route else until
+                    )
+                    self._limited_route = route
+                raise InformationRateLimited(delay) from None
             except Exception:
                 raise InformationUnavailable("information_model_unavailable") from None
             if len(result) > 100000:
+                await self._validation(invocation, "invalid")
+                await self._verdict(route, body.request_id, False)
                 raise InvalidInformationOutput("information_model_output_invalid")
             try:
                 parsed = output_type.model_validate_json(_json_body(result))
+                if "items" not in parsed.model_fields_set:
+                    raise ValueError("missing_items")
                 if isinstance(parsed, RuntimeUnderstandingResult):
                     if parsed.queries and not parsed.items:
                         raise ValueError("understanding_queries_require_provisional_item")
@@ -311,8 +441,10 @@ class PersonalInformationService:
                     if not allow_queries and parsed.queries:
                         raise ValueError("understanding_lookup_budget_spent")
                 self._validate_references(body, parsed)
+                await self._validation(invocation, "validated" if parsed.items else "no_facts")
                 break
             except (ValueError, ValidationError, json.JSONDecodeError) as error:
+                await self._validation(invocation, "invalid")
                 faults = _validation_faults(error)
                 logger.warning(
                     "information_output_invalid attempt=%d faults=%s",
@@ -320,6 +452,7 @@ class PersonalInformationService:
                     json.dumps(faults, ensure_ascii=False),
                 )
                 if attempt or time.monotonic() >= deadline:
+                    await self._verdict(route, body.request_id, False)
                     raise InvalidInformationOutput("information_model_output_invalid") from None
                 prompt = base_prompt + (
                     "\n上次响应未通过结构或出处校验。仅根据相同原始输入重新返回合规 JSON，"
@@ -337,6 +470,7 @@ class PersonalInformationService:
                 )
         if parsed is None:
             raise InvalidInformationOutput("information_model_output_invalid")
+        await self._verdict(route, body.request_id, True)
         sources = {record.ref: record for record in body.records}
         for item in parsed.items:
             # Model labels cannot approve current relevance. Do not use unrelated

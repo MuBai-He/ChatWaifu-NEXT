@@ -39,13 +39,14 @@ class RuntimeHttpClient(Protocol):
 class _ExtractionModels:
     def __init__(self) -> None:
         self.calls = 0
+        self.last_input = ""
 
     def get(self, role: str) -> SimpleNamespace:
         assert role == "memory_extraction"
         return SimpleNamespace(enabled=True, provider="openai_compatible")
 
     async def complete(self, role: str, system: str, user: str) -> str:
-        del system, user
+        self.last_input = user
         assert role == "memory_extraction"
         self.calls += 1
         return (
@@ -83,14 +84,29 @@ async def test_model_extraction_is_schema_validated_and_skips_sensitive_egress()
     models = _ExtractionModels()
     extractor = LlmMemoryCandidateExtractor(cast(ModelConfigurationService, models))
     observed_at = datetime.now(UTC)
+    sensitive = MemoryRecord(
+        memory_id=uuid4(),
+        namespace="character/default/user/local",
+        kind="semantic.fact",
+        text="不应被提取器看见的资料",
+        source_event_ids=[uuid4()],
+        observed_at=observed_at,
+        confidence=1,
+        importance=1,
+        sensitivity=PrivacyLevel.SENSITIVE,
+        created_at=observed_at,
+        updated_at=observed_at,
+    )
 
     candidates = await extractor.extract(
         "以后请用中文和我聊天",
         namespace="character/default/user/local",
         observed_at=observed_at,
-        related=[],
+        related=[sensitive],
     )
 
+    assert sensitive.text not in models.last_input
+    assert str(sensitive.memory_id) not in models.last_input
     assert len(candidates) == 1
     assert candidates[0].draft.kind == "procedural.preference"
     assert candidates[0].draft.predicate == "interaction.language"
@@ -318,6 +334,12 @@ async def test_semantic_and_temporal_ports_contribute_without_owning_records() -
     assert excerpt.retrieval_sources == ["semantic", "temporal"]
     assert excerpt.channel_attributions[0].provider_id == "weixin_ilink"
     assert excerpt.channel_attributions[0].conversation_key == "wechat-direct-owner"
+
+    # Both extension ports return the same private ID even on a scene lookup.
+    shared = await retriever.retrieve_context("宠物", ["character/default/user/scene:other"])
+    assert not shared.relevant_memories and not shared.provenance_ids
+    restricted = await retriever.retrieve_context("请忘记我的住址", [record.namespace])
+    assert not restricted.relevant_memories and not restricted.provenance_ids
 
 
 class _PortRepository:

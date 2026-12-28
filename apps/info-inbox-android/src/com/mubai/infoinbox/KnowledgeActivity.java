@@ -133,6 +133,8 @@ public final class KnowledgeActivity extends Activity {
             JSONObject viewer;
             try (MemoryStore memory = new MemoryStore(this)) {
               KnowledgeStore store = new KnowledgeStore(memory, backend.base());
+              if (store.withdrawals().length() > 0 || store.policies().length() > 0)
+                throw new IllegalStateException("撤回或排除规则尚未同步，暂不显示后端资料");
               viewer =
                   backend
                       .client()
@@ -195,7 +197,7 @@ public final class KnowledgeActivity extends Activity {
           try (MemoryStore memory = new MemoryStore(this)) {
             JSONObject source =
                 new KnowledgeStore(memory, new BackendSettings(this).base()).localSource(id);
-            if (source == null) return;
+            if (source == null || !new ConversationPolicy(memory).allowsAiSource(source)) return;
             runOnUiThread(
                 () -> {
                   if (!isDestroyed())

@@ -13,6 +13,16 @@ public final class AnalysisPayload {
   public final String timezone;
   private final JSONArray backgroundSources = new JSONArray();
 
+  // This only protects the legacy analysis route. Owner archive sync has a separate permission.
+  private static final java.util.regex.Pattern PRIVATE = java.util.regex.Pattern.compile(
+      "密码|密钥|验证码|身份证|银行卡|病历|诊断|password|secret|token|sk-[a-z0-9]|\\b\\d{15,19}\\b",
+      java.util.regex.Pattern.CASE_INSENSITIVE);
+
+  static boolean sensitiveSource(JSONObject source) {
+    return PRIVATE.matcher(source.optString("content") + "\n" + source.optString("_segment_prefix")
+        + "\n" + source.optString("conversation_title") + "\n" + source.optString("sender_name")).find();
+  }
+
   private AnalysisPayload(String timezone) {
     this.timezone = timezone;
     input = new JSONObject();
@@ -25,6 +35,7 @@ public final class AnalysisPayload {
     int chars = 0;
     for (int i = 0; i < sources.length() && i < 30; i++) {
       JSONObject source = sources.getJSONObject(i);
+      if (sensitiveSource(source)) throw new IllegalStateException("含敏感信息，已暂停此条 AI 整理");
       String ref = MemoryStore.reference(source), text = MessagePresentation.body(source);
       if (text.length() > 3000) throw new IllegalArgumentException("长消息需先分段，未推进处理状态");
       if (chars + text.length() > 16000 && records.length() > 0) break;
@@ -55,6 +66,7 @@ public final class AnalysisPayload {
       boolean same = false;
       for (JSONObject source : data.allowed.values()) same |= room(source).equals(room(item));
       if (!same) continue;
+      if (PRIVATE.matcher(item.optString("title") + "\n" + item.optString("details")).find()) continue;
       if (item.has("source_json")) {
         JSONObject provenance = new JSONObject(item.getString("source_json"));
         long time = provenance.optLong("created_at");
@@ -86,6 +98,7 @@ public final class AnalysisPayload {
       boolean same = false;
       for (JSONObject allowed : data.allowed.values()) same |= room(source).equals(room(allowed));
       if (!same) continue;
+      if (sensitiveSource(source) || PRIVATE.matcher(source.optString("summary")).find()) continue;
       if (source.optString("_context_type").equals("knowledge")) {
         String summary = source.getString("summary");
         if (knowledge.length() < 10 && knowledgeBudget + summary.length() <= 6000) {

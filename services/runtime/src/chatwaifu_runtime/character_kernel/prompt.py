@@ -213,7 +213,11 @@ class PromptCompiler:
         knowledge_lines: list[str] = []
         knowledge_used = 0
         for excerpt in memory.knowledge_evidence:
-            line = json.dumps(excerpt.model_dump(mode="json"), ensure_ascii=False)
+            line = json.dumps(
+                excerpt.model_dump(mode="json", exclude_none=True),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
             if knowledge_used + _tokens(line) > memory_budget // 3:
                 continue
             knowledge_lines.append(line)

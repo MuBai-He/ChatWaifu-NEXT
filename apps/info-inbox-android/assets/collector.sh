@@ -104,16 +104,20 @@ CREATE TABLE IF NOT EXISTS contacts (
  remark TEXT, type INTEGER, PRIMARY KEY(account_id,username)
 );
 BEGIN;
-CREATE TEMP TABLE source_state AS SELECT count(*) AS n,coalesce(max(msgId),0) AS max_id FROM source.message;
-CREATE TEMP TABLE batch AS SELECT b.* FROM source.message b WHERE b.msgId >= (
- SELECT CASE WHEN $FULL_RESCAN=1 OR s.n < coalesce(p.source_count,0) OR s.max_id < coalesce(p.last_msg_id,0)
- THEN 0 ELSE max(0,coalesce(p.last_msg_id,0)-50) END
- FROM source_state s LEFT JOIN collection_state p ON p.account_id='$ACCOUNT_ID'
-) OR (
- (SELECT s.n > coalesce(p.source_count,0) FROM source_state s
-  LEFT JOIN collection_state p ON p.account_id='$ACCOUNT_ID')
- AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.account_id='$ACCOUNT_ID' AND m.msg_id=b.msgId)
-);
+-- Separate aggregates let SQLite use its count and high-water optimizations.
+CREATE TEMP TABLE source_state AS SELECT (SELECT count(*) FROM source.message) AS n,
+ (SELECT coalesce(max(msgId),0) FROM source.message) AS max_id;
+CREATE TEMP TABLE scan_window AS SELECT
+ CASE WHEN $FULL_RESCAN=1 OR s.n < coalesce(p.source_count,0) OR s.max_id < coalesce(p.last_msg_id,0)
+ THEN 0 ELSE max(0,coalesce(p.last_msg_id,0)-50) END AS first_id,
+ s.n > coalesce(p.source_count,0) AS grew
+ FROM source_state s LEFT JOIN collection_state p ON p.account_id='$ACCOUNT_ID';
+-- Keep the indexed tail separate from the older-ID restore check. The ranges never overlap.
+CREATE TEMP TABLE batch AS SELECT b.* FROM source.message b
+ WHERE b.msgId >= (SELECT first_id FROM scan_window)
+ UNION ALL SELECT b.* FROM source.message b
+ WHERE (SELECT grew FROM scan_window) AND b.msgId < (SELECT first_id FROM scan_window)
+ AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.account_id='$ACCOUNT_ID' AND m.msg_id=b.msgId);
 CREATE TEMP TABLE stats AS SELECT count(*) AS new_messages FROM batch b
  WHERE NOT EXISTS(SELECT 1 FROM messages m WHERE m.account_id='$ACCOUNT_ID' AND m.msg_id=b.msgId);
 INSERT INTO message_capture(account_id,msg_id,capture_mode,first_seen_at,captured_at)
@@ -181,15 +185,41 @@ SQL
     fi
 }
 
+# Probe only file metadata. WAL writes may reuse pages without changing file size.
+# Do not use ctime: opening the WAL on this device can change it even on a read.
+source_stamp() {
+    [ -f "$BASE/config.sh" ] || return 1
+    . "$BASE/config.sh"
+    [ "$SOURCE_DB" = "/data/user/0/com.tencent.mm/MicroMsg/$ACCOUNT_ID/EnMicroMsg.db" ] || return 1
+    set -- "$BASE/config.sh" "$SOURCE_DB"
+    for extra in "$SOURCE_DB-wal" "$SOURCE_DB-journal"; do
+        if [ -e "$extra" ]; then set -- "$@" "$extra"; fi
+    done
+    stat -c '%d:%i:%s:%y' "$@" 2>/dev/null
+}
+
 case "${1:-status}" in
  once) collect_once 0 ;;
  rescan) collect_once 1 ;;
  watch)
     trap 'rm -f "$BASE/watch.pid"; exit 0' TERM INT
     printf '%s\n' "$$" > "$BASE/watch.pid"
+    previous=
+    checked=0
     while :; do
-        if /system/bin/sh "$SELF" once >/dev/null 2>"$BASE/watch-error.log"; then
-            date +%s > "$BASE/watch.heartbeat"
+        stamp=$(source_stamp) || stamp=
+        now=$(date +%s)
+        # Commit the pre-read stamp only on success. Concurrent writes cause another pass.
+        # Periodic reconciliation covers missed metadata changes and lost archive files.
+        if [ -z "$stamp" ] || [ "$stamp" != "$previous" ] || [ ! -s "$BASE/messages.db" ] ||
+            [ "$now" -lt "$checked" ] || [ "$((now-checked))" -ge 120 ]; then
+            if /system/bin/sh "$SELF" once >/dev/null 2>"$BASE/watch-error.log"; then
+                previous=$stamp
+                checked=$now
+                date +%s > "$BASE/watch.heartbeat"
+            else
+                previous=
+            fi
         fi
         sleep 10
     done

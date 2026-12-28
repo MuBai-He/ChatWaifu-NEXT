@@ -3,7 +3,6 @@
 import hashlib
 import json
 from datetime import UTC, datetime
-from typing import cast
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import aiosqlite
@@ -125,20 +124,55 @@ async def project_reminder_in(c: aiosqlite.Connection, work: WorkItem) -> JsonOb
     return json.loads(item.model_dump_json())
 
 
-async def native_receipt_in(
-    c: aiosqlite.Connection, owner: str, device: UUID, receipt: JsonObject
-) -> None:
-    identifier = receipt.get("occurrence_id")
-    if not isinstance(identifier, str):
-        return
+async def _current_plan(
+    c: aiosqlite.Connection, owner: str, device: str, record_id: str, revision: int
+) -> ReminderOccurrence | None:
+    # Use the committed projection, never origin fields supplied by a client. A raw
+    # source with copied reminder metadata cannot acknowledge another work item.
     rows = await _rows(
         c,
-        "SELECT payload FROM harness_reminders WHERE owner=? AND occurrence_id=?",
-        (owner, identifier),
+        """
+        SELECT r.payload, h.payload
+        FROM knowledge_records r
+        JOIN harness_projections p ON p.owner=r.owner AND p.record_id=r.record_id
+                                  AND p.record_revision=r.revision
+        JOIN harness_reminders h ON h.owner=p.owner AND h.work_item_id=p.work_item_id
+          AND h.occurrence_id=json_extract(r.payload,'$.origin.reminder_occurrence.occurrence_id')
+        WHERE r.owner=? AND r.record_id=? AND r.revision=? AND r.deleted=0
+          AND r.kind IN ('todo','event') AND r.confirmed=1
+        """,
+        (owner, record_id, revision),
     )
     if not rows:
+        return None
+    origin = json.loads(rows[0][0])["origin"]
+    plan = origin["reminder_occurrence"]
+    item = ReminderOccurrence.model_validate_json(rows[0][1])
+    if (
+        origin.get("source_type") != "agent_harness"
+        or origin.get("work_item_id") != item.work_item_id
+        or plan.get("primary_device_id") != device
+        or str(item.primary_device_id) != device
+        or type(plan.get("work_revision")) is not int
+        or plan["work_revision"] != item.work_revision
+    ):
+        return None
+    return item
+
+
+async def native_receipt_in(
+    c: aiosqlite.Connection,
+    owner: str,
+    device: UUID,
+    receipt: JsonObject,
+    *,
+    record_id: str,
+    revision: int,
+) -> None:
+    item = await _current_plan(c, owner, str(device), record_id, revision)
+    identifier = receipt.get("occurrence_id")
+    if item is None or identifier != str(item.occurrence_id):
         return
-    item = ReminderOccurrence.model_validate_json(rows[0][0])
     state = receipt.get("state")
     if state not in {
         "accepted",
@@ -150,8 +184,6 @@ async def native_receipt_in(
         "outcome_unknown",
     }:
         return
-    if state not in {"dismissed", "snoozed", "completed"} and item.primary_device_id != device:
-        return
     observed = receipt.get("observed_at")
     when = (
         datetime.fromtimestamp(float(observed) / 1000, UTC)
@@ -159,10 +191,16 @@ async def native_receipt_in(
         and 0 <= observed <= datetime.now(UTC).timestamp() * 1000 + 300000
         else datetime.now(UTC)
     )
-    await c.execute(
+    inserted = await c.execute(
         "INSERT OR IGNORE INTO harness_reminder_receipts VALUES(?,?,?,?,?)",
         (identifier, str(device), str(state), when.isoformat(), datetime.now(UTC).isoformat()),
     )
+    # Preserve the receipt ledger without letting an offline retry undo a
+    # presentation or a terminal decision for the same occurrence.
+    if not inserted.rowcount or (item.presented_at is not None and state not in _TERMINAL):
+        return
+    if state == "accepted" and item.state not in {"scheduled", "waiting_device"}:
+        return
     updates: dict[str, object] = {"updated_at": datetime.now(UTC)}
     if state == "presented":
         updates["presented_at"] = when
@@ -177,37 +215,17 @@ async def native_receipt_in(
 async def accept_download_in(
     c: aiosqlite.Connection, owner: str, device: str, record_id: str, revision: int
 ) -> None:
-    rows = await _rows(
-        c,
-        "SELECT payload FROM knowledge_records WHERE owner=? AND record_id=? AND revision=?",
-        (owner, record_id, revision),
-    )
-    if not rows:
-        return
-    record = json.loads(rows[0][0])
-    receipt = record.get("origin", {}).get("reminder_occurrence")
-    if not isinstance(receipt, dict):
-        return
-    receipt = cast(JsonObject, receipt)
-    if receipt.get("primary_device_id") != device:
-        return
-    values = await _rows(
-        c,
-        "SELECT payload FROM harness_reminders WHERE owner=? AND occurrence_id=?",
-        (owner, str(receipt.get("occurrence_id"))),
-    )
-    if not values:
-        return
-    item = ReminderOccurrence.model_validate_json(values[0][0])
-    if item.state in _TERMINAL:
-        return
-    acknowledged = receipt.get("work_revision")
-    if not isinstance(acknowledged, int):
+    item = await _current_plan(c, owner, device, record_id, revision)
+    if (
+        item is None
+        or item.state == "cancelled"
+        or item.accepted_work_revision >= item.work_revision
+    ):
         return
     now = datetime.now(UTC)
     item = item.model_copy(
         update={
-            "accepted_work_revision": max(item.accepted_work_revision, acknowledged),
+            "accepted_work_revision": item.work_revision,
             "accepted_at": now,
             "state": "accepted" if item.state in {"scheduled", "waiting_device"} else item.state,
             "updated_at": now,

@@ -74,6 +74,10 @@ class HarnessReviewService:
                 }
             )
         reasons = {
+            "sensitive_source": "包含可能敏感的资料，未提交给模型",
+            "SensitiveInformation": "资料或背景需要在本地核对",
+            "InvalidInformationOutput": "提取结果或出处无效",
+            "ModelInputTooLarge": "单条来源超过当前模型的输入预算",
             "TimeoutError": "模型或补查超时",
             "ValueError": "提取格式或来源版本校验未通过",
             "ValidationError": "提取结果不符合数据契约",

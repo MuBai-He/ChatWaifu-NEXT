@@ -89,11 +89,11 @@ class TypeSafeBehaviorProvider:
     async def decide(
         self, persona: str, situation: JsonObject, source_refs: frozenset[str]
     ) -> DecisionRecord:
-        async with ModelMeter(self._usage_observer, "behavior_decision", self._model):
-            return await self._decide(persona, situation, source_refs)
+        async with ModelMeter(self._usage_observer, "behavior_decision", self._model) as meter:
+            return await self._decide(persona, situation, source_refs, meter)
 
     async def _decide(
-        self, persona: str, situation: JsonObject, source_refs: frozenset[str]
+        self, persona: str, situation: JsonObject, source_refs: frozenset[str], meter: ModelMeter
     ) -> DecisionRecord:
         # Source identifiers remain exact original evidence; the model chooses opaque
         # option IDs, never invents sources, task goals, messages or executable tools.
@@ -145,7 +145,7 @@ class TypeSafeBehaviorProvider:
         started = time.monotonic()
         try:
             async with asyncio.timeout(self._timeout):
-                raw = await self._evaluate(payload, key)
+                raw = await self._evaluate(payload, key, meter)
             response = _Response.model_validate_json(raw)
             expected = {"action", "source"} if len(refs) > 1 else {"action"}
             if set(response.answers) != expected:
@@ -186,11 +186,12 @@ class TypeSafeBehaviorProvider:
         )
         return decision
 
-    async def _evaluate(self, payload: bytes, key: str) -> bytes:
+    async def _evaluate(self, payload: bytes, key: str, meter: ModelMeter) -> bytes:
         async with httpx2.AsyncClient(
             timeout=self._timeout, transport=self._transport, follow_redirects=False
         ) as client:
             for attempt in range(3):
+                meter.http_attempts += 1
                 async with client.stream(
                     "POST",
                     self._endpoint,

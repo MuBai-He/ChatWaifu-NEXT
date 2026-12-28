@@ -627,6 +627,47 @@ public class AiReviewUiTest {
     }
   }
 
+  @org.robolectric.annotation.Implements(value = RootGateway.class, isInAndroidSdk = false)
+  public static class ArchiveProgress {
+    static boolean mainThread;
+    @org.robolectric.annotation.Implementation
+    protected JSONObject progress(KnowledgeStore store) throws Exception {
+      mainThread = android.os.Looper.myLooper() == android.os.Looper.getMainLooper();
+      return new JSONObject().put("allowed", 1000).put("waiting", 4).put("confirmed", 990)
+          .put("checked", 1700000000000L).put("oldest", 1699996400000L)
+          .put("acknowledgements", 7).put("queued", 3).put("withdrawals", 1);
+    }
+  }
+
+  @Test
+  @Config(shadows = ArchiveProgress.class, instrumentedPackages = "com.mubai.infoinbox")
+  public void syncProgressShowsTheGapAndMeasuresWithoutTruncatingAtNarrowWidth() throws Exception {
+    String session = java.util.UUID.randomUUID().toString();
+    new BackendSettings(context).connected(session);
+    context.getSharedPreferences("knowledge", Context.MODE_PRIVATE).edit()
+        .putString("local_only_session", session).commit();
+    open();
+    control("同步与整理状态").performClick();
+    settle();
+    assertFalse(ArchiveProgress.mainThread);
+    TextView label = (TextView) views().stream().filter(v -> v instanceof TextView
+        && ((TextView) v).getText().toString().contains("待选 4 条")).findFirst().get();
+    String text = label.getText().toString();
+    assertTrue(text.contains("已确认 990 条") && text.contains("待发操作 3")
+        && text.contains("待确认回执 7") && text.contains("AI 整理已暂停") && text.contains("待同步撤回 1"));
+    assertTrue(control("刷新同步进度").isEnabled());
+    assertFalse(views().stream().anyMatch(v -> v instanceof TextView
+        && "整理下一批".contentEquals(((TextView) v).getText())));
+    LinearLayout panel = (LinearLayout) label.getParent();
+    int width = Math.round(288 * activity.getResources().getDisplayMetrics().density);
+    panel.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+    panel.layout(0, 0, width, panel.getMeasuredHeight());
+    assertTrue(label.getMeasuredHeight() > 0 && label.getLineCount() >= 8);
+    assertTrue(control("刷新同步进度").getTop() >= label.getBottom());
+    assertEquals(text.length(), label.getLayout().getLineEnd(label.getLineCount() - 1));
+  }
+
   @Test
   public void historyOrderHasAVisibleWayBackToRecentFirst() throws Exception {
     add(1);
@@ -688,6 +729,38 @@ public class AiReviewUiTest {
       screen.destroy();release.countDown();
       context.getSharedPreferences("backend",Context.MODE_PRIVATE).edit().clear().commit();
     }
+  }
+
+  @Test
+  public void attachmentOpensOnlyTheSystemPdfPickerAndCancelDoesNotQueue() throws Exception {
+    open();
+    context.getSharedPreferences("knowledge", Context.MODE_PRIVATE).edit()
+        .putBoolean("enabled", true).commit();
+    context.getSharedPreferences("backend", Context.MODE_PRIVATE).edit()
+        .putBoolean("configured", true).putBoolean("connected", true)
+        .putString("model", "runtime-connection").putString("owner_session", "fixture").commit();
+    JSONObject message = new JSONObject().put("account_id", "owner").put("talker", "fixture")
+        .put("msg_id", 9).put("type", 49).put("created_at", 1000).put("content", "private-xml");
+    java.lang.reflect.Method show =
+        MainActivity.class.getDeclaredMethod("sourceDialog", JSONObject.class, boolean.class);
+    show.setAccessible(true);
+    show.invoke(activity, message, false);
+    List<View> controls = new ArrayList<>();
+    collect(ShadowAlertDialog.getLatestAlertDialog().getWindow().getDecorView(), controls);
+    controls.stream().filter(v -> v instanceof Button
+        && ((Button) v).getText().toString().contains("PDF")).findFirst().get().performClick();
+    org.robolectric.shadows.ShadowActivity.IntentForResult request =
+        org.robolectric.Shadows.shadowOf(activity).getNextStartedActivityForResult();
+    assertEquals(Intent.ACTION_OPEN_DOCUMENT, request.intent.getAction());
+    assertTrue(request.intent.hasCategory(Intent.CATEGORY_OPENABLE));
+    assertEquals("application/pdf", request.intent.getType());
+    android.os.Bundle state = new android.os.Bundle();
+    activity.onSaveInstanceState(state);
+    assertFalse(state.getString("pdf_message").contains("private-xml"));
+    activity.onActivityResult(request.requestCode, android.app.Activity.RESULT_CANCELED, null);
+    settle();
+    assertEquals(0, android.database.DatabaseUtils.queryNumEntries(
+        memory.getReadableDatabase(), "knowledge_outbox"));
   }
 
   @Test

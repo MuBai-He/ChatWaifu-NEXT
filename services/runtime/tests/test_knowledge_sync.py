@@ -1,9 +1,14 @@
 """Owner admission and durable sync semantics through actual Runtime HTTP/SQLite."""
 
-from typing import Any, Protocol
-from uuid import uuid4
+from typing import Any, Protocol, cast
+from uuid import UUID, uuid4
 
 import pytest
+from chatwaifu_protocol.base import JsonObject
+from chatwaifu_runtime.bootstrap.container import RuntimeContainer
+from chatwaifu_runtime.config.settings import Settings
+from chatwaifu_runtime.main import create_app
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx2 import Response
 
@@ -57,6 +62,227 @@ def mutation(key: str = "source:one", revision: int = 0, **updates: Any) -> dict
     }
 
 
+def test_local_only_keeps_phone_archive_searchable_without_model_calls(
+    runtime_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chatwaifu_runtime.agent.harness_skills import HarnessSkills
+    from chatwaifu_runtime.runtime_skills.errors import SkillExecutionError
+
+    knowledge = runtime_settings.knowledge.model_copy(update={"enabled": True, "local_only": True})
+    app = create_app(runtime_settings.model_copy(update={"knowledge": knowledge}))
+    runtime = app.state.container
+    calls: list[str] = []
+
+    async def forbidden(*args: object, **kwargs: object) -> str:
+        calls.append("model")
+        raise AssertionError("unexpected provider request")
+
+    monkeypatch.setattr(runtime.model_configurations, "complete", forbidden)
+    monkeypatch.setattr(runtime.model_configurations, "embed", forbidden)
+    with TestClient(app, headers={"Authorization": f"Bearer {runtime.capability_token}"}) as c:
+        sid = c.post("/v1/sessions", json={}).json()["session_id"]
+        device = str(uuid4())
+        status = c.get("/v1/personal-information/status").json()
+        assert status["local_only"] and not status["model_ready"]
+        assert not status["runtime_processing_supported"]
+        assert runtime.knowledge.index is None
+
+        async def unexpected_claim() -> None:
+            raise AssertionError("local mode must not lease a pending observation")
+
+        monkeypatch.setattr(runtime.harness.repository, "claim", unexpected_claim)
+        assert c.portal is not None
+        assert c.portal.call(runtime.harness.run_once) is False
+        monkeypatch.setattr(runtime.harness.repository, "pending_owner_reviews", forbidden)
+        monkeypatch.setattr(runtime.harness.repository, "next_recheck", forbidden)
+        c.portal.call(runtime.harness._continue_owner_reviews)
+        c.portal.call(runtime.harness._recheck_intents)
+        origin = {"source_type": "wechat_root"}
+        batch = [mutation("source:exact", text="请提交报告" + "补充资料" * 150, origin=origin)]
+        batch.extend(mutation(f"source:partial{i}", text="报告", origin=origin) for i in range(98))
+        batch.append(
+            mutation(
+                "memory:derived",
+                kind="memory",
+                text="派生笔记",
+                title="整理结果",
+                confirmed=True,
+                origin=origin,
+            )
+        )
+        pushed = c.post(
+            "/v1/personal-information/sync/push",
+            json={"session_id": sid, "device_id": device, "policy_epoch": 0, "mutations": batch},
+        )
+        assert pushed.status_code == 200, pushed.text
+        handoff = c.post(
+            "/v1/personal-information/processing",
+            json={
+                "session_id": sid,
+                "device_id": device,
+                "room_ids": ["room:one"],
+                "action": "prepare",
+            },
+        )
+        assert handoff.status_code == 403
+        status = c.get("/v1/knowledge/status", params={"session_id": sid}).json()
+        assert status["local_only"] and status["index_retry_limit"] == 20
+        assert c.post("/v1/knowledge/index/retry", json={"session_id": sid}).status_code == 403
+        result = c.post("/v1/knowledge/query", json={"session_id": sid, "question": "提交报告"})
+        assert result.status_code == 200, result.text
+        data = result.json()
+        assert data["sources"][0]["record_id"] == "source:exact"
+        assert data["claims"] == [] and "本地" in data["limitations"]
+        assert c.portal is not None
+        archived = c.portal.call(
+            runtime.knowledge.repository.weixin_archive_candidates,
+            "local",
+            ("提交", "交报", "报告"),
+        )
+        assert archived[0].record_id == "source:exact"
+        assert not c.portal.call(
+            runtime.knowledge.repository.weixin_archive_candidates,
+            "local",
+            ("派生", "生笔", "笔记"),
+        )
+        # A grant to read an assistant tool is not permission for the next
+        # model round to see inbox data (also present in sync conflict reviews).
+        tools = HarnessSkills(runtime.harness, runtime.harness_review)
+        tools.review_query = runtime.harness_review.list
+        monkeypatch.setattr(runtime.harness, "resources", forbidden)
+        args: JsonObject = {}
+        assert c.portal.call(tools.query, sid, args) == {
+            "available": False,
+            "reason": "knowledge_local_only",
+        }
+        with pytest.raises(SkillExecutionError, match="本地"):
+            args["action"] = "review"
+            c.portal.call(tools.manage, sid, args)
+        assert calls == []
+
+
+def test_sensitive_archive_stays_readable_without_tool_summary_or_graph_export(
+    sync: SyncFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chatwaifu_runtime.knowledge.indexer import GraphIndex, KnowledgeIndexer
+    from chatwaifu_runtime.knowledge.skill import KnowledgeSearchSkill
+    from chatwaifu_runtime.runtime_skills.errors import SkillExecutionError
+
+    c, session, _, push = sync
+    assert c.portal
+    runtime = cast(RuntimeContainer, cast(FastAPI, c.app).state.container)
+    runtime.knowledge.enabled = True
+    marker = "海风小屋的密码是合成标记"
+    assert push(mutation("source:protected", text=marker)).status_code == 200
+    calls: list[str] = []
+
+    class Index:
+        async def index(self, *args: object) -> None:
+            calls.append("index")
+
+    async def complete(role: str, system: str, user: str) -> str:
+        calls.append(role)
+        return '{"claims":[]}'
+
+    monkeypatch.setattr(runtime.model_configurations, "complete", complete)
+    response = c.post("/v1/knowledge/query", json={"session_id": session, "question": "海风小屋"})
+    assert response.status_code == 200 and marker in response.text
+    assert not response.json()["claims"] and "本地" in response.json()["limitations"]
+    skill = KnowledgeSearchSkill(runtime.knowledge)
+    for arguments in ({"question": "海风小屋"}, {"reference": "source:protected", "revision": 1}):
+        with pytest.raises(SkillExecutionError, match="本地"):
+            c.portal.call(skill.__call__, session, cast(JsonObject, arguments))
+    indexer = KnowledgeIndexer(runtime.knowledge_graph, cast(GraphIndex, Index()))
+    assert not c.portal.call(indexer.run_once)
+    assert not calls
+    state = c.portal.call(
+        runtime.database.fetchone,
+        "SELECT state,attempts FROM knowledge_jobs WHERE record_id='source:protected'",
+    )
+    assert state is not None and tuple(state) == ("held", 0)
+    # A neutral title does not declassify a summary of a protected source.
+    assert (
+        push(
+            mutation(
+                "source:other",
+                text="下周再讨论",
+                sent_by_owner=True,
+                room_id="room:two",
+                occurred_at=1791800000000 + 86400000,
+            )
+        ).status_code
+        == 200
+    )
+    assert (
+        push(
+            mutation(
+                "memo:mixed",
+                kind="memory",
+                title="屋顶规划",
+                text="提议维修",
+                confirmed=True,
+                source_refs=[
+                    {"record_id": key, "revision": 1}
+                    for key in ("source:protected", "source:other")
+                ],
+            )
+        ).status_code
+        == 200
+    )
+    info = c.get("/v1/knowledge/records/memo:mixed", params={"session_id": session}).json()
+    assert info["source_summary"] == {
+        "authors": "mixed",
+        "count": 2,
+        "cross_room": True,
+        "restricted": True,
+        "earliest": 1791800000000,
+        "latest": 1791886400000,
+        "needs_review": True,
+    }
+    packet = c.portal.call(
+        runtime.memory.retrieve_context, UUID(session), uuid4(), "default", "屋顶规划"
+    )
+    assert not packet.knowledge_evidence
+    with pytest.raises(SkillExecutionError, match="本地"):
+        query_params: JsonObject = {"reference": "memo:mixed", "revision": 1}
+        c.portal.call(skill.__call__, session, query_params)
+    assert not calls
+
+
+def test_local_only_fences_saved_background_routes(
+    runtime_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chatwaifu_runtime.providers.model_config import ModelRole, ModelRoleConfig
+
+    knowledge = runtime_settings.knowledge.model_copy(update={"enabled": True, "local_only": True})
+    app = create_app(runtime_settings.model_copy(update={"knowledge": knowledge}))
+    service = app.state.container
+    with TestClient(app) as c:
+        assert c.portal is not None
+        models = service.model_configurations
+        saved = models.get
+
+        def remote(role: ModelRole) -> ModelRoleConfig:
+            return saved(role).model_copy(
+                update={
+                    "enabled": True,
+                    "provider": "openai_compatible",
+                    "base_url": "https://fixture.invalid/v1",
+                }
+            )
+
+        async def unexpected(*args: object, **kwargs: object) -> None:
+            pytest.fail("background provider invoked while local-only")
+
+        monkeypatch.setattr(models, "get", remote)
+        monkeypatch.setattr(models, "_embed_remote", unexpected)
+        monkeypatch.setattr(models, "_complete", unexpected)
+        assert c.portal.call(models.embed, ["marker"]) == []
+        assert not models.describe().semantic_capability
+        assert c.portal.call(models.complete, "memory_extraction", "extract", "marker") == ""
+        assert c.portal.call(models.complete, "memory_summary", "summarize", "marker") == ""
+
+
 def test_viewer_credential_is_session_bound_and_cannot_escape_knowledge(sync: SyncFixture) -> None:
     c, s, d, _push = sync
     other = c.post("/v1/sessions", json={}).json()["session_id"]
@@ -94,6 +320,65 @@ def test_viewer_credential_is_session_bound_and_cannot_escape_knowledge(sync: Sy
     assert (
         c.get("/v1/knowledge/status", params={"session_id": s}, headers=scoped).status_code == 401
     )
+
+
+def test_conversation_recall_filters_raw_sources_before_ranking_and_packing(
+    sync: SyncFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import AsyncIterator
+
+    from chatwaifu_runtime.providers.contracts import (
+        LlmRequest,
+        LlmResponseCompleted,
+        LlmStreamEvent,
+        LlmTextDelta,
+    )
+    from chatwaifu_runtime.providers.demo_llm import DemoLlmProvider
+
+    c, session, _, push = sync
+    runtime = cast(RuntimeContainer, cast(FastAPI, c.app).state.container)
+    runtime.knowledge.enabled = True
+    calls: list[LlmRequest] = []
+
+    async def stream(self: DemoLlmProvider, request: LlmRequest) -> AsyncIterator[LlmStreamEvent]:
+        calls.append(request)
+        yield LlmTextDelta("模拟答复")
+        yield LlmResponseCompleted("stop")
+
+    monkeypatch.setattr(DemoLlmProvider, "stream", stream)
+    title = "海岬排练室"
+    keep = mutation(
+        "memo:target",
+        kind="memory",
+        title=title,
+        text="地点在北门蓝房间。" + "合成说明" * 65,
+        confirmed=True,
+    )
+    secret = mutation(
+        "memo:secret", kind="memory", title=title, text="密码是虚构标记", confirmed=True
+    )
+    assert push(keep, secret).status_code == 200
+    assert (
+        push(*(mutation(f"raw:{i}", text=title + "原文噪声") for i in range(24))).status_code == 200
+    )
+    assert c.portal
+    packet = c.portal.call(
+        runtime.memory.retrieve_context, UUID(session), uuid4(), "default", title
+    )
+    assert [r.evidence.reference for r in packet.knowledge_evidence] == ["memo:target"]
+    assert packet.knowledge_evidence[0].subject == "reported_legacy"
+    reply = c.post(f"/v1/sessions/{session}/turns", json={"text": "请回忆一下海岬排练室的情况"})
+    assert reply.status_code == 202
+    from runtime_wait import wait_for_generation_terminal
+
+    wait_for_generation_terminal(c, UUID(reply.json()["generation_id"]))
+    assert any("北门蓝房间" in repr(call.context) for call in calls)
+    assert all("北门蓝房间" not in repr(call.history) for call in calls)
+    assert all("虚构标记" not in repr(call) and "原文噪声" not in repr(call) for call in calls)
+    unrelated = c.portal.call(
+        runtime.memory.retrieve_context, UUID(session), uuid4(), "default", "未收录的石墨台灯"
+    )
+    assert not unrelated.knowledge_evidence
 
 
 def test_derived_record_is_not_retrievable_after_source_exclusion(sync: SyncFixture) -> None:
@@ -205,6 +490,101 @@ def test_forgetting_scrubs_old_sync_versions_and_retry_receipts(sync: SyncFixtur
             "/v1/knowledge/records/source:one", params={"session_id": s, "revision": 1}
         ).status_code
         == 404
+    )
+
+
+def test_withdrawal_hides_evidence_and_derivatives_but_preserves_private_archive(
+    sync: SyncFixture,
+) -> None:
+    c, session, device, push = sync
+    origin = {"source_type": "wechat_root"}
+    source = mutation(text="合成海崖标记", origin=origin)
+    child = mutation(
+        "memory:summary",
+        kind="memory",
+        title="合成派生结果",
+        confirmed=True,
+        source_refs=[{"record_id": "source:one", "revision": 1}],
+    )
+    assert push(source, child).status_code == 200
+    withdrawal = {**mutation(text="", origin=origin), "action": "withdraw"}
+    stale = push(withdrawal)
+    assert stale.status_code == 200, stale.text
+    assert stale.json()["receipts"][0]["status"] == "conflict"
+    assert stale.json()["receipts"][0]["revision"] == 1
+    assert "合成海崖" not in stale.text
+    withdrawal.update(expected_revision=1, operation_id=str(uuid4()))
+    reply = push(withdrawal)
+    assert reply.status_code == 200, reply.text
+    epoch = reply.json()["policy_epoch"]
+    ack = reply.json()["receipts"][0]
+    assert ack["status"] == "accepted" and ack["record"]["deleted"]
+    assert ack["revision"] == 2 and ack["record"]["text"] == ""
+    assert push(withdrawal).json()["receipts"][0] == ack
+    assert (
+        push({**withdrawal, "operation_id": str(uuid4())}, epoch=epoch).json()["receipts"][0][
+            "revision"
+        ]
+        == 2
+    )
+    for key in ("source:one", "memory:summary"):
+        for rev in ({}, {"revision": 1}):
+            assert (
+                c.get(
+                    f"/v1/knowledge/records/{key}", params={"session_id": session, **rev}
+                ).status_code
+                == 404
+            )
+    history = c.get(
+        "/v1/personal-information/sync/pull", params={"session_id": session, "device_id": device}
+    )
+    assert "合成海崖" not in history.text and "合成派生" not in history.text
+    assert "合成海崖" not in push(source).text
+    assert "合成派生" not in push(child).text
+    assert c.get("/v1/personal-information/status").json()["supports_source_withdrawal"]
+    assert c.portal
+    db = cast(RuntimeContainer, cast(FastAPI, c.app).state.container).database
+    row = c.portal.call(
+        db.fetchone,
+        "SELECT json_extract(payload,'$.text') FROM knowledge_versions "
+        "WHERE owner='local' AND record_id='source:one' AND revision=1",
+    )
+    assert row is not None and row[0] == "合成海崖标记"
+    assert not c.portal.call(
+        db.fetchall,
+        "SELECT record_id FROM knowledge_fts WHERE record_id IN ('source:one','memory:summary')",
+    )
+    assert not c.portal.call(
+        db.fetchall,
+        "SELECT 1 FROM knowledge_confirmed_fts WHERE record_id IN ('source:one','memory:summary')",
+    )
+    assert push({**mutation(revision=2), "action": "forget"}, epoch=epoch).status_code == 200
+    assert not c.portal.call(
+        db.fetchall, "SELECT 1 FROM knowledge_versions WHERE payload LIKE '%合成海崖%'"
+    )
+
+
+def test_withdrawal_can_precede_upload_without_overwriting_other_objects(sync: SyncFixture) -> None:
+    _, _, _, push = sync
+    tombstone: dict[str, Any] = {
+        **mutation(text="", origin={"source_type": "wechat_root"}),
+        "action": "withdraw",
+    }
+    invalid = {**tombstone, "record": {**tombstone["record"], "text": "不得携带正文"}}
+    assert push(invalid).status_code == 422
+    result = push(tombstone).json()
+    assert result["receipts"][0]["record"]["deleted"]
+    assert (
+        push(mutation(), epoch=result["policy_epoch"]).json()["receipts"][0]["discarded"]
+        == "forgotten_source"
+    )
+    mismatched = {
+        **tombstone,
+        "operation_id": str(uuid4()),
+        "record": {**tombstone["record"], "room_id": "room:other"},
+    }
+    assert (
+        push(mismatched, epoch=result["policy_epoch"]).json()["receipts"][0]["status"] == "blocked"
     )
 
 
@@ -378,3 +758,139 @@ def test_collection_filters_before_paging_and_cursor_is_scope_bound(sync: SyncFi
         == 409
     )
     assert c.get("/v1/knowledge/records", params=params).json()["items"] == []
+
+
+def test_pdf_body_is_indexed_with_page_and_fenced_by_original(
+    runtime_settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    from base64 import b64encode
+    from io import BytesIO
+    from pathlib import Path
+
+    from chatwaifu_runtime.config.settings import KnowledgeConfig
+    from chatwaifu_runtime.main import create_app
+    from pypdf import PdfWriter
+    from pypdf.generic import (
+        DecodedStreamObject,
+        DictionaryObject,
+        NameObject,
+    )
+
+    # The material worker is a real subprocess. Include the source checkout on its import path.
+    runtime_src = str(Path(__file__).resolve().parents[1] / "src")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((runtime_src, os.getenv("PYTHONPATH", ""))))
+    app = create_app(
+        runtime_settings.model_copy(update={"knowledge": KnowledgeConfig(enabled=True)})
+    )
+    writer = PdfWriter()
+    writer.add_blank_page(width=300, height=300)
+    blank = BytesIO()
+    writer.write(blank)
+    page = writer.add_blank_page(width=300, height=300)
+    fonts = DictionaryObject()
+    fonts[NameObject("/F1")] = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): fonts})
+    content = DecodedStreamObject()
+    content.set_data(b"BT /F1 14 Tf 30 220 Td (Check in at East Window Two) Tj ET")
+    page[NameObject("/Contents")] = writer._add_object(content)  # pyright: ignore[reportPrivateUsage]
+    pdf = BytesIO()
+    writer.write(pdf)
+
+    with TestClient(
+        app, headers={"Authorization": f"Bearer {app.state.container.capability_token}"}
+    ) as client:
+        session = client.post("/v1/sessions", json={}).json()["session_id"]
+        device = str(uuid4())
+        sync_path = "/v1/personal-information/sync/"
+        common = {"session_id": session, "device_id": device, "policy_epoch": 0}
+        original = mutation(
+            "source:pdf",
+            text="微信 PDF 附件 Meeting.pdf",
+            sender_name="小英",
+            origin={"source_type": "wechat_pdf_message", "pdf_name": "Meeting.pdf"},
+        )
+        assert (
+            client.post(sync_path + "push", json={**common, "mutations": [original]}).status_code
+            == 200
+        )
+        upload = {
+            "session_id": session,
+            "original": {"record_id": "source:pdf", "revision": 1},
+            "name": "Meeting.pdf",
+            "data": b64encode(pdf.getvalue()).decode(),
+        }
+        endpoint = sync_path + "attachment/pdf"
+        member = client.post("/v1/participants", json={"display_name": "测试成员"}).json()
+        scene = client.post(
+            "/v1/scenes",
+            json={"display_name": "测试群", "participant_ids": ["local", member["participant_id"]]},
+        ).json()
+        shared = client.post("/v1/sessions", json={"scene_id": scene["scene_id"]}).json()
+        shared_id = shared["session_id"]
+        assert client.post(endpoint, json={**upload, "session_id": shared_id}).status_code == 403
+        invalid = client.post(endpoint, json={**upload, "data": "fixture-not-base64"})
+        assert invalid.status_code == 422 and "fixture-not-base64" not in invalid.text
+        scan = client.post(endpoint, json={**upload, "data": b64encode(blank.getvalue()).decode()})
+        assert scan.status_code == 422 and scan.json()["detail"] == "pdf_text_unavailable"
+        assert client.post(endpoint, json={**upload, "name": "other.pdf"}).status_code == 409
+        response = client.post(endpoint, json=upload)
+        assert response.status_code == 200, response.text
+        assert response.json() == {"status": "searchable", "pages": 1}
+        assert client.post(sync_path + "attachment/pdf", json=upload).json()["pages"] == 1
+        params = {"session_id": session, "q": "East Window"}
+        results = client.get("/v1/knowledge/records", params=params).json()["items"]
+        assert len(results) == 1
+        assert results[0]["origin"]["pdf_page"] == 2
+        assert results[0]["source_refs"] == [upload["original"]]
+        assert results[0]["sender_name"] == "小英"
+        query = {"session_id": session, "question": "East Window", "answer": False}
+        source = client.post("/v1/knowledge/query", json=query).json()["sources"][0]
+        assert source["pdf_page"] == 2 and source["original"] == upload["original"]
+        assert (
+            client.get(
+                "/v1/knowledge/records", params={**params, "session_id": shared_id}
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                sync_path + "push",
+                json={**common, "mutations": [mutation(results[0]["record_id"])]},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                sync_path + "push",
+                json={
+                    **common,
+                    "policies": [
+                        {
+                            "operation_id": str(uuid4()),
+                            "room_id": "room:one",
+                            "expected_revision": 0,
+                            "excluded": True,
+                        }
+                    ],
+                },
+            ).status_code
+            == 200
+        )
+        assert client.get("/v1/knowledge/records", params=params).json()["items"] == []
+        assert client.post("/v1/knowledge/query", json=query).json()["sources"] == []
+        assert client.post(sync_path + "attachment/pdf", json=upload).status_code == 409
+        forget = {**mutation("source:pdf", revision=1), "action": "forget"}
+        forgotten = client.post(
+            sync_path + "push", json={**common, "policy_epoch": 1, "mutations": [forget]}
+        )
+        assert forgotten.json()["receipts"][0]["status"] == "accepted"
+        page_path = "/v1/knowledge/records/" + results[0]["record_id"]
+        assert client.get(page_path, params={"session_id": session}).status_code == 404
+        assert client.post(endpoint, json=upload).status_code == 409

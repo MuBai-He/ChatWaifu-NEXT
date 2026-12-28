@@ -1,10 +1,12 @@
 """Deterministic persistence and retrieval policy for memory proposals."""
 
+from datetime import UTC, datetime
 from enum import StrEnum
 
 from chatwaifu_protocol.base import PrivacyLevel
+from chatwaifu_protocol.memory import MemoryRecord
 
-from chatwaifu_runtime.memory.extractor import ExtractedMemoryCandidate
+from chatwaifu_runtime.memory.extractor import ExtractedMemoryCandidate, contains_sensitive_text
 
 
 class MemoryWriteDecision(StrEnum):
@@ -41,5 +43,17 @@ class MemoryPolicy:
             return MemoryWriteDecision.COMMIT
         return MemoryWriteDecision.REVIEW
 
-    def allow_retrieval(self, sensitivity: PrivacyLevel) -> bool:
+    @staticmethod
+    def allow_retrieval(sensitivity: PrivacyLevel) -> bool:
         return sensitivity is not PrivacyLevel.SENSITIVE
+
+    @classmethod
+    def allow_context(cls, record: MemoryRecord) -> bool:
+        now = datetime.now(UTC)
+        return (
+            record.state == "active"
+            and cls.allow_retrieval(record.sensitivity)
+            and (record.valid_from is None or record.valid_from <= now)
+            and (record.valid_to is None or now < record.valid_to)
+            and not contains_sensitive_text(record.text)
+        )

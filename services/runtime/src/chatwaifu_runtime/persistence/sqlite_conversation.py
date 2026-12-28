@@ -220,11 +220,17 @@ class SQLiteConversationRepository(ConversationRepository):
     async def recent_history(
         self, session_id: UUID, current_turn_id: UUID, *, limit: int
     ) -> tuple[ConversationHistoryEntry, ...]:
+        # Keep the route and generation for exact follow-ups. Decision models can
+        # consume this history directly, so never project an archived quotation here.
         local_rows = await self._database.fetchall(
             """
             SELECT
                 turns.role,
                 CASE
+                    WHEN turns.role = 'assistant' AND EXISTS (
+                        SELECT 1 FROM weixin_knowledge_replies
+                        WHERE generation_id=turns.generation_id
+                    ) THEN ''
                     WHEN turns.role = 'assistant' AND redaction.generation_id IS NOT NULL
                     THEN ?
                     ELSE turns.committed_text
@@ -259,6 +265,10 @@ class SQLiteConversationRepository(ConversationRepository):
             """
             SELECT turn.role,
                    CASE
+                       WHEN turn.role = 'assistant' AND EXISTS (
+                           SELECT 1 FROM weixin_knowledge_replies
+                           WHERE generation_id=turn.generation_id
+                       ) THEN ''
                        WHEN turn.role = 'assistant' AND redaction.generation_id IS NOT NULL
                        THEN ?
                        ELSE turn.committed_text
@@ -341,12 +351,17 @@ class SQLiteConversationRepository(ConversationRepository):
                     kept.append(entry)
                     continue
                 cursor = await connection.execute(
-                    "SELECT 1 FROM photo_context_redactions WHERE generation_id = ?",
-                    (str(entry.generation_id),),
+                    "SELECT EXISTS(SELECT 1 FROM weixin_knowledge_replies WHERE generation_id=?),"
+                    " EXISTS(SELECT 1 FROM photo_context_redactions WHERE generation_id=?)",
+                    (str(entry.generation_id), str(entry.generation_id)),
                 )
-                redacted = await cursor.fetchone()
+                redactions = await cursor.fetchone()
                 await cursor.close()
-                if redacted is not None:
+                assert redactions is not None
+                if redactions[0]:
+                    # Archive excerpts are re-read through their policy on each follow-up.
+                    continue
+                if redactions[1]:
                     kept.append(
                         ConversationHistoryEntry(
                             role=entry.role,

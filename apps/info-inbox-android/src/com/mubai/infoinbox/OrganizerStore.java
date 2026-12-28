@@ -96,6 +96,7 @@ public final class OrganizerStore {
     db.beginTransactionNonExclusive();
     try {
       for (int i = 0; i < messages.length(); i++) {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         JSONObject source = messages.getJSONObject(i);
         if (new ConversationPolicy(store).excluded(source)) continue;
         String base = MemoryStore.reference(source);
@@ -246,7 +247,8 @@ public final class OrganizerStore {
                   + " NOT EXISTS(SELECT 1 FROM conversation_exclusions e WHERE"
                   + " e.account_id=s.account_id AND e.talker=s.talker) AND q.next_attempt<=? AND"
                   + " (q.created_at>=? OR q.priority=0) AND "
-                  + RuntimeProcessing.nativeScopeSql(store,"s.account_id","s.talker",false)
+                  + "NOT EXISTS(" + RuntimeProcessing.ownedRoomsSql(store, false)
+                  + " AND k.account_id=s.account_id AND k.talker=s.talker)"
                   + " AND (s.account_id,s.talker) NOT IN (SELECT"
                   + " a.account_id,a.talker FROM queued_sources active JOIN source_snapshots a ON"
                   + " a.base_ref=active.base_ref WHERE active.state='leased') "
@@ -271,6 +273,11 @@ public final class OrganizerStore {
         while (c.moveToNext()) {
           JSONObject source = new JSONObject(c.getString(0));
           int priority=c.getInt(1);
+          if (AnalysisPayload.sensitiveSource(source)) {
+            db.execSQL("UPDATE queued_sources SET state='restricted' WHERE base_ref=? AND state='pending'",
+                new Object[] {source.optString("_base_ref")});
+            continue;
+          }
           if (!new ConversationPolicy(store).allowsAiSource(source)) {
             db.execSQL(
                 "UPDATE queued_sources SET state='excluded' WHERE base_ref=? AND state='pending'",
@@ -375,7 +382,7 @@ public final class OrganizerStore {
         JSONObject raw = nearby.getJSONObject(i);
         if (!first.getString("account_id").equals(raw.getString("account_id"))
             || !first.getString("talker").equals(raw.getString("talker"))
-            || !policy.allowsAiSource(raw)) continue;
+            || AnalysisPayload.sensitiveSource(raw) || !policy.allowsAiSource(raw)) continue;
         String base = MemoryStore.reference(raw);
         boolean legacy = false;
         try (Cursor c =
@@ -765,6 +772,12 @@ public final class OrganizerStore {
           new Object[] {id});
       // A pause while waiting for the writer or validating evidence invalidates the entire result.
       if (historyEpoch != null) HistoryImport.requireCurrent(store.applicationContext(), historyEpoch);
+      if (batch.has("_mode_epoch")) {
+        BackendSettings backend = new BackendSettings(store.applicationContext());
+        if (backend.modeEpoch() != batch.getLong("_mode_epoch")
+            || !backend.session().equals(batch.getString("_owner_session")))
+          throw new InterruptedException();
+      }
       db.setTransactionSuccessful();
     } finally {
       db.endTransaction();
@@ -776,6 +789,9 @@ public final class OrganizerStore {
   }
 
   public void fail(String id, long now, boolean interrupted, String failureCode) {
+    // A service outage says nothing about the validity of this particular source.
+    boolean preserveRetries = interrupted || AnalysisEngine.serviceUnavailable(failureCode)
+        || "processing_moved".equals(failureCode);
     SQLiteDatabase db = store.getWritableDatabase();
     db.beginTransactionNonExclusive();
     try {
@@ -784,7 +800,7 @@ public final class OrganizerStore {
               + " 'pending' END,retries=retries+?,next_attempt=?,run_id=NULL WHERE run_id=? AND"
               + " state='leased'",
           new Object[] {
-            interrupted ? 1 : 0, interrupted ? 0 : 1, interrupted ? now : now + 60000L, id
+            preserveRetries ? 1 : 0, preserveRetries ? 0 : 1, interrupted ? now : now + 60000L, id
           });
       db.execSQL(
           "UPDATE analysis_runs SET state='failed',lease_until=0,input_json='[]',error_code=? WHERE"
@@ -797,6 +813,7 @@ public final class OrganizerStore {
   }
 
   public void retryFailed() {
+    if (AnalysisRouting.localOnly(store.applicationContext())) return;
     store
         .getWritableDatabase()
         .execSQL(
@@ -884,9 +901,12 @@ public final class OrganizerStore {
       while (c.moveToNext()) {
         refs.add(c.getString(0));
         total++;
-        if (c.getString(1).equals("done")) done++;
-        if (c.getString(1).equals("leased")) leased++;
-        if (c.getString(1).equals("failed")) failed++;
+        switch (c.getString(1)) {
+          case "done": done++; break;
+          case "leased": leased++; break;
+          case "failed": failed++; break;
+          default: break;
+        }
       }
     }
     int suggestions = 0;
@@ -956,8 +976,9 @@ public final class OrganizerStore {
         store
             .getReadableDatabase()
             .rawQuery(
-                "SELECT * FROM work_items "
-                    + (includeClosed ? "" : "WHERE state NOT IN ('completed','cancelled') ")
+                "SELECT * FROM work_items WHERE NOT EXISTS(SELECT 1 FROM knowledge_meta"
+                    + " WHERE space='withdrawn_local' AND key=work_items.id) "
+                    + (includeClosed ? "" : "AND state NOT IN ('completed','cancelled') ")
                     + "ORDER BY coalesce(starts_at,due_at,9223372036854775807),updated_at DESC"
                     + " LIMIT 200",
                 null)) {
@@ -1232,6 +1253,8 @@ public final class OrganizerStore {
   }
 
   void verifySourceRevisions(JSONObject source) throws Exception {
+    if (SourceWithdrawal.contains(store.getReadableDatabase(), source))
+      throw new IllegalStateException("引用的原消息已撤回");
     JSONArray evidence = source.optJSONArray("evidence");
     if (evidence == null) evidence = new JSONArray().put(source);
     for (int i = 0; i < evidence.length(); i++) {
@@ -1257,6 +1280,17 @@ public final class OrganizerStore {
         db.rawQuery("SELECT state,lease_until FROM analysis_runs WHERE id=?", new String[] {id})) {
       if (!c.moveToFirst() || !c.getString(0).equals("running") || c.getLong(1) <= now)
         throw new IllegalStateException("整理批次已失效，结果未提交");
+    }
+    BackendSettings backend = new BackendSettings(store.applicationContext());
+    if (AnalysisRouting.localOnly(store.applicationContext())
+        || batch.has("_mode_epoch") && (backend.modeEpoch() != batch.getLong("_mode_epoch")
+            || !backend.session().equals(batch.getString("_owner_session"))))
+      throw new IllegalStateException("整理权限或连接已变化");
+    JSONObject anchor = batch.getJSONArray("sources").getJSONObject(0);
+    try (Cursor c = db.rawQuery(RuntimeProcessing.ownedRoomsSql(store, false)
+        + " AND k.account_id=? AND k.talker=? LIMIT 1",
+        new String[] {anchor.getString("account_id"), anchor.getString("talker")})) {
+      if (c.moveToFirst()) throw new IllegalStateException("会话正在交接，已停止本机处理");
     }
     requireContext(batch);
     ConversationPolicy policy = new ConversationPolicy(store);

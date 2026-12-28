@@ -6,7 +6,6 @@ import asyncio
 import collections.abc
 import json
 import logging
-import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -30,11 +29,12 @@ from chatwaifu_runtime.memory.extractor import (
     DeterministicMemoryExtractor,
     ExplicitMemoryCommand,
     ExtractedMemoryCandidate,
+    contains_sensitive_text,
     is_first_person_statement,
     is_grounded_first_person,
     scene_statement_fragments,
 )
-from chatwaifu_runtime.memory.inference import LlmMemoryCandidateExtractor
+from chatwaifu_runtime.memory.inference import LlmMemoryCandidateExtractor, extraction_failure_code
 from chatwaifu_runtime.memory.policy import MemoryPolicy, MemoryWriteDecision
 from chatwaifu_runtime.memory.ports import (
     NullSemanticMemoryIndex,
@@ -43,7 +43,11 @@ from chatwaifu_runtime.memory.ports import (
     SpokenMemoryRepository,
     TemporalMemoryGraph,
 )
-from chatwaifu_runtime.memory.repository import MemoryEventEvidence, MemoryRepository
+from chatwaifu_runtime.memory.repository import (
+    MemoryEventEvidence,
+    MemoryRepository,
+    ProjectionOutcome,
+)
 from chatwaifu_runtime.memory.retrieval import MemoryRetriever
 from chatwaifu_runtime.memory.shared_joke import (
     classify_uptake,
@@ -104,16 +108,10 @@ class UserTurnMemoryObservation:
     user_scope: str = "local"
 
 
-@dataclass(frozen=True, slots=True)
-class _QueuedProjection:
-    observation: UserTurnMemoryObservation
-    global_epoch: int
-    scope_epoch: int
-
-
 @dataclass(slots=True)
 class _ActiveProjection:
-    observation: UserTurnMemoryObservation
+    character_id: str
+    user_scope: str
     task: asyncio.Task[list[MemoryProposal]]
 
 
@@ -164,15 +162,11 @@ class MemoryService:
             self._semantic_index,
             self._temporal_graph,
         )
-        self._projection_queue: asyncio.Queue[_QueuedProjection] = asyncio.Queue(
-            maxsize=_PROJECTION_QUEUE_SIZE
-        )
+        self._projection_queue: asyncio.Queue[None] = asyncio.Queue(maxsize=_PROJECTION_QUEUE_SIZE)
         self._projection_worker: asyncio.Task[None] | None = None
         self._active_projection: _ActiveProjection | None = None
         self._context_epoch = 0
         self._namespace_epochs: dict[str, int] = {}
-        self._projection_epoch = 0
-        self._scope_epochs: dict[tuple[str, str], int] = {}
         self._projection_stopping = False
         self._context_consumers: dict[
             UUID, tuple[frozenset[str], Callable[[], Awaitable[None]]]
@@ -192,6 +186,12 @@ class MemoryService:
 
     def context_revision(self, namespaces: Sequence[str]) -> tuple[int, ...]:
         return (self._context_epoch, *(self._namespace_epochs.get(ns, 0) for ns in namespaces))
+
+    def context_guard(self, character_id: str, user_scope: str) -> Callable[[], bool]:
+        """Capture the session's memory revision before asynchronous retrieval."""
+        namespaces = _namespaces(character_id, user_scope)
+        revision = self.context_revision(namespaces)
+        return lambda: self.context_revision(namespaces) == revision
 
     async def _revoke_context(self, namespaces: Sequence[str] | None = None) -> None:
         if namespaces is None:
@@ -228,6 +228,8 @@ class MemoryService:
         if self._projection_worker is not None and not self._projection_worker.done():
             return
         self._projection_stopping = False
+        if await self._repository.recover_projections():
+            self._projection_queue.put_nowait(None)
         self._projection_worker = asyncio.create_task(
             self._run_projection_worker(), name="memory-projection-worker"
         )
@@ -249,43 +251,27 @@ class MemoryService:
                 self._projection_queue.task_done()
 
     async def enqueue_user_turn(self, observation: UserTurnMemoryObservation) -> bool:
-        character_id, scope = await self._repository.session_scope(observation.session_id)
+        character_id, _ = await self._repository.session_scope(observation.session_id)
         if character_id != observation.character_id:
             raise ValueError("memory observation character mismatch")
-        observation = replace(observation, user_scope=scope)
-        worker = self._projection_worker
-        if worker is None or worker.done():
+        if not self.projection_running or self._projection_stopping:
             raise RuntimeError("memory projection worker is not running")
-        queued = _QueuedProjection(
-            observation=observation,
-            global_epoch=self._projection_epoch,
-            scope_epoch=self._scope_epochs.get(
-                (observation.character_id, observation.user_scope), 0
-            ),
-        )
-        try:
-            self._projection_queue.put_nowait(queued)
-        except asyncio.QueueFull:
-            logger.error(
-                "memory projection queue is full",
-                extra={
-                    "session_id": str(observation.session_id),
-                    "turn_id": str(observation.turn_id),
-                    "queue_size": self._projection_queue.qsize(),
-                },
-            )
-            await self._emit(
-                observation.session_id,
-                observation.turn_id,
-                "memory.projection_deferred",
-                {
-                    "reason": "queue_full",
-                    "source_event_id": str(observation.source_event_id),
-                },
-                causation_id=observation.source_event_id,
-            )
+        # The durable FIFO owns work. The bounded queue only wakes its single consumer.
+        deferred = self._projection_queue.full()
+        if not await self._repository.enqueue_projection(
+            observation.source_event_id,
+            observation.session_id,
+            observation.turn_id,
+            deferred=deferred,
+        ):
             return False
-        return True
+        if not self._projection_queue.full():
+            self._projection_queue.put_nowait(None)
+        if deferred:
+            logger.warning(
+                "memory projection deferred queue_full source=%s", observation.source_event_id
+            )
+        return not deferred
 
     def parse_explicit_command(self, text: str) -> ExplicitMemoryCommand | None:
         return self._extractor.parse_explicit_command(text)
@@ -300,10 +286,9 @@ class MemoryService:
         source_event_id: UUID,
         character_id: str,
         text: str,
+        *,
+        background: bool = False,
     ) -> list[MemoryProposal]:
-        if not await self._repository.event_exists(source_event_id):
-            raise ValueError("memory source event does not exist")
-        command = self.parse_explicit_command(text)
         namespaces = await self.namespaces_for_session(session_id, character_id)
         evidence = await self._repository.event_evidence(source_event_id)
         if evidence is None:
@@ -315,12 +300,12 @@ class MemoryService:
             if evidence.identity is not None and evidence.identity.scene_id is not None
             else None
         )
-        if scene_subject is not None and evidence.event_type in {
-            "user.turn_committed",
-            "agent.group_evidence",
-        }:
-            text = evidence.source_text or ""
-            command = self.parse_explicit_command(text)
+        if evidence.event_type not in {"user.turn_committed", "agent.group_evidence"} or (
+            evidence.turn_id is not None and evidence.turn_id != turn_id
+        ):
+            raise ValueError("memory source is not this committed user turn")
+        text = evidence.source_text or ""
+        command = self.parse_explicit_command(text)
         if command is not None and command.operation == "forget":
             await self.forget_matching(
                 session_id,
@@ -330,6 +315,8 @@ class MemoryService:
                 namespaces,
                 subject_id=scene_subject,
             )
+            if background:
+                await self._repository.finish_projection(source_event_id, "completed")
             return []
         content = command.content if command is not None else text
         explicit = command is not None and command.operation == "remember"
@@ -355,6 +342,10 @@ class MemoryService:
                 if uptake_kind is not None
                 else None
             )
+            if preceding_assistant and not await self._repository.event_evidence(
+                preceding_assistant.event_id
+            ):
+                preceding_assistant = None
             deterministic_shared_joke = extract_explicit_quoted_shared_joke(
                 user_text=text,
                 preceding_assistant=preceding_assistant,
@@ -364,6 +355,7 @@ class MemoryService:
             )
             if deterministic_shared_joke is not None:
                 candidates.append(deterministic_shared_joke)
+        error_code = None
         if self._inference is not None and not explicit:
             preceding_text = (
                 preceding_assistant.presented_text if preceding_assistant is not None else None
@@ -378,9 +370,10 @@ class MemoryService:
                     preceding_assistant_text=preceding_text,
                 )
             except Exception as error:
+                error_code = extraction_failure_code(error)
                 logger.warning(
                     "memory extraction provider failed",
-                    extra={"source_event_id": str(source_event_id), "error": type(error).__name__},
+                    extra={"source_event_id": str(source_event_id), "error": error_code},
                 )
                 raw_inferred = []
             for item in raw_inferred:
@@ -394,26 +387,45 @@ class MemoryService:
                     if validated is not None:
                         candidates.append(validated)
                 else:
-                    candidates.append(item)
+                    # Text equality cannot ground a model-selected value, polarity,
+                    # predicate or subject. A rule-derived fact owns its source clause.
+                    if any(
+                        _normalize(c.draft.text) == _normalize(item.draft.text) for c in candidates
+                    ):
+                        continue
+                    draft = item.draft
+                    if scene_subject is None and (
+                        draft.subject_id != "user"
+                        or not is_grounded_first_person(draft.text, content)
+                    ):
+                        draft = draft.model_copy(update={"subject_id": None})
+                    candidates.append(
+                        replace(item, draft=draft, explicit=False, requires_review=True)
+                    )
         unique: dict[tuple[str, str | None, str], ExtractedMemoryCandidate] = {}
         for item in candidates:
             unique.setdefault(
                 (item.draft.kind, item.draft.predicate, _normalize(item.draft.text)), item
             )
-        if not unique:
-            return []
         proposals = [
             await self._process_candidate(session_id, turn_id, source_event_id, item)
             for item in unique.values()
         ]
+        outcome: ProjectionOutcome = (
+            "failed" if error_code else "completed" if proposals else "no_facts"
+        )
+        if background:
+            await self._repository.finish_projection(source_event_id, outcome, error_code)
         await self._emit(
             session_id,
             turn_id,
             "memory.extraction_completed",
             {
+                "outcome": outcome,
+                "error_code": error_code,
                 "candidate_count": len(unique),
                 "proposal_ids": [str(item.proposal_id) for item in proposals],
-                "model_assisted": self._inference is not None,
+                "model_assisted": self._inference is not None and not explicit,
             },
             causation_id=source_event_id,
         )
@@ -585,7 +597,15 @@ class MemoryService:
             if self.knowledge_forget is not None and subject_id is None
             else 0
         )
+        # Broad FTS overlap is useful for recall but cannot authorize deletion.
+        needle = _normalize(query).rstrip("。.!！")
         for hit in hits:
+            if (
+                not needle
+                or needle not in _normalize(hit.record.text)
+                or hit.record.observed_at > evidence.occurred_at
+            ):
+                continue
             if subject_id is not None and hit.record.subject_id != subject_id:
                 continue
             if await self.forget(
@@ -604,6 +624,8 @@ class MemoryService:
         )
         if (
             candidate is None
+            or not is_first_person_statement(text)
+            or contains_sensitive_text(text)
             or candidate.draft.kind not in {"semantic.fact", "semantic.preference"}
             or candidate.draft.predicate is None
         ):
@@ -617,6 +639,8 @@ class MemoryService:
         )
         if (
             candidate is None
+            or not is_first_person_statement(text)
+            or contains_sensitive_text(text)
             or candidate.draft.kind not in {"semantic.fact", "semantic.preference"}
             or candidate.draft.predicate is None
         ):
@@ -672,6 +696,7 @@ class MemoryService:
         *,
         token_budget: int = 700,
         limit: int = 12,
+        include_knowledge: bool = True,
     ) -> MemoryContextPacket:
         packet = await self._retriever.retrieve_context(
             query,
@@ -698,16 +723,21 @@ class MemoryService:
                     "token_budget_used": packet.token_budget_used,
                 },
             )
-        if self.knowledge_recall is not None:
+        if include_knowledge and self.knowledge_recall is not None:
             epoch = self.knowledge_epoch
             try:
                 async with asyncio.timeout(2):
-                    evidence = await self.knowledge_recall(
-                        session_id, query, max(0, token_budget // 3)
-                    )
+                    # Retrieval is budgeted in characters. The prompt compiler
+                    # independently accounts for the full serialized envelope.
+                    remaining = max(0, token_budget - packet.token_budget_used)
+                    evidence = await self.knowledge_recall(session_id, query, remaining)
+                if epoch != self.knowledge_epoch:
+                    evidence = []
                 packet = packet.model_copy(
                     update={
-                        "knowledge_evidence": evidence if epoch == self.knowledge_epoch else [],
+                        "knowledge_evidence": evidence,
+                        "token_budget_used": packet.token_budget_used
+                        + sum(len(item.text) for item in evidence),
                         "knowledge_epoch": epoch,
                     }
                 )
@@ -728,8 +758,14 @@ class MemoryService:
         if self._inference is None or not spoken_text.strip():
             return []
         evidence = await self._repository.event_evidence(source_event_id)
-        if evidence is None or evidence.event_type != "assistant.spoken_text_committed":
+        if (
+            evidence is None
+            or evidence.event_type != "assistant.spoken_text_committed"
+            or evidence.session_id != session_id
+            or not evidence.source_text
+        ):
             raise ValueError("shared memory requires spoken-text evidence")
+        spoken_text = evidence.source_text
         namespaces = await self.namespaces_for_session(session_id, character_id)
         related = await self._repository.search_fts(spoken_text, namespaces, limit=12)
         candidates = await self._inference.extract(
@@ -903,8 +939,8 @@ class MemoryService:
         await self._revoke_context()
         async with self._spoken_apply_lock:
             now = datetime.now(UTC)
+            await self._repository.record_scope_reset("__all__", now)
             if self._spoken_repository is not None:
-                await self._spoken_repository.record_scope_reset("__all__", now)
                 await self._spoken_repository.clear_all_facts()
             await self._invalidate_all_projections()
             records = await self._repository.list_records(include_tombstoned=True, limit=500)
@@ -930,9 +966,10 @@ class MemoryService:
         await self._revoke_context(_namespaces(character_id, user_scope))
         async with self._spoken_apply_lock:
             now = datetime.now(UTC)
-            if persist_reset and self._spoken_repository is not None:
-                await self._spoken_repository.record_scope_reset(character_id, now, user_scope)
-                await self._spoken_repository.clear_scope_facts(character_id, user_scope)
+            if persist_reset:
+                await self._repository.record_scope_reset(character_id, now, user_scope)
+                if self._spoken_repository is not None:
+                    await self._spoken_repository.clear_scope_facts(character_id, user_scope)
             await self._invalidate_scope_projections(character_id, user_scope)
             return character_memory_namespace(character_id, user_scope)
 
@@ -947,72 +984,65 @@ class MemoryService:
                 logger.exception("failed to discard projection for reset memory %s", memory_id)
 
     async def _invalidate_all_projections(self) -> None:
-        self._projection_epoch += 1
         active = self._active_projection
         if active is not None and not active.task.done():
             active.task.cancel("all_memory_reset")
             await asyncio.gather(active.task, return_exceptions=True)
 
     async def _invalidate_scope_projections(self, character_id: str, user_scope: str) -> None:
-        scope = (character_id, user_scope)
-        self._scope_epochs[scope] = self._scope_epochs.get(scope, 0) + 1
         active = self._active_projection
         if (
             active is not None
             and not active.task.done()
-            and active.observation.character_id == character_id
-            and active.observation.user_scope == user_scope
+            and active.character_id == character_id
+            and active.user_scope == user_scope
         ):
             active.task.cancel("memory_scope_reset")
             await asyncio.gather(active.task, return_exceptions=True)
 
     async def _run_projection_worker(self) -> None:
-        while True:
-            queued = await self._projection_queue.get()
+        while not self._projection_stopping:
+            await self._projection_queue.get()
             try:
-                if self._projection_is_stale(queued):
-                    continue
-                observation = queued.observation
-                task = asyncio.create_task(
-                    self.observe_user_turn(
-                        observation.session_id,
-                        observation.turn_id,
-                        observation.source_event_id,
-                        observation.character_id,
-                        observation.text,
-                    ),
-                    name=f"memory-projection-{observation.turn_id}",
-                )
-                self._active_projection = _ActiveProjection(observation, task)
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    if self._projection_stopping:
-                        raise
-                except Exception:
-                    logger.exception(
-                        "background memory projection failed",
-                        extra={
-                            "session_id": str(observation.session_id),
-                            "turn_id": str(observation.turn_id),
-                            "source_event_id": str(observation.source_event_id),
-                        },
-                    )
-                finally:
-                    self._release_active_projection(task)
+                while (source_id := await self._repository.claim_projection()) is not None:
+                    try:
+                        await self._project_turn(source_id)
+                    except Exception:
+                        await self._repository.finish_projection(
+                            source_id, "failed", "projection_error"
+                        )
+                        logger.error("background memory projection failed source=%s", source_id)
+                    if self._projection_stopping or not self._projection_queue.empty():
+                        break
             finally:
                 self._projection_queue.task_done()
 
-    def _projection_is_stale(self, queued: _QueuedProjection) -> bool:
-        scope = (queued.observation.character_id, queued.observation.user_scope)
-        return (
-            queued.global_epoch != self._projection_epoch
-            or queued.scope_epoch != self._scope_epochs.get(scope, 0)
+    async def _project_turn(self, source_id: UUID) -> None:
+        event = await self._repository.event_evidence(source_id)
+        if event is None or event.turn_id is None or event.event_type != "user.turn_committed":
+            await self._repository.finish_projection(source_id, "skipped", "source_unavailable")
+            return
+        character_id, scope = await self._repository.session_scope(event.session_id)
+        task = asyncio.create_task(
+            self.observe_user_turn(
+                event.session_id,
+                event.turn_id,
+                source_id,
+                character_id,
+                event.source_text or "",
+                background=True,
+            ),
+            name=f"memory-projection-{event.turn_id}",
         )
-
-    def _release_active_projection(self, task: asyncio.Task[list[MemoryProposal]]) -> None:
-        active = self._active_projection
-        if active is not None and active.task is task:
+        self._active_projection = _ActiveProjection(character_id, scope, task)
+        try:
+            await task
+        except asyncio.CancelledError:
+            worker = asyncio.current_task()
+            if self._projection_stopping or (worker is not None and worker.cancelling()):
+                raise
+            await self._repository.finish_projection(source_id, "skipped", "cancelled")
+        finally:
             self._active_projection = None
 
     async def _process_candidate(
@@ -1088,23 +1118,43 @@ class MemoryService:
                         )
                 return existing
 
+        identities = (
+            await self._repository.find_identity(draft.namespace, draft.subject_id, draft.predicate)
+            if target_override is None and draft.subject_id and draft.predicate
+            else []
+        )
         exact = await self._repository.find_exact(
             draft.namespace, _normalize(draft.text), subject_id=draft.subject_id
         )
-        if exact is not None and target_override is None:
+        active = identities[0] if identities else None
+        stale = active is not None and draft.observed_at < active.observed_at
+        match = exact or (active if active and _same_fact(active, draft) else None)
+        if target_override is None and (match or stale):
+            existing_fact = match or active
+            assert existing_fact is not None
             proposal = MemoryProposal(
                 proposal_id=proposal_id_override or uuid4(),
                 operation="ignore",
                 candidate=draft,
-                target_memory_id=exact.memory_id,
+                target_memory_id=existing_fact.memory_id,
                 evidence_event_ids=list(evidence_ids),
                 confidence=extracted.draft.confidence,
-                rationale="duplicate active memory",
+                rationale="older than active memory" if stale else "duplicate active memory",
                 status="ignored",
                 created_at=now,
                 decided_at=now,
             )
-            await self._repository.save_proposal(proposal)
+            source = None
+            if (
+                not stale
+                and not extracted.requires_review
+                and _same_fact(existing_fact, draft)
+                and evidence.event_type in {"user.turn_committed", "agent.group_evidence"}
+                and draft.sensitivity == existing_fact.sensitivity
+                and self._policy.allow_retrieval(draft.sensitivity)
+            ):
+                source = _memory_source(existing_fact.memory_id, evidence, now)
+            await self._repository.save_proposal(proposal, corroborating_source=source)
             return proposal
 
         tombstone = await self._repository.find_tombstone(
@@ -1128,9 +1178,6 @@ class MemoryService:
 
         target = target_override
         if target is None and draft.subject_id and draft.predicate:
-            identities = await self._repository.find_identity(
-                draft.namespace, draft.subject_id, draft.predicate
-            )
             if identities and draft.predicate.startswith("shared_joke."):
                 proposal = MemoryProposal(
                     proposal_id=proposal_id_override or uuid4(),
@@ -1176,7 +1223,9 @@ class MemoryService:
             and evidence.identity.memory_scope == "local"
             and draft.text.strip() == evidence.source_text.strip()
             and is_first_person_statement(draft.text)
-            and not re.search(r"密码|密钥|身份证|银行卡|password|secret|token", draft.text, re.I)
+            and draft.subject_id == "user"
+            and not extracted.requires_review
+            and not contains_sensitive_text(draft.text)
         ):
             extracted = replace(extracted, grounded=True, auto_commit=True)
         if self.knowledge_conflict is not None and await self.knowledge_conflict(session_id, draft):
@@ -1383,44 +1432,25 @@ class MemoryService:
             updated_at=now,
         )
         sources = [
-            MemorySource(
-                source_id=(
-                    uuid5(source_id_override, str(item.event_id))
-                    if source_id_override is not None
-                    else uuid4()
-                ),
-                memory_id=record.memory_id,
-                source_event_id=item.event_id,
-                session_id=item.session_id,
-                turn_id=item.turn_id,
-                source_kind=(
-                    "assistant_spoken"
-                    if item.event_type == "assistant.spoken_text_committed"
-                    else "assistant_delivered"
-                    if item.event_type == "channel.delivery_plan_completed"
-                    else "user_turn"
-                    if item.event_type == "user.turn_committed"
-                    else "memory_management"
-                ),
-                created_at=now,
-                channel_attribution=item.channel_attribution,
-            )
-            for item in evidence
+            _memory_source(record.memory_id, item, now, source_id_override) for item in evidence
         ]
         return record, sources, target_pin
 
     async def _publish_commit(
         self, session_id: UUID, record: MemoryRecord, source: MemorySource
     ) -> None:
+        allowed = self._policy.allow_context(record)
         try:
-            await self._semantic_index.upsert(record)
+            if allowed:
+                await self._semantic_index.upsert(record)
         except Exception as error:
             logger.warning(
                 "memory semantic indexing failed",
                 extra={"memory_id": str(record.memory_id), "error": type(error).__name__},
             )
         try:
-            await self._temporal_graph.upsert(record)
+            if allowed:
+                await self._temporal_graph.upsert(record)
         except Exception as error:
             logger.warning(
                 "memory temporal graph indexing failed",
@@ -1468,7 +1498,6 @@ class MemoryService:
             "memory.tombstoned",
             "memory.recalled",
             "memory.extraction_completed",
-            "memory.projection_deferred",
         ],
         payload: dict[str, object],
         *,
@@ -1489,6 +1518,49 @@ class MemoryService:
                 }
             )
         )
+
+
+def _same_fact(record: MemoryRecord, draft: MemoryRecordDraft) -> bool:
+    return (
+        record.kind in {"semantic.fact", "semantic.preference"}
+        and record.kind == draft.kind
+        and record.subject_id is not None
+        and record.subject_id == draft.subject_id
+        and record.predicate is not None
+        and record.predicate == draft.predicate
+        and type(record.value) is type(draft.value)
+        and record.value == draft.value
+    )
+
+
+def _memory_source(
+    memory_id: UUID,
+    item: MemoryEventEvidence,
+    now: datetime,
+    source_id_override: UUID | None = None,
+) -> MemorySource:
+    return MemorySource(
+        source_id=(
+            uuid5(source_id_override, str(item.event_id))
+            if source_id_override is not None
+            else uuid4()
+        ),
+        memory_id=memory_id,
+        source_event_id=item.event_id,
+        session_id=item.session_id,
+        turn_id=item.turn_id,
+        source_kind=(
+            "assistant_spoken"
+            if item.event_type == "assistant.spoken_text_committed"
+            else "assistant_delivered"
+            if item.event_type == "channel.delivery_plan_completed"
+            else "user_turn"
+            if item.event_type == "user.turn_committed"
+            else "memory_management"
+        ),
+        created_at=now,
+        channel_attribution=item.channel_attribution,
+    )
 
 
 def _normalize(content: str) -> str:

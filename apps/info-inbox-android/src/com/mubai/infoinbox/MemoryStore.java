@@ -25,7 +25,7 @@ public final class MemoryStore implements AutoCloseable {
     int owners;
 
     SharedDatabase(Context context, String name) {
-      super(context, name, null, 9);
+      super(context, name, null, 10);
       setWriteAheadLoggingEnabled(true);
     }
 
@@ -98,6 +98,7 @@ public final class MemoryStore implements AutoCloseable {
     KnowledgeStore.createTables(db);
     RuntimeProcessing.createTables(db);
     ensureReadIndexes(db);
+    ensureSyncIndexes(db);
   }
 
   private static void upgradeSchema(SQLiteDatabase db, int oldVersion) {
@@ -109,6 +110,16 @@ public final class MemoryStore implements AutoCloseable {
     if (oldVersion < 7) OrganizerStore.ensureQueuePriority(db);
     if (oldVersion < 8) OrganizerStore.ensureQueueScopeIndex(db);
     if (oldVersion < 9) ensureReadIndexes(db);
+    if (oldVersion < 10) ensureSyncIndexes(db);
+  }
+
+  private static void ensureSyncIndexes(SQLiteDatabase db) {
+    // Source messages have no native row. Keep them out of both template and deletion scans.
+    db.execSQL("CREATE INDEX IF NOT EXISTS knowledge_shadow_local ON knowledge_shadow(space,local_id)"
+        + " WHERE local_id<>'' AND revision>0");
+    // Reverse index traversal also gives descending rowid within each priority.
+    db.execSQL("CREATE INDEX IF NOT EXISTS knowledge_outbox_priority ON knowledge_outbox("
+        + "space,CASE WHEN kind='source' THEN 1 ELSE 0 END)");
   }
 
   private static void ensureReadIndexes(SQLiteDatabase db) {
@@ -215,7 +226,9 @@ public final class MemoryStore implements AutoCloseable {
     try (Cursor c =
         getReadableDatabase()
             .rawQuery(
-                "SELECT ref,title,kind,quote,source_json,created_at,updated_at FROM memories ORDER"
+                "SELECT ref,title,kind,quote,source_json,created_at,updated_at FROM memories"
+                    + " WHERE NOT EXISTS(SELECT 1 FROM knowledge_meta WHERE space='withdrawn_local'"
+                    + " AND key=memories.ref) ORDER"
                     + " BY updated_at DESC",
                 null)) {
       while (c.moveToNext()) {
@@ -245,7 +258,8 @@ public final class MemoryStore implements AutoCloseable {
 
   public JSONObject memoryPage(String search, String kind, int page, int size) throws Exception {
     size = Math.max(1, Math.min(50, size));
-    String where = "1=1";
+    String where = "NOT EXISTS(SELECT 1 FROM knowledge_meta WHERE space='withdrawn_local'"
+        + " AND key=memories.ref)";
     java.util.List<String> args = new java.util.ArrayList<>();
     if (!kind.equals("全部")) { where += " AND kind=?"; args.add(kind); }
     String query = search.trim();

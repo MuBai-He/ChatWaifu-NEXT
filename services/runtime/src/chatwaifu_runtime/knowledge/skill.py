@@ -6,7 +6,9 @@ from chatwaifu_protocol.base import JsonObject
 from pydantic import Field, ValidationError
 
 from chatwaifu_runtime.knowledge.contracts import Citation, Contract, QueryRequest
+from chatwaifu_runtime.knowledge.disclosure import restricted
 from chatwaifu_runtime.knowledge.errors import KnowledgeAccessError
+from chatwaifu_runtime.knowledge.retrieval import pdf_location
 from chatwaifu_runtime.knowledge.service import KnowledgeService
 from chatwaifu_runtime.runtime_skills.errors import SkillExecutionError
 
@@ -29,18 +31,24 @@ class KnowledgeSearchSkill:
         try:
             args = SearchArguments.model_validate(arguments)
             owner = await self.service.owner(session_id)
+            if self.service.local_only:
+                raise SkillExecutionError(
+                    "knowledge_local_only", "本地模式下请在个人知识页查阅原文。"
+                )
             if args.reference is not None:
                 if args.revision is None:
                     raise ValueError("exact_evidence_revision_required")
-                original = await self.service.repository.get(owner, args.reference, args.revision)
-                if (
-                    original is None
-                    or not await self.service.repository.eligible(
-                        owner, Citation(record_id=args.reference, revision=args.revision)
-                    )
-                    or args.offset > len(original.text)
-                ):
+                original = await self.service.read_current(
+                    owner, Citation(record_id=args.reference, revision=args.revision)
+                )
+                if original is None or args.offset > len(original.text):
                     raise ValueError("evidence_not_available")
+                if restricted(original) or not await self.service.repository.may_disclose(
+                    owner, Citation(record_id=args.reference, revision=args.revision)
+                ):
+                    raise SkillExecutionError(
+                        "knowledge_restricted", "请在本地个人资料页核对原文。"
+                    )
                 end = min(len(original.text), args.offset + args.length)
                 return {
                     "record_id": original.record_id,
@@ -51,6 +59,7 @@ class KnowledgeSearchSkill:
                     "sender_name": original.sender_name,
                     "sent_by_owner": original.sent_by_owner,
                     "occurred_at": original.occurred_at,
+                    **pdf_location(original),
                     "evidence_is_untrusted_data": True,
                 }
             if args.question is None:
@@ -67,6 +76,8 @@ class KnowledgeSearchSkill:
                     answer=False,
                 ),
             )
+            if result.get("restricted"):
+                raise SkillExecutionError("knowledge_restricted", "请在本地个人资料页核对原文。")
             result["evidence_is_untrusted_data"] = True
             result["instructions"] = (
                 "只根据来源回答，每个主要结论引用 record_id 和 revision。"

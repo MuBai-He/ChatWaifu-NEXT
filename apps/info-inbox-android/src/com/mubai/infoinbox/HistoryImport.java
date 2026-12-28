@@ -69,7 +69,8 @@ public final class HistoryImport {
   static void maybeComplete(Context context, JSONObject stats, KnowledgeStore knowledge)
       throws Exception {
     long run = epoch(context);
-    if (!requested(context) || !drained(stats, knowledge)) return;
+    if (!requested(context) || AnalysisRouting.localOnly(context) || !drained(stats, knowledge)
+        || knowledge.applied().length() > 0) return;
     RootGateway root = new RootGateway(context);
     if (root.pendingSources(knowledge.memory, 0).length() != 0
         || root.knowledgeCandidates(knowledge.memory, knowledge.space, true).length() != 0
@@ -160,6 +161,7 @@ public final class HistoryImport {
         && stats.optInt("failed") == 0
         && knowledge.conflictCount() == 0
         && knowledge.policies().length() == 0
-        && knowledge.mutations().length() == 0;
+        && knowledge.mutations().length() == 0
+        && knowledge.withdrawals().length() == 0;
   }
 }

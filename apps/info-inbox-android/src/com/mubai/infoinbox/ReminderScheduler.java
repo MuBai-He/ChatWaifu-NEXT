@@ -58,6 +58,11 @@ public final class ReminderScheduler {
           JSONObject rule = rules.getJSONObject(i);
           String state = rule.getString("state");
           PendingIntent pending = alarm(context, rule);
+          if (SourceWithdrawal.hidden(memory.getReadableDatabase(), rule.getString("work_id"))) {
+            manager.cancel(pending);
+            notifications.cancel(rule.getString("work_id"), 1);
+            continue;
+          }
           if (state.equals("scheduled")) {
             notifications.cancel(rule.getString("work_id"), 1);
             if (rule.getLong("due_at") <= now) {
@@ -126,6 +131,7 @@ public final class ReminderScheduler {
       try (MemoryStore memory = new MemoryStore(context)) {
         OrganizerStore store = new OrganizerStore(memory);
         long now = System.currentTimeMillis();
+        if (SourceWithdrawal.hidden(memory.getReadableDatabase(), id)) return;
         if (!store.beginDelivery(id, revision, due, now, notificationsAllowed(context))) return;
         JSONObject item = store.work(id), rule = store.reminder(id);
         context

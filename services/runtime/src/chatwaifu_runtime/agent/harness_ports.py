@@ -15,11 +15,13 @@ from chatwaifu_protocol.harness import (
     WorkItem,
 )
 
+from chatwaifu_runtime.providers.failures import ModelInputChanged
 from chatwaifu_runtime.providers.metering import ModelUsageSample
 
 
 class HarnessMetricsRepository(Protocol):
     async def record_usage(self, sample: "ModelUsageSample") -> None: ...
+    async def record_validation(self, request_id: UUID, outcome: str) -> None: ...
     async def snapshot(self, owner: str, work_item_id: str | None = None) -> JsonObject: ...
     async def alert_changes(self, owner: str) -> list[tuple[str, bool, int]]: ...
     async def acknowledge_alert(self, owner: str, key: str, version: int) -> None: ...
@@ -32,6 +34,25 @@ class ActivityWrite:
     summary: str
     dedup_key: str | None = None
     details: JsonObject | None = None
+
+
+class ObservationChanged(ModelInputChanged):
+    """Release the batch without spending retries on a lost lease or stale input."""
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationFence:
+    leases: tuple[Observation, ...]
+    sources: tuple[EvidenceRef, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionPage:
+    plan: str
+    number: int
+    total: int
+    start: int
+    end: int
 
 
 class HarnessRepository(Protocol):
@@ -113,10 +134,15 @@ class HarnessRepository(Protocol):
         self, owner: str, sequence: int, device: UUID, state: str
     ) -> None: ...
     async def progress(self, owner: str, after: int) -> list[dict[str, object]]: ...
-    async def next_delay(self) -> float: ...
-    async def claim(self) -> Observation | None: ...
+    async def next_delay(self, *, provider_only: bool = False) -> float: ...
+    async def claim(self, *, provider_only: bool = False) -> Observation | None: ...
+    async def check_observation(self, fence: ObservationFence) -> None: ...
+    async def page_done(self, item: Observation, page: ExtractionPage) -> bool: ...
+    async def finish_page(self, item: Observation, page: ExtractionPage) -> None: ...
     async def cohort(self, item: Observation) -> list[Observation]: ...
-    async def settle(self, item: Observation, failed: bool = False) -> None: ...
+    async def settle(
+        self, item: Observation, failed: bool = False, *, terminal: bool = False
+    ) -> None: ...
     async def work_items(
         self, owner: str, limit: int = 100, offset: int = 0, room: str | None = None
     ) -> list[WorkItem]: ...
@@ -128,6 +154,7 @@ class HarnessRepository(Protocol):
         *,
         activity: ActivityWrite | None = None,
         target_update: WorkItem | None = None,
+        fence: ObservationFence | None = None,
     ) -> bool: ...
     async def reserve_dispatch(self, intent: UUID, work: WorkItem) -> UUID: ...
     async def activity(

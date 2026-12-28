@@ -1,3 +1,15 @@
+memory_source_lifecycle:
+  status: source_and_offline_regression_only
+  runtime_schema: 56
+  android_version: "0.6.17"
+  android_schema: 10
+  decision: docs/adr/0090-memory-source-lifecycle.md
+  operations: docs/operations/personal-knowledge-map.md
+  remaining:
+    - Signed device upgrade and reconciliation through two background scheduling cycles.
+    - Approved local inference benchmark and manually labelled room-disjoint evaluation.
+    - Coordinated release, offline rollback drill on the target and monitored staged processing.
+
 settings_center:
   status: web_deployed_desktop_ui_built_and_isolated_browser_verified
   liquid_glass:

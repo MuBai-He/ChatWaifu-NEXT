@@ -20,6 +20,17 @@ public class KnowledgeWireTest {
   }
 
   @Test
+  public void sensitiveAnchorNeverBuildsAnAnalysisPayloadAndBackgroundIsOmitted() throws Exception {
+    assertThrows(IllegalStateException.class, () -> AnalysisPayload.prepare(
+        new JSONArray().put(source("验证码 123456")), new JSONArray(), new JSONArray(), "Asia/Shanghai"));
+    AnalysisPayload payload = AnalysisPayload.prepare(new JSONArray().put(source("合成资料")),
+        new JSONArray().put(source("").put("title", "银行卡号码")),
+        new JSONArray().put(source("临时密码")), "Asia/Shanghai");
+    assertEquals(0, payload.input.getJSONArray("known_items").length());
+    assertEquals(0, payload.input.getJSONArray("prior_context").length());
+  }
+
+  @Test
   public void identitySurvivesRevisionAndNicknameChanges() throws Exception {
     JSONObject first = KnowledgeWire.sourceRecords(source("person_a:\n周四开会")).getJSONObject(0);
     JSONObject second =
@@ -30,6 +41,22 @@ public class KnowledgeWireTest {
     assertNotEquals(KnowledgeWire.fingerprint(first), KnowledgeWire.fingerprint(second));
     JSONObject other = KnowledgeWire.sourceRecords(source("person_b:\n周四开会")).getJSONObject(0);
     assertNotEquals(first.getString("sender_id"), other.getString("sender_id"));
+  }
+
+  @Test
+  public void pdfSourcePreservesMessageIdentityAndOmitsTransportPayload() throws Exception {
+    JSONObject local = source("person_a:\n<appmsg>opaque fixture only</appmsg>");
+    JSONObject original = KnowledgeWire.sourceRecords(local).getJSONObject(0);
+    JSONObject attachment = KnowledgeWire.sourceRecords(local.put("_pdf_name", "会务说明.pdf"))
+        .getJSONObject(0);
+    assertEquals(original.getString("record_id"), attachment.getString("record_id"));
+    assertEquals(original.getString("sender_id"), attachment.getString("sender_id"));
+    assertEquals(original.getString("room_id"), attachment.getString("room_id"));
+    assertEquals("wechat_pdf_message", attachment.getJSONObject("origin").getString("source_type"));
+    assertEquals("会务说明.pdf", attachment.getJSONObject("origin").getString("pdf_name"));
+    assertFalse(original.getJSONObject("origin").has("pdf_name"));
+    assertEquals("微信 PDF 附件：会务说明.pdf", attachment.getString("text"));
+    assertFalse(attachment.toString().contains("opaque fixture"));
   }
 
   @Test

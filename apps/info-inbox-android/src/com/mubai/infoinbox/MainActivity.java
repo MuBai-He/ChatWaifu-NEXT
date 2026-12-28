@@ -30,6 +30,8 @@ public final class MainActivity extends Activity {
   private final Handler main = new Handler(Looper.getMainLooper());
   private final ExecutorService worker = Executors.newSingleThreadExecutor();
   private final ExecutorService confirmations = Executors.newSingleThreadExecutor();
+  private static final int PICK_WECHAT_PDF = 4201;
+  private JSONObject pdfMessage;
   private RootGateway root;
   private MemoryStore memories;
   private LinearLayout outer, body, nav;
@@ -109,6 +111,13 @@ public final class MainActivity extends Activity {
   @Override
   public void onCreate(Bundle saved) {
     super.onCreate(saved);
+    if (saved != null && saved.containsKey("pdf_message")) {
+      try {
+        pdfMessage = new JSONObject(saved.getString("pdf_message"));
+      } catch (org.json.JSONException invalid) {
+        pdfMessage = null;
+      }
+    }
     root = new RootGateway(this);
     memories = new MemoryStore(this);
     outer = new LinearLayout(this);
@@ -144,6 +153,53 @@ public final class MainActivity extends Activity {
   }
 
   @Override
+  protected void onSaveInstanceState(Bundle state) {
+    if (pdfMessage != null) state.putString("pdf_message", pdfMessage.toString());
+    super.onSaveInstanceState(state);
+  }
+
+  @Override
+  protected void onActivityResult(int request, int status, Intent result) {
+    super.onActivityResult(request, status, result);
+    if (request != PICK_WECHAT_PDF) return;
+    JSONObject source = pdfMessage;
+    pdfMessage = null;
+    if (status != RESULT_OK || result == null || result.getData() == null || source == null) return;
+    String session = source.optString("_picker_session");
+    source.remove("_picker_session");
+    android.net.Uri uri = result.getData();
+    async(
+        () -> {
+          String name = "";
+          try (android.database.Cursor cursor = getContentResolver().query(
+              uri, new String[] {android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) name = cursor.getString(0);
+          }
+          if (name == null || name.length() < 5 || name.length() > 256
+              || name.matches("(?s).*[\\\\/\\p{Cntrl}].*")
+              || !name.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf"))
+            throw new IllegalStateException("请选择和原消息对应的 PDF 原件。");
+          try (java.io.InputStream input = getContentResolver().openInputStream(uri);
+              java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream()) {
+            if (input == null) throw new IllegalStateException("找不到附件原件。");
+            byte[] block = new byte[8192];
+            for (int size; (size = input.read(block)) != -1; ) {
+              KnowledgeSync.checkInterrupted();
+              if (buffer.size() + size > 4 * 1024 * 1024)
+                throw new IllegalStateException("PDF 超过 4 MiB。");
+              buffer.write(block, 0, size);
+            }
+            byte[] pdf = buffer.toByteArray();
+            if (pdf.length < 5 || !new String(pdf, 0, 5, java.nio.charset.StandardCharsets.US_ASCII)
+                .equals("%PDF-"))
+              throw new IllegalStateException("文件不是有效的 PDF。");
+            return KnowledgeSync.importPdf(this, source, session, name, pdf);
+          }
+        },
+        pages -> toast("宁宁已能查询 " + pages + " 页 PDF 正文。"));
+  }
+
+  @Override
   public void onResume() {
     super.onResume();
     try {
@@ -151,7 +207,12 @@ public final class MainActivity extends Activity {
     } catch (RuntimeException unavailable) {
       HistoryImport.pause(this, "系统暂未允许继续传输，请点击继续");
     }
-    KnowledgeJob.enqueue(this);
+    // A long-frozen periodic job can still appear as scheduled. Resume the existing lane.
+    long last = getSharedPreferences("knowledge", MODE_PRIVATE).getLong("history_checked", 0);
+    if (System.currentTimeMillis() - last > 15 * 60_000L
+        || getSharedPreferences("collector-events", MODE_PRIVATE).getLong("dirty_at", 0) > last)
+      KnowledgeJob.enqueueNow(this);
+    else KnowledgeJob.enqueue(this);
     RuntimeMessageService.ensureStarted(this);
     resumed = true;
     if(aiPageVisible&&!busy&&hasWindowFocus())refreshAiSuggestions();
@@ -797,6 +858,33 @@ public final class MainActivity extends Activity {
     if (source.optInt("quote_truncated") == 1) {
       gap(view, 8);
       view.addView(text("此消息较长，展示及引用前 20,000 字。", 12, MUTED, false));
+    }
+    int type = source.optInt("type", 1);
+    if ((type & 0xffff) == 49 && !new ConversationPolicy(memories).excluded(source)) {
+      view.addView(text("仅上传你手选的文字版 PDF 到宁宁后端。请核对文件与消息是否对应。", 12, MUTED, false));
+      addButton(view, "选择这条消息的 PDF 原件", () -> {
+        BackendSettings backend = new BackendSettings(this);
+        if (!KnowledgeSync.enabled(this) || !backend.ready()) {
+          toast("请先连接宁宁并启用知识库同步。");
+          return;
+        }
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE).setType("application/pdf");
+        try {
+          // Carry the locator and sender across recreation, never the message XML or file bytes.
+          pdfMessage = new JSONObject(source, new String[] {"account_id", "msg_id", "talker",
+              "created_at", "type", "is_send", "conversation_title", "sender_name"})
+              .put("_sender_key", MessagePresentation.senderKey(source))
+              .put("content", "")
+              .put("_picker_session", backend.session());
+          startActivityForResult(picker, PICK_WECHAT_PDF);
+        } catch (org.json.JSONException | android.content.ActivityNotFoundException unavailable) {
+          pdfMessage = null;
+          toast("无法打开系统文件选择器。");
+        }
+      }, false);
+    } else if (type != 1) {
+      view.addView(text("本机有消息记录，附件正文目前不可检索。", 12, MUTED, false));
     }
     ScrollView scroll = new ScrollView(this);
     scroll.addView(view);
@@ -1530,7 +1618,8 @@ public final class MainActivity extends Activity {
         },
         true);
     connection.addView(
-        text(backend.ready() ? "已连接宁宁，整理模型由后端管理" : "未完成连接；采集和本地事项继续可用", 13, MUTED, false));
+        text(backend.ready() ? (AnalysisRouting.localOnly(this) ? "已连接宁宁，AI 整理已暂停" :
+            "已连接宁宁，整理模型由后端管理") : "未完成连接；采集和本地事项继续可用", 13, MUTED, false));
 
     LinearLayout knowledge = card();
     knowledge.addView(text("个人知识地图", 18, INK, true));
@@ -1540,12 +1629,26 @@ public final class MainActivity extends Activity {
     NativeUi.toggle(syncKnowledge);
     syncKnowledge.setText("启用知识库同步");
     syncKnowledge.setChecked(KnowledgeSync.enabled(this));
+    android.content.SharedPreferences syncStatus = getSharedPreferences("knowledge", MODE_PRIVATE);
+    TextView progress = text("", 13, MUTED, false);
+    Runnable updateProgress = () -> {
+      boolean visible = KnowledgeSync.enabled(this) && backend.ready()
+          && backend.session().equals(syncStatus.getString("history_session", ""));
+      progress.setVisibility(visible ? View.VISIBLE : View.GONE);
+      if (visible) {
+        long checked = syncStatus.getLong("history_checked", 0);
+        progress.setText(checked <= 0 ? "上次同步时间未知，请刷新核对"
+            : date(checked) + " · " + getString(R.string.history_sync_status,
+                syncStatus.getString("history_status", ""), syncStatus.getInt("synced_records", 0)));
+      }
+    };
     syncKnowledge.setOnCheckedChangeListener(
         (view, enabled) -> {
           getSharedPreferences("knowledge", MODE_PRIVATE)
               .edit()
               .putBoolean("enabled", enabled)
               .commit();
+          updateProgress.run();
           KnowledgeJob.enqueue(this);
           if(enabled)RuntimeMessageService.ensureStarted(this);else stopService(new Intent(this,RuntimeMessageService.class));
         });
@@ -1556,12 +1659,13 @@ public final class MainActivity extends Activity {
     historyKnowledge.setChecked(
         getSharedPreferences("knowledge", MODE_PRIVATE).getBoolean("history", true));
     historyKnowledge.setOnCheckedChangeListener(
-        (view, enabled) ->
-            getSharedPreferences("knowledge", MODE_PRIVATE)
-                .edit()
-                .putBoolean("history", enabled)
-                .apply());
+        (view, enabled) -> {
+          getSharedPreferences("knowledge", MODE_PRIVATE).edit().putBoolean("history", enabled).apply();
+          if (enabled) KnowledgeJob.enqueueNow(this);
+        });
     knowledge.addView(historyKnowledge);
+    updateProgress.run();
+    knowledge.addView(progress);
     addButton(
         knowledge, "打开知识地图", () -> startActivity(new Intent(this, KnowledgeActivity.class)), true);
     addButton(
@@ -1570,15 +1674,24 @@ public final class MainActivity extends Activity {
         () ->
             async(
                 () -> {
-                  KnowledgeSync.run(this);
-                  return "本轮同步完成，后台会继续补齐资料";
+                  if (!KnowledgeSync.enabled(this))
+                    return "知识库同步关闭，资料保存在本机";
+                  if (!new BackendSettings(this).ready())
+                    return "等待连接宁宁，资料保存在本机";
+                  return KnowledgeSync.runCycle(this, false)
+                      ? "本轮已提交，仍有资料等待补齐"
+                      : "本轮已结束，可在同步与整理状态核对进度";
                 },
-                result -> toast((String) result)),
+                result -> {
+                  toast((String) result);
+                  updateProgress.run();
+                }),
         false);
     knowledge.addView(
         text(
             getSharedPreferences("knowledge", MODE_PRIVATE)
-                .getString("error", "排除规则与版本冲突会随资料一起同步。"),
+                .getString("error", getSharedPreferences("knowledge", MODE_PRIVATE)
+                    .getString("processing_warning", "排除规则与版本冲突会随资料一起同步。")),
             13,
             MUTED,
             false));
@@ -1591,7 +1704,8 @@ public final class MainActivity extends Activity {
     LinearLayout process = card();
     process.addView(text("整理方式", 18, INK, true));
     gap(process, 8);
-    process.addView(text("宁宁后端模式", 14, PURPLE, true));
+    process.addView(text(AnalysisRouting.localOnly(this) ? "AI 已暂停，自动整理偏好保留" :
+        "宁宁后端模式", 14, PURPLE, true));
     Switch auto = new Switch(this);
     NativeUi.toggle(auto);
     auto.setText("新消息自动整理");
@@ -1672,6 +1786,44 @@ public final class MainActivity extends Activity {
     body.addView(advanced);
     body.addView(local);
     body.addView(version);
+  }
+
+  private void syncProgress(LinearLayout parent) {
+    TextView label = text("正在核对本机文字与同步回执…", 13, MUTED, false);
+    LinearLayout details = column();
+    parent.addView(details, 0);
+    details.addView(label);
+    String session = new BackendSettings(this).session();
+    Button refresh = addButton(details, "刷新同步进度", () -> {}, false);
+    Runnable read = () -> {
+      refresh.setEnabled(false);
+      int token = generation;
+      worker.execute(() -> {
+        String message;
+        try (MemoryStore memory = new MemoryStore(this)) {
+          KnowledgeStore store = new KnowledgeStore(memory, new BackendSettings(this).base());
+          message = KnowledgeProgress.summary(this, new RootGateway(this).progress(store));
+        } catch (Exception unavailable) {
+          message = "未能核对采集库，请检查 Root 授权或稍后刷新。";
+        }
+        String result = message;
+        main.post(() -> {
+          if (token != generation || isDestroyed() || isFinishing()
+              || !session.equals(new BackendSettings(this).session())) return;
+          label.setText(result);
+          refresh.setEnabled(true);
+        });
+      });
+    };
+    refresh.setOnClickListener(v -> read.run());
+    addButton(details, "立即同步", () -> {
+      switch (KnowledgeJob.enqueueNow(this)) {
+        case DISABLED: toast("请先在设置中启用知识库同步"); break;
+        case QUEUED: toast("已排队，系统允许后将继续同步"); break;
+        default: toast("系统暂未安排同步，请重试");
+      }
+    }, false);
+    read.run();
   }
 
   private void historyControls(LinearLayout parent) {
@@ -1915,11 +2067,13 @@ public final class MainActivity extends Activity {
     aiMultiSelectAction = button(selecting ? "取消多选" : "多选建议", this::toggleAiMultiSelect, false);
     addBulkAction(toolbar, aiMultiSelectAction);
     controls.addView(toolbar);
-    LinearLayout processing = NativeUi.disclosure(this, controls, "同步与整理状态", openProcessingStatus);
+    boolean localOnly = AnalysisRouting.localOnly(this);
+    LinearLayout processing = NativeUi.disclosure(this, controls, "同步与整理状态",
+        openProcessingStatus, this::syncProgress);
     openProcessingStatus = false;
-    addButton(processing, "整理下一批", this::analyze, false);
+    if (!localOnly) addButton(processing, "整理下一批", this::analyze, false);
     if (sourceFilter != null) addButton(controls, "查看全部整理建议", this::aiInbox, false);
-    historyControls(processing);
+    if (!localOnly) historyControls(processing);
     gap(controls, 12);
     try {
       OrganizerStore store = new OrganizerStore(memories);
@@ -1947,18 +2101,21 @@ public final class MainActivity extends Activity {
                 false));
         controls.addView(text(data.progressLabel, 14, PURPLE, false));
       }
+      if (stats.optInt("restricted") > 0)
+        processing.addView(text("含敏感信息，已暂停 AI 整理 " + stats.optInt("restricted") + " 段",
+            13, MUTED, false));
       if (stats.optInt("failed") > 0) {
         controls.addView(text("有 " + stats.optInt("failed") + " 段资料处理失败，原文与已完成结果保留。", 13, 0xFF9A6130, true));
         controls.addView(text("最近一次失败记录：" + AnalysisEngine.failureMessage(
             stats.optString("last_failure_code")), 13, MUTED, false));
-        addButton(
+        if (!localOnly) addButton(
             processing,
             "重试失败资料",
             () ->
                 async(
                     () -> {
                       store.retryFailed();
-                      AnalysisJob.enqueue(this, 1000L);
+                      AnalysisJob.retryNow(this);
                       return null;
                     },
                     result -> renderAiInbox(aiSourceFilter, true)),

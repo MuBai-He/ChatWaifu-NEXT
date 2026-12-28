@@ -1571,11 +1571,23 @@ async def test_projection_cancellation_and_reset(
     )
     await service.start()
 
-    # Enqueue a projection
+    # A durable projection references an actual committed user event.
+    turn_id = uuid4()
+    await _create_turn(database, session_id, turn_id)
+    event = await event_store.append(
+        UserTurnCommittedEvent(
+            event_id=uuid4(),
+            session_id=session_id,
+            turn_id=turn_id,
+            occurred_at=datetime.now(UTC),
+            source="runtime.conversation",
+            payload=UserTurnCommittedPayload(text="普通消息"),
+        )
+    )
     obs = UserTurnMemoryObservation(
         session_id=session_id,
-        turn_id=uuid4(),
-        source_event_id=uuid4(),
+        turn_id=turn_id,
+        source_event_id=event.event_id,
         character_id="default-character",
         text="普通消息",
         user_scope="local",
@@ -1585,6 +1597,7 @@ async def test_projection_cancellation_and_reset(
 
     # Invalidate scope before processing finishes
     await service.prepare_scope_reset("default-character", "local")
+    assert await repository.event_evidence(event.event_id) is None
 
     # Stop worker cleanly
     await service.stop()

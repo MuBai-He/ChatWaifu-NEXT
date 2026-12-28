@@ -1,5 +1,8 @@
 """Versioned sync and knowledge APIs; each invocation resolves a trusted private owner."""
 
+from base64 import b64decode
+from binascii import Error as Base64Error
+from hashlib import sha256
 from typing import cast
 from uuid import UUID
 
@@ -7,12 +10,14 @@ from chatwaifu_protocol.base import JsonObject
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import Field
 
+from chatwaifu_runtime.agent.materials import MaterialReaderUnavailable, extract_pdf_pages
 from chatwaifu_runtime.knowledge.contracts import (
     Citation,
     Contract,
     MergeRequest,
     PushRequest,
     QueryRequest,
+    Record,
     RelationCorrection,
     ReviewRequest,
 )
@@ -54,6 +59,66 @@ async def push(request: Request, response: Response, body: PushRequest) -> JsonO
         raise HTTPException(403, "private_owner_required") from None
     except KnowledgeConflict as error:
         raise HTTPException(409, str(error)) from None
+
+
+class PdfImport(Contract):
+    session_id: UUID
+    original: Citation
+    name: str = Field(min_length=5, max_length=256)
+    data: str = Field(min_length=1, max_length=5_600_000, repr=False)
+
+
+@sync_router.post("/attachment/pdf")
+async def import_pdf(request: Request, response: Response) -> JsonObject:
+    app = service(request, response)
+    if not app.enabled:
+        raise HTTPException(404, "knowledge_disabled")
+    payload = bytearray()
+    async for block in request.stream():
+        if len(payload) + len(block) > 5_601_024:
+            raise HTTPException(413, "attachment_too_large")
+        payload.extend(block)
+    try:
+        body = PdfImport.model_validate_json(payload)
+        pdf = b64decode(body.data, validate=True)
+        if len(pdf) > 4 * 1024 * 1024:
+            raise HTTPException(413, "attachment_too_large")
+        if (
+            not pdf.startswith(b"%PDF-")
+            or not body.name.lower().endswith(".pdf")
+            or any(character in body.name for character in "/\\\r\n")
+        ):
+            raise ValueError("invalid PDF")
+    except (ValueError, Base64Error):
+        raise HTTPException(422, "invalid_pdf") from None
+    try:
+        owner = await app.owner(body.session_id)
+        source = await app.read_current(owner, body.original)
+        if (
+            source is None
+            or source.kind != "source"
+            or source.origin.get("source_type") != "wechat_pdf_message"
+            or source.origin.get("pdf_name", body.name) != body.name
+        ):
+            raise HTTPException(409, "attachment_source_unavailable")
+        try:
+            pages = await extract_pdf_pages(pdf)
+        except MaterialReaderUnavailable:
+            raise HTTPException(503, "pdf_reader_unavailable") from None
+        except (ValueError, TimeoutError):
+            raise HTTPException(422, "pdf_text_unavailable") from None
+        if not pages:
+            raise HTTPException(422, "pdf_text_unavailable")
+        count = await app.repository.store_pdf_pages(
+            owner, body.original, body.name, sha256(pdf).hexdigest(), pages
+        )
+        if app.on_change is not None:
+            app.on_change()
+        return {"status": "searchable", "pages": count}
+    except KnowledgeAccessError:
+        raise HTTPException(403, "private_owner_required") from None
+    except KnowledgeConflict:
+        raise HTTPException(409, "attachment_source_changed") from None
 
 
 @sync_router.get("/pull")
@@ -101,6 +166,8 @@ async def status(request: Request, response: Response, session_id: UUID) -> Json
     try:
         result = await app.repository.status(await app.owner(session_id))
         result["enabled"] = app.enabled
+        result["local_only"] = app.local_only
+        result["index_retry_limit"] = request.app.state.container.knowledge_graph.retry_limit
         config = request.app.state.container.settings.knowledge
         result["history_daily_limit"] = config.history_daily_limit
         result["history_enabled"] = config.history_enabled
@@ -152,6 +219,15 @@ async def graph(
         raise HTTPException(409, str(e)) from None
 
 
+async def _record_view(app: KnowledgeService, owner: str, item: Record) -> JsonObject:
+    view: JsonObject = item.model_dump(mode="json")
+    view["sync"] = await app.repository.record_ack(owner, item.record_id, item.revision)
+    if item.kind == "memory":
+        summary = await app.repository.source_summary(owner, item)
+        view["source_summary"] = summary.model_dump(mode="json")
+    return view
+
+
 @router.get("/records")
 async def records(
     request: Request,
@@ -174,13 +250,7 @@ async def records(
             items = await app.repository.records(owner, query=q, kind=kind, limit=limit)
             next_cursor, epoch = None, await app.repository.epoch(owner)
         return {
-            "items": [
-                {
-                    **r.model_dump(mode="json"),
-                    "sync": await app.repository.record_ack(owner, r.record_id, r.revision),
-                }
-                for r in items
-            ],
+            "items": [await _record_view(app, owner, r) for r in items],
             "next_cursor": next_cursor,
             "policy_epoch": epoch,
         }
@@ -211,12 +281,14 @@ async def record(
 
         if not await app.repository.eligible(
             owner, Citation(record_id=record_id, revision=current.revision)
+        ) or (
+            item.revision != current.revision
+            and not await app.repository.eligible(
+                owner, Citation(record_id=record_id, revision=item.revision), historical=True
+            )
         ):
             raise HTTPException(403, "source_excluded")
-        return {
-            **item.model_dump(mode="json"),
-            "sync": await app.repository.record_ack(owner, item.record_id, item.revision),
-        }
+        return await _record_view(app, owner, item)
     except KnowledgeAccessError:
         raise HTTPException(403, "private_owner_required") from None
 
@@ -394,10 +466,11 @@ class RetryRequest(Contract):
 async def retry_index(request: Request, response: Response, body: RetryRequest) -> JsonObject:
     app = service(request, response)
     try:
-        await request.app.state.container.knowledge_graph.retry_failed(
-            await app.owner(body.session_id)
-        )
-        return {"queued": True}
+        owner = await app.owner(body.session_id)
+        if app.local_only:
+            raise HTTPException(403, "knowledge_local_only")
+        count = await request.app.state.container.knowledge_graph.retry_failed(owner)
+        return {"queued": count > 0, "queued_count": count}
     except KnowledgeAccessError:
         raise HTTPException(403, "private_owner_required") from None
 

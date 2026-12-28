@@ -11,15 +11,17 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
 
+import httpx2
 import pytest
 from chatwaifu_protocol.memory import MemoryRecord, PrivacyLevel
-from chatwaifu_runtime.config.settings import StorageConfig
+from chatwaifu_runtime.config.settings import Settings, StorageConfig
 from chatwaifu_runtime.index_orchestration.contracts import (
     DomainRebuildState,
     OverallRebuildState,
 )
 from chatwaifu_runtime.index_orchestration.service import IndexRebuildService
 from chatwaifu_runtime.persistence.database import Database
+from chatwaifu_runtime.persistence.migrations import MIGRATIONS
 from chatwaifu_runtime.persistence.sqlite_memory_repository import SQLiteMemoryRepository
 from chatwaifu_runtime.persistence.sqlite_photo_memory import SQLitePhotoMemoryRepository
 from chatwaifu_runtime.persistence.sqlite_photo_semantic import SQLitePhotoSemanticAdapter
@@ -31,6 +33,7 @@ from chatwaifu_runtime.photo_memory.ports import (
     PhotoEmbeddingInput,
 )
 from chatwaifu_runtime.photo_memory.semantic import PhotoSemanticService
+from chatwaifu_runtime.providers.model_config import ModelConfigurationService, ModelRoleConfig
 
 from services.runtime.tests.photo_support import seed_photo
 
@@ -516,18 +519,175 @@ async def test_memory_commit_rechecks_route_after_waiting_for_database(test_db: 
     record = await _seed_memory_record(test_db)
     provider = FakeEmbeddingService(fingerprint="old")
     index = SQLiteSemanticMemoryIndex(test_db, cast(Any, provider))
-    entered = asyncio.Event()
+    entered, release, returning = asyncio.Event(), asyncio.Event(), asyncio.Event()
     original = provider.embed
 
     async def embed(inputs: Any) -> list[list[float]]:
         result = await original(inputs)
         entered.set()
+        await release.wait()
+        returning.set()
         return result
 
     provider.embed = embed
+    task = asyncio.create_task(index.upsert(record))
+    await asyncio.wait_for(entered.wait(), 1)
     async with test_db.transaction():
-        task = asyncio.create_task(index.upsert(record))
-        await asyncio.wait_for(entered.wait(), 1)
+        release.set()
+        await asyncio.wait_for(returning.wait(), 1)
         provider.fingerprint = "new"
     await task
     assert not await test_db.fetchall("SELECT * FROM memory_embeddings")
+
+
+async def test_rebuild_retains_both_spaces_until_content_or_eligibility_changes(
+    test_db: Database,
+) -> None:
+    repo = SQLitePhotoMemoryRepository(test_db)
+    photo = await _seed_photo(test_db, repo)
+    rec = await _seed_memory_record(test_db)
+    provider = FakeEmbeddingService()
+    adapter = SQLitePhotoSemanticAdapter(test_db)
+    memory = SQLiteSemanticMemoryIndex(test_db, cast(Any, provider))
+    photos = PhotoSemanticService(adapter, cast(Any, provider))
+    service = IndexRebuildService(
+        cast(Any, provider), SQLiteMemoryRepository(test_db), memory, repo, photos, adapter
+    )
+
+    async def rebuild(space: str) -> int:
+        provider.vector_space_id = "space_" + space
+        provider.fingerprint = "fp_" + space
+        provider.embed_calls.clear()
+        await service.start_rebuild()
+        assert service._active_task is not None
+        await asyncio.wait_for(service._active_task, 5)
+        assert service.get_status().state == OverallRebuildState.COMPLETED
+        return len(provider.embed_calls)
+
+    assert await rebuild("a") == 2
+    assert await rebuild("b") == 2
+    assert await rebuild("a") == 0
+    assert len(await test_db.fetchall("SELECT * FROM photo_embeddings")) == 2
+    assert len(await test_db.fetchall("SELECT * FROM memory_embeddings")) == 2
+    await test_db.execute("UPDATE memory_records SET pinned=1")
+    assert await rebuild("a") == 0
+    await test_db.execute("UPDATE memory_records SET text='corrected'")
+    await test_db.execute("UPDATE photo_assets SET caption='corrected'")
+    assert not await memory.search("old", [rec.namespace], 2)
+    assert await photos.search("local", "ayachi_nene", "old") == ([], False)
+    # A caller holding the pre-correction snapshot cannot send or restore it.
+    await memory.upsert(rec)
+    assert not await photos.ensure_current(
+        "local", "ayachi_nene", photo, provider.describe(), photos.route_generation
+    )
+    assert not provider.embed_calls
+    assert await rebuild("a") == 2
+    assert await rebuild("b") == 2
+    await test_db.execute("UPDATE memory_records SET sensitivity='sensitive'")
+    await repo.delete("local", "ayachi_nene", photo.photo_id)
+    assert await rebuild("a") == 0
+    assert not await test_db.fetchall("SELECT * FROM photo_embeddings")
+    assert not await test_db.fetchall("SELECT * FROM memory_embeddings")
+
+
+async def test_inflight_memory_query_and_photo_write_recheck_snapshots(test_db: Database) -> None:
+    provider = FakeEmbeddingService()
+    memory = SQLiteSemanticMemoryIndex(test_db, cast(Any, provider))
+    rec = await _seed_memory_record(test_db)
+    await memory.upsert(rec)
+    repo = SQLitePhotoMemoryRepository(test_db)
+    photo = await _seed_photo(test_db, repo)
+    photos = PhotoSemanticService(SQLitePhotoSemanticAdapter(test_db), cast(Any, provider))
+    original = provider.embed
+
+    async def embed(inputs: Any) -> list[list[float]]:
+        result = await original(inputs)
+        if isinstance(inputs[0], str):
+            provider.fingerprint = "changed"
+        else:
+            await test_db.execute("UPDATE photo_assets SET description='edited'")
+        return result
+
+    provider.embed = embed
+    assert not await memory.search("find", [rec.namespace], 5)
+    assert not await photos.ensure_current(
+        "local", "ayachi_nene", photo, provider.describe(), photos.route_generation
+    )
+    assert not await test_db.fetchall("SELECT * FROM photo_embeddings")
+
+
+async def test_remote_embedding_reorders_only_a_complete_valid_permutation(
+    test_db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models = ModelConfigurationService(test_db, Settings(config_dir=tmp_path))
+    await models.start()
+    route = ModelRoleConfig(
+        role="embedding",
+        provider="openai_compatible",
+        model="model-a",
+        base_url="https://example.invalid",
+        updated_at=datetime.now(UTC),
+    )
+    await models.update(route)
+    first = {"index": 0, "embedding": [1.0, 0.0]}
+    second = {"index": 1, "embedding": [0.0, 1.0]}
+    data: list[object] = [second, first]
+
+    async def post(client: httpx2.AsyncClient, url: str, **kwargs: object) -> httpx2.Response:
+        return httpx2.Response(200, request=httpx2.Request("POST", url), json={"data": data})
+
+    monkeypatch.setattr(httpx2.AsyncClient, "post", post)
+    assert await models.embed(["one", "two"]) == [[1.0, 0.0], [0.0, 1.0]]
+    for invalid in (
+        [first],
+        [first, second, 3],
+        [first, None],
+        [first, {"embedding": [0, 1]}],
+        *([first, {**second, "index": index}] for index in (0, -1, True, 2, "1", 1.0)),
+        *([first, {**second, "embedding": value}] for value in ([1], [0, 0], [1, False])),
+    ):
+        data = list(invalid)
+        with pytest.raises(RuntimeError):
+            await models.embed(["one", "two"])
+
+    async def change_route(
+        client: httpx2.AsyncClient, url: str, **kwargs: object
+    ) -> httpx2.Response:
+        await models.update(route.model_copy(update={"model": "model-b"}))
+        await models.update(route)
+        return httpx2.Response(
+            200, request=httpx2.Request("POST", url), json={"data": [first, second]}
+        )
+
+    monkeypatch.setattr(httpx2.AsyncClient, "post", change_route)
+    with pytest.raises(RuntimeError, match="embedding_route_changed"):
+        await models.embed(["one", "two"])
+
+
+async def test_existing_photo_projection_survives_schema_upgrade(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.db"
+    db = Database(path, StorageConfig(), migrations=[m for m in MIGRATIONS if m[0] <= 52])
+    await db.open()
+    try:
+        photo = await _seed_photo(db, SQLitePhotoMemoryRepository(db))
+        await db.execute(
+            "INSERT INTO photo_embeddings VALUES(?, 'photo_description_v1', 'local', "
+            "'ayachi_nene', 'space_a', 'fp_a', 7, '[0.5,0.5,0.5,0.5]', '2026-01-01')",
+            (str(photo.photo_id),),
+        )
+    finally:
+        await db.close()
+    db = Database(path, StorageConfig())
+    await db.open()
+    try:
+        assert not await db.fetchall("PRAGMA foreign_key_check")
+        adapter = SQLitePhotoSemanticAdapter(db)
+        provider = FakeEmbeddingService()
+        service = PhotoSemanticService(adapter, cast(Any, provider))
+        assert await service.sync_epoch() == 8
+        assert await service.ensure_current(
+            "local", "ayachi_nene", photo, provider.describe(), service.route_generation
+        )
+        assert not provider.embed_calls
+    finally:
+        await db.close()

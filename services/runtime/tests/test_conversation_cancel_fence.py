@@ -186,6 +186,50 @@ async def test_running_provider_late_output_is_fenced_and_terminal_cleanup_keeps
         await container.stop()
 
 
+async def test_forget_between_prompt_and_dispatch_only_cancels_same_scope(
+    runtime_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = RuntimeContainer(runtime_settings)
+    await runtime.start()
+    provider = bind_provider(runtime, monkeypatch)
+    options = ConversationTurnOptions(output_modes=frozenset({"text"}), allow_tools=False)
+    try:
+        guest = await runtime.sessions.create_participant("Guest")
+        private = await runtime.sessions.create_session(
+            "default", participant_id=guest.participant_id
+        )
+        owner = await runtime.sessions.create_session("default")
+        for session in (private, owner):
+            await runtime.conversation.submit_text(
+                session.session_id, "请记住我喜欢蓝色", options=options
+            )
+            await join_generation(runtime, session.session_id)
+
+        async def during_load(target: UUID) -> GenerationAccepted:
+            (record,) = await runtime.memory.list(session_id=target)
+
+            async def forget() -> tuple[()]:
+                assert await runtime.memory.forget(target, record.memory_id)
+                return ()
+
+            return await runtime.conversation.submit_text(
+                owner.session_id, "蓝色", options=replace(options, image_loader=forget)
+            )
+
+        await during_load(private.session_id)
+        await join_generation(runtime, owner.session_id)
+        assert provider.requests[-1].recalled_memory_texts == ("我喜欢蓝色",)
+        count = len(provider.requests)
+        stale = await during_load(owner.session_id)
+        with pytest.raises(asyncio.CancelledError):
+            await join_generation(runtime, owner.session_id)
+        result = await runtime.conversation_repository.generation_result(stale.generation_id)
+        assert result is not None and result.state is GenerationState.CANCELLED
+        assert len(provider.requests) == count
+    finally:
+        await runtime.stop()
+
+
 async def test_mismatched_generation_cancellation_does_not_revoke_owned_work(
     runtime_settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:

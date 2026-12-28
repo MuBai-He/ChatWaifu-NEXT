@@ -11,6 +11,12 @@ public final class AnalysisRouting {
     return new BackendSettings(context).ready();
   }
 
+  static boolean localOnly(Context context) {
+    String session = new BackendSettings(context).session();
+    return !session.isEmpty() && session.equals(context
+        .getSharedPreferences("knowledge", Context.MODE_PRIVATE).getString("local_only_session", ""));
+  }
+
   public static JSONObject analyze(
       Context context, String requestId, JSONArray sources, JSONArray known, JSONArray prior)
       throws Exception {

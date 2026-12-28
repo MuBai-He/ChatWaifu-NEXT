@@ -42,6 +42,39 @@ const recordsPage = z.object({
   policy_epoch: z.number().optional(),
 });
 const recordKinds = ["memory", "reference", "todo", "event"];
+const authors = {
+  owner: "来自本人发言",
+  others: "来自他人发言",
+  mixed: "包含本人和他人的发言",
+  unknown: "发言者待核对",
+};
+
+function SourceDetails({
+  summary,
+}: {
+  summary: NonNullable<KnowledgeRecord["source_summary"]>;
+}) {
+  return (
+    <div className="km-notice">
+      <strong>
+        {authors[summary.authors]} · {summary.count} 条出处
+      </strong>
+      {summary.cross_room && " · 跨会话"}
+      {summary.earliest !== null && (
+        <div>
+          {stamp(summary.earliest)}
+          {summary.latest !== null &&
+            summary.latest !== summary.earliest &&
+            ` 至 ${stamp(summary.latest)}`}
+        </div>
+      )}
+      {summary.needs_review && (
+        <div>请核对原话中的人物和时间，再判断是否适用于本人。</div>
+      )}
+      {summary.restricted && <div>资料或出处受限，仅供本地核对。</div>}
+    </div>
+  );
+}
 const stateLabels: Record<string, string> = {
   active: "有效",
   open: "待办",
@@ -507,38 +540,68 @@ export function KnowledgePage({
         </header>
         <details className="km-sync">
           <summary>
-            同步与处理状态{status?.index.failed ? " · 需要重试" : ""}
+            同步与处理状态
+            {status?.local_only
+              ? " · 仅本地检索，图索引暂停"
+              : status?.index.failed
+                ? " · 索引需要重试"
+                : ""}
           </summary>
           <div className="km-status">
             <span>
               已同步 <strong>{status?.records ?? "—"}</strong> 条
             </span>
             <span>
-              索引完成{" "}
+              图索引完成{" "}
               <strong>
                 {status?.indexed_records ?? status?.index.done ?? 0}
               </strong>
             </span>
             <span>
-              处理中{" "}
-              <strong>
-                {(status?.index.pending ?? 0) + (status?.index.leased ?? 0)}
-              </strong>
+              待索引 <strong>{status?.index.pending ?? 0}</strong>
+            </span>
+            <span>
+              处理中 <strong>{status?.index.leased ?? 0}</strong>
             </span>
             {!!status?.index.failed && (
+              <span>
+                索引失败 <strong>{status.index.failed}</strong>
+              </span>
+            )}
+            {!!status?.index.held && (
+              <span>
+                仅本地保留 <strong>{status.index.held}</strong>
+              </span>
+            )}
+            {!!status?.index.failed && !status.local_only && (
               <button
-                disabled={busy}
+                disabled={busy || !client}
                 onClick={() =>
                   void run(async () => {
                     if (!client) return;
-                    await client.request("/index/retry", ok, {
-                      session_id: client.session,
-                    });
+                    const result = await client.request(
+                      "/index/retry",
+                      z.object({
+                        queued_count: z.number().int().nonnegative().optional(),
+                      }),
+                      { session_id: client.session },
+                    );
                     await refresh();
+                    if (
+                      !client.signal.aborted &&
+                      result.queued_count !== undefined
+                    )
+                      setNotice(
+                        result.queued_count
+                          ? `已重新排队 ${result.queued_count} 项，优先处理移除任务。`
+                          : "没有需要重试的索引任务。",
+                      );
                   })
                 }
               >
-                重试失败批次 ({status.index.failed})
+                {status.index_retry_limit
+                  ? `重试最多 ${Math.min(status.index.failed, status.index_retry_limit)} 项`
+                  : "重试失败任务"}
               </button>
             )}
             <button
@@ -1178,6 +1241,9 @@ export function KnowledgePage({
                   ),
               )}
               <h3>来源证据</h3>
+              {record.source_summary && (
+                <SourceDetails summary={record.source_summary} />
+              )}
               {sourceButtons(record.source_refs)}
               <small>
                 版本 {record.revision} · {stamp(record.updated_at)}

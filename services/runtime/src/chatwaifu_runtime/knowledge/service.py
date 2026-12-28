@@ -7,11 +7,16 @@ from uuid import UUID
 from chatwaifu_protocol.base import JsonObject
 
 from chatwaifu_runtime.knowledge.contracts import Citation, Mutation, PushRequest, Record
+from chatwaifu_runtime.knowledge.disclosure import SourceSummary
 from chatwaifu_runtime.knowledge.indexer import GraphIndex
 from chatwaifu_runtime.knowledge.retrieval import KnowledgeRetrieval
 
 
 class KnowledgeRepository(Protocol):
+    async def store_pdf_pages(
+        self, owner: str, original: Citation, name: str, digest: str, pages: list[tuple[int, str]]
+    ) -> int: ...
+
     async def private_owner(self, session_id: str) -> str: ...
     async def push(self, owner: str, body: PushRequest) -> JsonObject: ...
     async def pull(self, owner: str, device: str, after: int, limit: int = 100) -> JsonObject: ...
@@ -37,12 +42,15 @@ class KnowledgeRepository(Protocol):
     async def status(self, owner: str) -> JsonObject: ...
     async def conflicts(self, owner: str) -> list[JsonObject]: ...
     async def epoch(self, owner: str) -> int: ...
+    async def source_summary(self, owner: str, record: Record) -> SourceSummary: ...
+    async def may_disclose(self, owner: str, citation: Citation) -> bool: ...
     async def eligible(
         self, owner: str, citation: Citation, *, historical: bool = False
     ) -> bool: ...
     async def records(
         self, owner: str, *, query: str = "", kind: str | None = None, limit: int = 100
     ) -> list[Record]: ...
+    async def recall_candidates(self, owner: str, query: str) -> list[Record]: ...
     async def records_page(
         self,
         owner: str,
@@ -60,8 +68,9 @@ class KnowledgeRepository(Protocol):
 
 
 class KnowledgeService:
-    def __init__(self, repository: KnowledgeRepository) -> None:
+    def __init__(self, repository: KnowledgeRepository, *, local_only: bool = False) -> None:
         self.repository = repository
+        self.local_only = local_only
         self.retrieval: KnowledgeRetrieval | None = None
         self.index: GraphIndex | None = None
         self.enabled = False
@@ -70,6 +79,12 @@ class KnowledgeService:
 
     async def owner(self, session_id: UUID | str) -> str:
         return await self.repository.private_owner(str(session_id))
+
+    async def read_current(self, owner: str, citation: Citation) -> Record | None:
+        record = await self.repository.get(owner, citation.record_id, citation.revision)
+        if record is None or not await self.repository.eligible(owner, citation):
+            return None
+        return record
 
     async def push(self, body: PushRequest) -> JsonObject:
         result = await self.repository.push(await self.owner(body.session_id), body)
@@ -89,7 +104,7 @@ class KnowledgeService:
             body.policies
             or (
                 changed
-                and any(m.action == "forget" or m.expected_revision > 0 for m in body.mutations)
+                and any(m.action != "upsert" or m.expected_revision > 0 for m in body.mutations)
             )
         ):
             self.on_invalidate()

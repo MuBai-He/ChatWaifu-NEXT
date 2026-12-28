@@ -23,6 +23,7 @@ from chatwaifu_runtime.memory.repository import (
     MemorySearchHit,
     PrecedingAssistantEvidence,
     PresentedAssistantEventType,
+    ProjectionOutcome,
 )
 from chatwaifu_runtime.persistence.database import Database
 from chatwaifu_runtime.sessions.identity import TrustedConversationIdentity
@@ -44,6 +45,79 @@ class SQLiteMemoryRepository(MemoryRepository):
     def __init__(self, database: Database) -> None:
         self._database = database
 
+    async def record_scope_reset(
+        self, character_id: str, reset_at: datetime, user_scope: str = "local"
+    ) -> None:
+        async with self._database.transaction() as connection:
+            await connection.execute(
+                """
+                INSERT INTO memory_scope_resets(character_id, user_scope, reset_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(character_id, user_scope) DO UPDATE SET reset_at = excluded.reset_at
+                """,
+                (character_id, user_scope, reset_at.isoformat()),
+            )
+
+    async def enqueue_projection(
+        self, source_event_id: UUID, session_id: UUID, turn_id: UUID, *, deferred: bool
+    ) -> bool:
+        async with self._database.transaction() as connection:
+            async with connection.execute(
+                """
+                INSERT OR IGNORE INTO memory_turn_projections(source_event_id, deferred)
+                SELECT event_id, ? FROM events
+                WHERE event_id = ? AND event_type = 'user.turn_committed'
+                AND session_id=? AND json_extract(envelope_json, '$.turn_id')=?
+                """,
+                (int(deferred), str(source_event_id), str(session_id), str(turn_id)),
+            ) as cursor:
+                return cursor.rowcount == 1
+
+    async def recover_projections(self) -> bool:
+        # Never replay an interrupted provider call or a source with a prior write.
+        async with self._database.transaction() as connection:
+            await connection.execute(
+                """
+                UPDATE memory_turn_projections AS p SET state='failed', error_code='interrupted'
+                WHERE state='running'
+                """
+            )
+            await connection.execute(
+                """
+                UPDATE memory_turn_projections AS p
+                SET state='skipped', error_code='already_applied'
+                WHERE state='pending' AND EXISTS (
+                    SELECT 1 FROM memory_sources m WHERE m.source_event_id=p.source_event_id
+                )
+                """
+            )
+            async with connection.execute(
+                "SELECT 1 FROM memory_turn_projections WHERE state='pending' LIMIT 1"
+            ) as cursor:
+                return await cursor.fetchone() is not None
+
+    async def claim_projection(self) -> UUID | None:
+        async with self._database.transaction() as connection:
+            async with connection.execute(
+                """
+                UPDATE memory_turn_projections SET state='running'
+                WHERE rowid=(SELECT rowid FROM memory_turn_projections
+                             WHERE state='pending' ORDER BY rowid LIMIT 1)
+                RETURNING source_event_id
+                """
+            ) as cursor:
+                row = await cursor.fetchone()
+                return UUID(str(row[0])) if row else None
+
+    async def finish_projection(
+        self, source_event_id: UUID, outcome: ProjectionOutcome, error_code: str | None = None
+    ) -> None:
+        await self._execute_write(
+            "UPDATE memory_turn_projections SET state=?, error_code=? "
+            "WHERE source_event_id=? AND state='running'",
+            (outcome, error_code, str(source_event_id)),
+        )
+
     async def session_scope(self, session_id: UUID) -> tuple[str, str]:
         row = await self._database.fetchone(
             "SELECT character_id, user_scope FROM sessions WHERE session_id = ?", (str(session_id),)
@@ -62,30 +136,32 @@ class SQLiteMemoryRepository(MemoryRepository):
 
     async def event_evidence(self, event_id: UUID) -> MemoryEventEvidence | None:
         row = await self._database.fetchone(
-            (
-                "\n            SELECT event.event_id, event.event_type, event.session_id,\n  "
-                "                 event.occurred_at, event.envelope_json,\n                  "
-                " turn.source_context_json,\n                   session.participant_id, "
-                "session.scene_id, session.audience_json,\n                   "
-                "session.user_scope, session.state_scope\n            FROM events AS event\n "
-                "           JOIN sessions AS session ON session.session_id=event.session_id\n"
-                "            LEFT JOIN turns AS turn\n              ON turn.session_id = "
-                "event.session_id\n             AND turn.turn_id = "
-                "json_extract(event.envelope_json, '$.turn_id')\n            WHERE "
-                "event.event_id = ?\n            "
-            ),
+            """
+            SELECT e.event_id, e.event_type, e.session_id, e.occurred_at, e.payload_json,
+                   json_extract(e.envelope_json, '$.turn_id') AS turn_id, t.source_context_json,
+                   s.participant_id, s.scene_id, s.audience_json, s.user_scope, s.state_scope
+            FROM events e JOIN sessions s ON s.session_id=e.session_id
+            LEFT JOIN turns t ON t.session_id=e.session_id
+                AND t.turn_id=json_extract(e.envelope_json, '$.turn_id')
+            WHERE e.event_id=? AND NOT EXISTS (
+                SELECT 1 FROM memory_scope_resets r
+                WHERE e.occurred_at<=r.reset_at AND (r.character_id='__all__'
+                    OR (r.character_id=s.character_id AND r.user_scope=s.user_scope))
+            )
+            """,
             (str(event_id),),
         )
         if row is None:
             return None
-        envelope = cast(dict[str, object], json.loads(str(row["envelope_json"])))
-        turn_id = envelope.get("turn_id")
+        payload = cast(dict[str, object], json.loads(str(row["payload_json"])))
+        turn_id = row["turn_id"] or payload.get("turn_id")
         occurred_at = datetime.fromisoformat(str(row["occurred_at"]))
         source_context = row["source_context_json"]
-        if str(row["event_type"]) == "agent.group_evidence":
-            payload = envelope.get("payload")
-            if isinstance(payload, dict):
-                source_context = json.dumps(cast(dict[str, object], payload).get("source_context"))
+        if row["event_type"] == "agent.group_evidence":
+            source_context = json.dumps(payload.get("source_context"))
+        source_text = payload.get(
+            "spoken_text" if row["event_type"] == "assistant.spoken_text_committed" else "text"
+        )
         return MemoryEventEvidence(
             event_id=UUID(str(row["event_id"])),
             session_id=UUID(str(row["session_id"])),
@@ -102,11 +178,7 @@ class SQLiteMemoryRepository(MemoryRepository):
                 memory_scope=str(row["user_scope"]),
                 state_scope=str(row["state_scope"]),
             ),
-            source_text=(
-                str(cast(dict[str, object], envelope["payload"]).get("text", ""))
-                if isinstance(envelope.get("payload"), dict)
-                else None
-            ),
+            source_text=source_text if isinstance(source_text, str) else None,
         )
 
     async def get_preceding_presented_assistant(
@@ -136,7 +208,9 @@ class SQLiteMemoryRepository(MemoryRepository):
                 "asst.session_id,\n                asst.event_type,\n                "
                 "asst.sequence,\n                asst.occurred_at,\n                "
                 "asst.payload_json,\n                asst.envelope_json,\n                "
-                "gen.output_text AS generation_output_text,\n                gen.state AS "
+                "CASE WHEN NOT EXISTS (SELECT 1 FROM weixin_knowledge_replies "
+                "WHERE generation_id=gen.generation_id) THEN gen.output_text END "
+                "AS generation_output_text,\n                gen.state AS "
                 "generation_state,\n                turn.source_context_json AS "
                 "turn_source_context_json\n            FROM events AS asst\n            LEFT "
                 "JOIN generations AS gen\n              ON gen.generation_id = "
@@ -365,25 +439,24 @@ class SQLiteMemoryRepository(MemoryRepository):
                     ),
                 )
 
-    async def _assert_current_sources(
-        self, connection: aiosqlite.Connection, sources: Sequence[MemorySource]
+    @staticmethod
+    async def _assert_current_events(
+        connection: aiosqlite.Connection, source_ids: Sequence[UUID]
     ) -> None:
-        for source in sources:
-            cursor = await connection.execute(
-                (
-                    "\n                SELECT 1 FROM events e JOIN sessions s ON "
-                    "s.session_id = e.session_id\n                JOIN memory_scope_resets r "
-                    "ON\n                    (r.character_id = s.character_id AND "
-                    "r.user_scope = s.user_scope)\n                    OR r.character_id = "
-                    "'__all__'\n                WHERE e.event_id = ? AND e.occurred_at <= "
-                    "r.reset_at LIMIT 1\n                "
-                ),
-                (str(source.source_event_id),),
-            )
-            stale = await cursor.fetchone()
-            await cursor.close()
-            if stale is not None:
-                raise ValueError("memory evidence predates scope reset")
+        for source_id in source_ids:
+            async with connection.execute(
+                """
+                SELECT 1 FROM events e JOIN sessions s ON s.session_id=e.session_id
+                WHERE e.event_id=? AND NOT EXISTS (
+                    SELECT 1 FROM memory_scope_resets r
+                    WHERE e.occurred_at<=r.reset_at AND (r.character_id='__all__'
+                        OR (r.character_id=s.character_id AND r.user_scope=s.user_scope))
+                )
+                """,
+                (str(source_id),),
+            ) as cursor:
+                if await cursor.fetchone() is None:
+                    raise ValueError("memory evidence missing or predates scope reset")
 
     @staticmethod
     async def _supersede_active(
@@ -412,7 +485,7 @@ class SQLiteMemoryRepository(MemoryRepository):
         if not sources:
             raise ValueError("memory records require at least one source")
         async with self._database.transaction() as connection:
-            await self._assert_current_sources(connection, sources)
+            await self._assert_current_events(connection, [s.source_event_id for s in sources])
             await connection.execute(
                 (
                     "\n                INSERT OR IGNORE INTO memory_proposals(\n             "
@@ -537,30 +610,64 @@ class SQLiteMemoryRepository(MemoryRepository):
                     return None
         return await self.get(memory_id)
 
-    async def save_proposal(self, proposal: MemoryProposal) -> None:
-        await self._execute_write(
-            (
-                "\n            INSERT OR IGNORE INTO memory_proposals(\n                "
-                "proposal_id, operation, candidate_json, target_memory_id,\n                "
-                "evidence_event_ids_json, confidence, rationale, status,\n                "
-                "created_at, decided_at, decision_basis,policy_version\n            ) VALUES "
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n            "
-            ),
-            (
-                str(proposal.proposal_id),
-                proposal.operation,
-                proposal.candidate.model_dump_json() if proposal.candidate else None,
-                str(proposal.target_memory_id) if proposal.target_memory_id else None,
-                json.dumps([str(item) for item in proposal.evidence_event_ids]),
-                proposal.confidence,
-                proposal.rationale,
-                proposal.status,
-                proposal.created_at.isoformat(),
-                proposal.decided_at.isoformat() if proposal.decided_at else None,
-                proposal.decision_basis,
-                proposal.policy_version,
-            ),
-        )
+    async def save_proposal(
+        self, proposal: MemoryProposal, *, corroborating_source: MemorySource | None = None
+    ) -> None:
+        async with self._database.transaction() as connection:
+            await self._assert_current_events(connection, proposal.evidence_event_ids)
+            if source := corroborating_source:
+                if (
+                    proposal.operation != "ignore"
+                    or source.memory_id != proposal.target_memory_id
+                    or source.source_event_id not in proposal.evidence_event_ids
+                ):
+                    raise ValueError("invalid corroborating memory source")
+                await connection.execute(
+                    """
+                    INSERT INTO memory_sources(
+                        source_id, memory_id, source_event_id, session_id, turn_id,
+                        source_kind, created_at, channel_attribution_json
+                    )
+                    SELECT ?, memory_id, ?, ?, ?, ?, ?, ?
+                    FROM memory_records WHERE memory_id=? AND state='active'
+                    ON CONFLICT(memory_id,source_event_id) DO NOTHING
+                    """,
+                    (
+                        str(source.source_id),
+                        str(source.source_event_id),
+                        str(source.session_id),
+                        str(source.turn_id) if source.turn_id else None,
+                        source.source_kind,
+                        source.created_at.isoformat(),
+                        source.channel_attribution.model_dump_json()
+                        if source.channel_attribution
+                        else None,
+                        str(source.memory_id),
+                    ),
+                )
+            await connection.execute(
+                (
+                    "\n            INSERT OR IGNORE INTO memory_proposals(\n                "
+                    "proposal_id, operation, candidate_json, target_memory_id,\n                "
+                    "evidence_event_ids_json, confidence, rationale, status,\n                "
+                    "created_at, decided_at, decision_basis,policy_version\n            ) VALUES "
+                    "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n            "
+                ),
+                (
+                    str(proposal.proposal_id),
+                    proposal.operation,
+                    proposal.candidate.model_dump_json() if proposal.candidate else None,
+                    str(proposal.target_memory_id) if proposal.target_memory_id else None,
+                    json.dumps([str(item) for item in proposal.evidence_event_ids]),
+                    proposal.confidence,
+                    proposal.rationale,
+                    proposal.status,
+                    proposal.created_at.isoformat(),
+                    proposal.decided_at.isoformat() if proposal.decided_at else None,
+                    proposal.decision_basis,
+                    proposal.policy_version,
+                ),
+            )
 
     async def get_proposal(self, proposal_id: UUID) -> MemoryProposal | None:
         row = await self._database.fetchone(
@@ -596,7 +703,7 @@ class SQLiteMemoryRepository(MemoryRepository):
         if not sources:
             raise ValueError("memory records require at least one source")
         async with self._database.transaction() as connection:
-            await self._assert_current_sources(connection, sources)
+            await self._assert_current_events(connection, [s.source_event_id for s in sources])
             cursor = await connection.execute(
                 (
                     "\n                UPDATE memory_proposals SET status = '"

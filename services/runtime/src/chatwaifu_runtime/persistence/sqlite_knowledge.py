@@ -12,6 +12,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import aiosqlite
 from chatwaifu_protocol.base import JsonObject, JsonValue
+from chatwaifu_protocol.harness import WorkItem
 from chatwaifu_protocol.memory import MemoryRecord
 
 from chatwaifu_runtime.knowledge.contracts import (
@@ -22,6 +23,7 @@ from chatwaifu_runtime.knowledge.contracts import (
     Record,
     RecordDraft,
 )
+from chatwaifu_runtime.knowledge.disclosure import SourceSummary, summarize_sources
 from chatwaifu_runtime.knowledge.errors import KnowledgeAccessError, KnowledgeConflict
 from chatwaifu_runtime.persistence.database import Database
 from chatwaifu_runtime.persistence.harness_reminders import accept_download_in, native_receipt_in
@@ -169,10 +171,11 @@ class SQLiteKnowledgeRepository:
         rows = await self.db.fetchall(
             (
                 "SELECT payload FROM knowledge_records WHERE owner=? AND "
-                "room_id=? AND kind='source' AND deleted=0 ORDER BY "
-                "abs(json_extract(payload,'$.occurred_at')-?) LIMIT 30"
+                "room_id=? AND kind='source' AND deleted=0 AND "
+                "json_extract(payload,'$.occurred_at') BETWEEN ? AND ? "
+                "ORDER BY json_extract(payload,'$.occurred_at') DESC,record_id LIMIT 30"
             ),
-            (owner, room_id, at),
+            (owner, room_id, at - 1_800_000, at),
         )
         result: list[Record] = []
         for row in rows:
@@ -182,6 +185,67 @@ class SQLiteKnowledgeRepository:
             ):
                 result.append(record)
         return result
+
+    async def store_pdf_pages(
+        self, owner: str, original: Citation, name: str, digest: str, pages: list[tuple[int, str]]
+    ) -> int:
+        async with self.db.transaction() as c:
+            row = await one(
+                c,
+                "SELECT payload FROM knowledge_records WHERE owner=? AND record_id=?",
+                (owner, original.record_id),
+            )
+            if row is None or not await self.eligible_in(c, owner, original):
+                raise KnowledgeConflict("source_revision_changed")
+            source = Record.model_validate_json(str(row[0]))
+            if (
+                source.kind != "source"
+                or source.origin.get("source_type") != "wechat_pdf_message"
+                or source.origin.get("pdf_name", name) != name
+            ):
+                raise KnowledgeConflict("attachment_source_required")
+            base = "pdf:" + hashlib.sha256(original.record_id.encode()).hexdigest()
+            previous = await one(
+                c,
+                "SELECT payload FROM knowledge_records WHERE owner=? AND record_id GLOB ? LIMIT 1",
+                (owner, base + ":*"),
+            )
+            if previous is not None:
+                record = Record.model_validate_json(str(previous[0]))
+                if (
+                    record.deleted
+                    or record.origin.get("pdf_digest") != digest
+                    or record.source_refs != [original]
+                ):
+                    raise KnowledgeConflict("attachment_version_conflict")
+                return len(pages)
+            for page, text in pages:
+                draft = RecordDraft(
+                    record_id=f"{base}:{page}",
+                    kind="reference",
+                    room_id=source.room_id,
+                    title=name,
+                    text=text,
+                    occurred_at=source.occurred_at,
+                    timezone=source.timezone,
+                    source_refs=[original],
+                    sender_id=source.sender_id,
+                    sender_name=source.sender_name,
+                    sent_by_owner=source.sent_by_owner,
+                    origin={
+                        "source_type": "wechat_pdf",
+                        "message_ref": original.record_id,
+                        "pdf_page": page,
+                        "pdf_digest": digest,
+                    },
+                )
+                await self._mutate(
+                    c,
+                    owner,
+                    Mutation(operation_id=uuid4(), expected_revision=0, record=draft),
+                    trusted=True,
+                )
+            return len(pages)
 
     async def apply_mutation(self, owner: str, mutation: Mutation) -> JsonObject:
         async with self.db.transaction() as c:
@@ -218,11 +282,14 @@ class SQLiteKnowledgeRepository:
             for policy in body.policies:
                 receipts.append(await self._policy(c, owner, policy))
             for mutation in body.mutations:
+                source_type = mutation.record.origin.get("source_type")
                 if (
                     mutation.record.record_id.startswith("formal:")
-                    or mutation.record.origin.get("source_type") == "formal_memory"
+                    or source_type == "formal_memory"
                 ):
                     raise KnowledgeAccessError("formal_memory_origin_reserved")
+                if mutation.record.record_id.startswith("pdf:") or source_type == "wechat_pdf":
+                    raise KnowledgeAccessError("attachment_origin_reserved")
                 existing = await one(
                     c,
                     "SELECT payload FROM knowledge_records WHERE owner=? AND record_id=?",
@@ -259,7 +326,8 @@ class SQLiteKnowledgeRepository:
                     )
                     if processing and processing[2] == "runtime":
                         if (
-                            body.schema_version == "1.1"
+                            not record.deleted
+                            and body.schema_version == "1.1"
                             and int(processing[1]) != body.processing_epoch
                         ):
                             raise KnowledgeConflict("processing_epoch_changed")
@@ -392,7 +460,7 @@ class SQLiteKnowledgeRepository:
         await c.execute(
             (
                 "UPDATE knowledge_jobs SET state='superseded' WHERE owner=? AND "
-                "record_id=? AND state IN ('pending','leased','failed') AND "
+                "record_id=? AND state IN ('pending','leased','failed','held') AND "
                 "action='index'"
             ),
             (owner, record_id),
@@ -448,6 +516,41 @@ class SQLiteKnowledgeRepository:
         current = Record.model_validate_json(str(row["payload"])) if row else None
         revision = current.revision if current else 0
         result: JsonObject = {"operation_id": operation, "record_id": draft.record_id}
+        withdrawn = mutation.action == "withdraw"
+        if withdrawn:
+            # A recall is a privacy barrier even if the earlier upload was never
+            # acknowledged. Never echo its text or create a human edit conflict.
+            if current and (
+                current.room_id != draft.room_id
+                or current.kind != "source"
+                or (not current.deleted and current.origin.get("source_type") != "wechat_root")
+            ):
+                result.update({"status": "blocked", "reason": "identity_cannot_change"})
+            elif current and current.deleted:
+                result.update(
+                    {
+                        "status": "accepted",
+                        "record": current.model_dump(mode="json"),
+                        "revision": revision,
+                        "content_changed": False,
+                    }
+                )
+            elif revision != mutation.expected_revision:
+                result.update(
+                    {
+                        "status": "conflict",
+                        "reason": "source_revision_changed",
+                        "revision": revision,
+                        "current": Record(
+                            **draft.model_dump(), revision=revision, updated_at=current.updated_at
+                        ).model_dump(mode="json")
+                        if current
+                        else None,
+                    }
+                )
+            if "status" in result:
+                await self._save_receipt(c, owner, operation, digest, result)
+                return result
         if current is not None and current.deleted and mutation.action != "forget":
             result.update(
                 {
@@ -478,7 +581,12 @@ class SQLiteKnowledgeRepository:
             ) == draft.origin.get("involvement")
             if unchanged:
                 await native_receipt_in(
-                    c, owner, device, cast(JsonObject, draft.origin["device_reminder"])
+                    c,
+                    owner,
+                    device,
+                    cast(JsonObject, draft.origin["device_reminder"]),
+                    record_id=current.record_id,
+                    revision=current.revision,
                 )
                 result.update(
                     {
@@ -543,8 +651,9 @@ class SQLiteKnowledgeRepository:
                 source = await one(
                     c,
                     (
-                        "SELECT revision,deleted,kind FROM knowledge_records WHERE "
-                        "owner=? AND record_id=?"
+                        "SELECT r.revision,r.deleted,r.kind FROM knowledge_records r "
+                        "LEFT JOIN knowledge_policies p ON p.owner=r.owner AND p.room_id=r.room_id "
+                        "WHERE r.owner=? AND r.record_id=? AND coalesce(p.excluded,0)=0"
                     ),
                     (owner, citation.record_id),
                 )
@@ -558,21 +667,25 @@ class SQLiteKnowledgeRepository:
             record = Record(
                 **draft.model_dump(),
                 revision=revision + 1,
-                deleted=mutation.action == "forget",
+                deleted=mutation.action != "upsert",
                 updated_at=now_ms(),
             )
             if record.deleted:
                 record = record.model_copy(
                     update={
                         "text": "",
-                        "title": "已遗忘",
-                        "origin": {},
+                        "title": "已撤回" if withdrawn else "已遗忘",
+                        "origin": {"source_type": "wechat_root", "withdrawn": True}
+                        if withdrawn
+                        else {},
                         "source_refs": [],
                         "sender_id": None,
                         "sender_name": "",
                     }
                 )
-                await self._scrub_forgotten(c, owner, record, cascade=cascade_forget)
+                await self._scrub_forgotten(
+                    c, owner, record, cascade=cascade_forget, retain_source=withdrawn
+                )
             if not trusted and record.kind != "source":
                 prior = current
                 origin = {
@@ -637,14 +750,43 @@ class SQLiteKnowledgeRepository:
                 "INSERT INTO knowledge_versions VALUES(?,?,?,?,?)",
                 (owner, record.record_id, record.revision, payload, record.updated_at),
             )
-            await c.execute(
-                "DELETE FROM knowledge_fts WHERE owner=? AND record_id=?", (owner, record.record_id)
-            )
-            if not record.deleted:
-                await c.execute(
-                    "INSERT INTO knowledge_fts VALUES(?,?,?)",
-                    (owner, record.record_id, self.lexical(record.title + " " + record.text)),
+            # FTS5 leaves the identifiers unindexed. Keep its row locator in the
+            # same transaction and repair an absent or mismatched locator on edit.
+            if current is not None:
+                located = await c.execute(
+                    "DELETE FROM knowledge_fts WHERE rowid=(SELECT fts_row FROM "
+                    "knowledge_fts_rows WHERE owner=? AND record_id=?) AND owner=? AND record_id=?",
+                    (owner, record.record_id, owner, record.record_id),
                 )
+                if not current.deleted and not located.rowcount:
+                    await c.execute(
+                        "DELETE FROM knowledge_fts WHERE owner=? AND record_id=?",
+                        (owner, record.record_id),
+                    )
+                await c.execute(
+                    "DELETE FROM knowledge_fts_rows WHERE owner=? AND record_id=?",
+                    (owner, record.record_id),
+                )
+                if current.kind != "source" and current.confirmed:
+                    await c.execute(
+                        "DELETE FROM knowledge_confirmed_fts WHERE owner=? AND record_id=?",
+                        (owner, record.record_id),
+                    )
+            if not record.deleted:
+                projection = (
+                    owner,
+                    record.record_id,
+                    self.lexical(record.title + " " + record.text),
+                )
+                projected_row = await c.execute(
+                    "INSERT INTO knowledge_fts VALUES(?,?,?)", projection
+                )
+                await c.execute(
+                    "INSERT INTO knowledge_fts_rows VALUES(?,?,?)",
+                    (owner, record.record_id, projected_row.lastrowid),
+                )
+                if record.confirmed and record.kind != "source":
+                    await c.execute("INSERT INTO knowledge_confirmed_fts VALUES(?,?,?)", projection)
             if (
                 record.confirmed
                 and record.kind in ("memory", "todo", "event")
@@ -680,17 +822,8 @@ class SQLiteKnowledgeRepository:
                     "UPDATE knowledge_owners SET policy_epoch=policy_epoch+1 WHERE owner=?",
                     (owner,),
                 )
-                dependents = await c.execute_fetchall(
-                    (
-                        "SELECT record_id,revision FROM knowledge_records WHERE owner=? "
-                        "AND deleted=0 AND EXISTS(SELECT 1 FROM "
-                        "json_each(payload,'$.source_refs') j WHERE "
-                        "json_extract(j.value,'$.record_id')=?)"
-                    ),
-                    (owner, record.record_id),
-                )
-                for dependent in dependents:
-                    await self._job(c, owner, str(dependent[0]), int(dependent[1]), "remove", False)
+                # All affected descendants have their own removal jobs in
+                # this transaction. Surviving independent quotes are reindexed.
             await c.execute(
                 "UPDATE knowledge_owners SET graph_revision=graph_revision+1 WHERE owner=?",
                 (owner,),
@@ -705,28 +838,132 @@ class SQLiteKnowledgeRepository:
         await self._save_receipt(c, owner, operation, digest, result)
         return result
 
+    async def _keep_verified_quote(
+        self, c: aiosqlite.Connection, owner: str, child: Record, withdrawn_id: str
+    ) -> bool:
+        """Re-anchor only exact, independently supported policy quotes in this room."""
+        if (
+            child.kind != "memory"
+            or child.origin.get("source_type") != "agent_harness"
+            or child.origin.get("acceptance") != "policy"
+            or not child.origin.get("memory_identity")
+            or child.origin.get("subject_policy") != "owner_statement"
+            or len(child.source_refs) < 2
+            or not child.text
+        ):
+            return False
+        row = await one(
+            c,
+            "SELECT w.payload FROM harness_work_items w JOIN harness_projections p "
+            "ON p.owner=w.owner AND p.work_item_id=w.work_item_id AND p.work_revision=w.revision "
+            "WHERE p.owner=? AND p.record_id=? AND p.record_revision=?",
+            (owner, child.record_id, child.revision),
+        )
+        if row is None:
+            return False
+        work = WorkItem.model_validate_json(str(row[0]))
+        if (
+            work.kind != "memory"
+            or work.state != "open"
+            or work.acceptance != "policy"
+            or work.details != child.text
+            or work.task_id is not None
+        ):
+            return False
+        remaining = [ref for ref in child.source_refs if ref.record_id != withdrawn_id]
+        if not remaining:
+            return False
+        timestamps: list[int] = []
+        for ref in remaining:
+            current = await one(
+                c,
+                "SELECT payload FROM knowledge_records WHERE owner=? AND record_id=? "
+                "AND revision=?",
+                (owner, ref.record_id, ref.revision),
+            )
+            if not current or not await self.eligible_in(c, owner, ref):
+                return False
+            original = Record.model_validate_json(str(current[0]))
+            if (
+                original.kind != "source"
+                or original.room_id != child.room_id
+                or not original.sent_by_owner
+                or original.text.strip() != child.text
+            ):
+                return False
+            timestamps.append(original.occurred_at)
+        evidence = [e for e in work.evidence if e.reference != withdrawn_id]
+        if [(e.reference, e.revision) for e in evidence] != [
+            (r.record_id, r.revision) for r in remaining
+        ]:
+            return False
+        updated = work.model_copy(update={"revision": work.revision + 1, "evidence": evidence})
+        await c.execute(
+            "UPDATE harness_work_items SET revision=?,payload=? WHERE owner=? AND work_item_id=?",
+            (updated.revision, updated.model_dump_json(), owner, work.work_item_id),
+        )
+        draft = RecordDraft.model_validate(
+            child.model_dump(exclude={"revision", "updated_at", "deleted"})
+            | {
+                "source_refs": remaining,
+                "occurred_at": max(timestamps),
+                "origin": {**child.origin, "work_revision": updated.revision},
+            }
+        )
+        receipt = await self._mutate(
+            c,
+            owner,
+            Mutation(
+                operation_id=uuid5(NAMESPACE_URL, f"{child.record_id}:v{updated.revision}"),
+                expected_revision=child.revision,
+                record=draft,
+            ),
+            trusted=True,
+        )
+        if receipt["status"] != "accepted":
+            raise KnowledgeConflict("independent_source_changed")
+        await c.execute(
+            "UPDATE harness_projections SET work_revision=?,record_revision=? "
+            "WHERE owner=? AND work_item_id=?",
+            (updated.revision, receipt["revision"], owner, work.work_item_id),
+        )
+        return True
+
     async def _scrub_forgotten(
-        self, c: aiosqlite.Connection, owner: str, record: Record, *, cascade: bool = True
+        self,
+        c: aiosqlite.Connection,
+        owner: str,
+        record: Record,
+        *,
+        cascade: bool = True,
+        retain_source: bool = False,
     ) -> None:
+        erased = [record.record_id]
         if cascade:
             descendants = await c.execute_fetchall(
-                (
-                    "WITH RECURSIVE lineage(id) AS (SELECT ? UNION SELECT r."
-                    "record_id FROM knowledge_records r,json_each(r.payload,"
-                    "'$.source_refs') s JOIN lineage l ON json_extract(s.val"
-                    "ue,'$.record_id')=l.id WHERE r.owner=? AND r.deleted=0)"
-                    " SELECT r.payload FROM knowledge_records r JOIN lineage"
-                    " l ON l.id=r.record_id WHERE r.owner=? AND r.record_id<"
-                    ">? AND r.deleted=0"
-                ),
-                (record.record_id, owner, owner, record.record_id),
+                """WITH RECURSIVE refs(child,parent) AS MATERIALIZED (
+                      SELECT r.record_id,json_extract(s.value,'$.record_id')
+                      FROM knowledge_records r INDEXED BY knowledge_derived
+                      CROSS JOIN json_each(r.payload,'$.source_refs') s
+                      WHERE r.owner=? AND r.deleted=0 AND r.kind!='source'
+                    ), lineage(id) AS (
+                      SELECT ? UNION SELECT child FROM refs JOIN lineage ON parent=lineage.id
+                    )
+                    SELECT r.payload FROM lineage CROSS JOIN knowledge_records r
+                    WHERE r.owner=? AND r.record_id=lineage.id
+                      AND r.record_id<>? AND r.deleted=0""",
+                (owner, record.record_id, owner, record.record_id),
             )
             for descendant in descendants:
                 child = Record.model_validate_json(str(descendant[0]))
+                if retain_source and await self._keep_verified_quote(
+                    c, owner, child, record.record_id
+                ):
+                    continue
                 draft = RecordDraft.model_validate(
                     child.model_dump(exclude={"revision", "deleted", "updated_at"})
                 )
-                await self._mutate(
+                receipt = await self._mutate(
                     c,
                     owner,
                     Mutation(
@@ -741,22 +978,18 @@ class SQLiteKnowledgeRepository:
                     trusted=True,
                     cascade_forget=False,
                 )
+                if receipt.get("status") != "accepted":
+                    raise KnowledgeConflict("dependent_forget_interrupted")
+                erased.append(child.record_id)
         await forget_source_in(c, owner, record.record_id)
-        versions = await c.execute_fetchall(
-            ("SELECT revision,payload FROM knowledge_versions WHERE owner=? AND record_id=?"),
-            (owner, record.record_id),
-        )
-        for version in versions:
-            old = Record.model_validate_json(str(version[1]))
-            tombstone = record.model_copy(
-                update={"revision": int(version[0]), "updated_at": old.updated_at}
-            )
+        # WeChat recall revokes every live projection; only the private source
+        # archive retains historical bytes until the owner explicitly forgets it.
+        if not retain_source:
             await c.execute(
-                (
-                    "UPDATE knowledge_versions SET payload=? WHERE owner=? AND "
-                    "record_id=? AND revision=?"
-                ),
-                (tombstone.model_dump_json(), owner, record.record_id, int(version[0])),
+                "UPDATE knowledge_versions SET payload=json_set(?, '$.revision', revision,"
+                " '$.updated_at',json_extract(payload,'$.updated_at')) "
+                "WHERE owner=? AND record_id=?",
+                (record.model_dump_json(), owner, record.record_id),
             )
         await c.execute(
             (
@@ -816,14 +1049,16 @@ class SQLiteKnowledgeRepository:
             "DELETE FROM knowledge_conflicts WHERE owner=? AND record_id=?",
             (owner, record.record_id),
         )
+        if not cascade:
+            # Only the root call invalidates edges, once for the complete set.
+            return
         await c.execute(
-            (
-                "UPDATE knowledge_relations SET "
-                "status='forgotten',description='',revision=revision+1 WHERE "
-                "owner=? AND EXISTS (SELECT 1 FROM json_each(source_refs) j WHERE "
-                "json_extract(j.value,'$.record_id')=?)"
-            ),
-            (owner, record.record_id),
+            """UPDATE knowledge_relations SET status='forgotten',description='',revision=revision+1
+               WHERE owner=? AND EXISTS (
+                   SELECT 1 FROM json_each(source_refs) ref
+                   WHERE json_extract(ref.value,'$.record_id') IN (SELECT value FROM json_each(?))
+               )""",
+            (owner, encode(erased)),
         )
         await c.execute(
             (
@@ -966,19 +1201,54 @@ class SQLiteKnowledgeRepository:
         else:
             row = await self.db.fetchone(
                 (
-                    "SELECT payload FROM knowledge_versions WHERE owner=? AND "
-                    "record_id=? AND revision=?"
+                    "SELECT CASE WHEN r.deleted THEN r.payload ELSE v.payload END "
+                    "FROM knowledge_versions v JOIN knowledge_records r "
+                    "ON r.owner=v.owner AND r.record_id=v.record_id WHERE v.owner=? AND "
+                    "v.record_id=? AND v.revision=?"
                 ),
                 (owner, record_id, revision),
             )
         return Record.model_validate_json(str(row[0])) if row else None
 
+    async def source_summary(self, owner: str, record: Record) -> SourceSummary:
+        async with self.db.transaction() as c:
+            return await self.source_summary_in(c, owner, record)
+
+    @staticmethod
+    async def source_summary_in(
+        c: aiosqlite.Connection, owner: str, record: Record
+    ) -> SourceSummary:
+        if not record.source_refs:
+            return summarize_sources(record, [])
+        # Keep the at-most-30 references on the outer side. Reversing the
+        # join scans every message in the archive once per displayed summary.
+        rows = await c.execute_fetchall(
+            """SELECT r.payload FROM json_each(?) AS e
+            CROSS JOIN knowledge_records r ON r.owner=?
+                AND r.record_id=json_extract(e.value,'$.record_id')
+                AND r.revision=json_extract(e.value,'$.revision')
+            LEFT JOIN knowledge_policies p ON p.owner=r.owner AND p.room_id=r.room_id
+            WHERE r.kind='source' AND r.deleted=0 AND coalesce(p.excluded,0)=0""",
+            (encode([ref.model_dump() for ref in record.source_refs]), owner),
+        )
+        return summarize_sources(record, [Record.model_validate_json(row[0]) for row in rows])
+
+    async def may_disclose(self, owner: str, citation: Citation) -> bool:
+        async with self.db.transaction() as c:
+            return await self.eligible_in(c, owner, citation, for_model=True)
+
     async def eligible(self, owner: str, citation: Citation, *, historical: bool = False) -> bool:
         async with self.db.transaction() as c:
             return await self.eligible_in(c, owner, citation, historical=historical)
 
+    @staticmethod
     async def eligible_in(
-        self, c: aiosqlite.Connection, owner: str, citation: Citation, *, historical: bool = False
+        c: aiosqlite.Connection,
+        owner: str,
+        citation: Citation,
+        *,
+        historical: bool = False,
+        for_model: bool = False,
     ) -> bool:
         row = await one(
             c,
@@ -1000,6 +1270,9 @@ class SQLiteKnowledgeRepository:
         if not version:
             return False
         item = Record.model_validate_json(str(version[0]))
+        if for_model:
+            summary = await SQLiteKnowledgeRepository.source_summary_in(c, owner, item)
+            return not item.deleted and not summary.restricted
         for ref in item.source_refs:
             source = await one(
                 c,
@@ -1086,6 +1359,8 @@ class SQLiteKnowledgeRepository:
         limit: int = 100,
         collection: bool = False,
         before: tuple[int, str] | None = None,
+        prefer_phrase: bool = False,
+        for_prompt: bool = False,
     ) -> list[aiosqlite.Row]:
         args: list[object] = [owner]
         sql = (
@@ -1093,8 +1368,27 @@ class SQLiteKnowledgeRepository:
             "knowledge_policies p ON p.owner=r.owner AND p.room_id=r.room_id "
             "WHERE r.owner=? AND r.deleted=0 AND coalesce(p.excluded,0)=0"
         )
-        if collection:
+        if collection or for_prompt:
             sql += " AND r.kind IN ('memory','reference','todo','event')"
+        if for_prompt:
+            # Apply scope and type BEFORE the candidate limit. The source archive
+            # is much larger than the confirmed collection. A stale parent must
+            # not crowd out a current fact, even when its own room is allowed.
+            sql += """
+                AND r.confirmed=1
+                AND json_extract(r.payload,'$.origin.source_type') IS NOT 'formal_memory'
+                AND json_extract(r.payload,'$.state') NOT IN ('cancelled','completed')
+                AND NOT EXISTS (
+                    SELECT 1 FROM json_each(r.payload,'$.source_refs') ref
+                    LEFT JOIN knowledge_records parent ON parent.owner=r.owner
+                      AND parent.record_id=json_extract(ref.value,'$.record_id')
+                      AND parent.revision=json_extract(ref.value,'$.revision')
+                    LEFT JOIN knowledge_policies pp ON pp.owner=parent.owner
+                      AND pp.room_id=parent.room_id
+                    WHERE parent.record_id IS NULL OR parent.deleted OR parent.kind!='source'
+                       OR pp.excluded=1
+                )
+            """
         if before is not None:
             sql += " AND (r.updated_at < ? OR (r.updated_at = ? AND r.record_id < ?))"
             args.extend([before[0], before[0], before[1]])
@@ -1110,19 +1404,44 @@ class SQLiteKnowledgeRepository:
             match = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
             if not match:
                 return []
+            index = "knowledge_confirmed_fts" if for_prompt else "knowledge_fts"
             sql += (
-                " AND r.record_id IN (SELECT record_id FROM knowledge_fts WHERE "
-                "knowledge_fts MATCH ? AND owner=?)"
+                f" AND r.record_id IN (SELECT record_id FROM {index} WHERE "
+                f"{index} MATCH ? AND owner=?)"
             )
             args.extend([match, owner])
-        sql += " ORDER BY r.updated_at DESC, r.record_id DESC LIMIT ?"
+        # The paged list must keep the same order as its timestamp/id cursor.
+        if for_prompt:
+            sql += """
+                ORDER BY (lower(json_extract(r.payload,'$.title'))=?) DESC,
+                    (instr(lower(json_extract(r.payload,'$.title')),?)>0) DESC,
+                    (length(json_extract(r.payload,'$.title'))>=3
+                      AND instr(?,lower(json_extract(r.payload,'$.title')))>0) DESC,
+                    (instr(lower(json_extract(r.payload,'$.text')),?)>0) DESC,
+                    r.updated_at DESC,r.record_id DESC LIMIT ?
+            """
+            args.extend([query.strip().lower()] * 4)
+        elif prefer_phrase and len(query.strip()) >= 3:
+            sql += (
+                " ORDER BY (instr(lower(json_extract(r.payload,'$.text')),?) > 0) DESC,"
+                " r.updated_at DESC, r.record_id DESC LIMIT ?"
+            )
+            args.append(query.strip().lower())
+        else:
+            sql += " ORDER BY r.updated_at DESC, r.record_id DESC LIMIT ?"
         args.append(min(500, limit))
         return await self.db.fetchall(sql, args)
+
+    async def recall_candidates(self, owner: str, query: str) -> list[Record]:
+        rows = await self._record_rows(owner, query=query, limit=48, for_prompt=True)
+        return [Record.model_validate_json(row[0]) for row in rows]
 
     async def records(
         self, owner: str, *, query: str = "", kind: str | None = None, limit: int = 100
     ) -> list[Record]:
-        rows = await self._record_rows(owner, query=query, kind=kind, limit=limit)
+        rows = await self._record_rows(
+            owner, query=query, kind=kind, limit=limit, prefer_phrase=True
+        )
         result: list[Record] = []
         for row in rows:
             record = Record.model_validate_json(str(row[0]))
@@ -1131,6 +1450,82 @@ class SQLiteKnowledgeRepository:
             ):
                 result.append(record)
         return result
+
+    async def weixin_archive_candidates(self, owner: str, terms: tuple[str, ...]) -> list[Record]:
+        tokens = ['"' + token.replace('"', '""') + '"' for token in terms]
+        if not tokens:
+            return []
+        # A short partial match can outrank the only full match in a long message.
+        # Prioritize all terms before the cutoff, retaining weaker matches for fuzzy questions.
+        match = " OR ".join(tokens)
+        all_terms = " AND ".join(tokens)
+        async with self.db.transaction() as c:
+            cursor = await c.execute(
+                """
+                SELECT r.payload
+                FROM knowledge_fts
+                JOIN knowledge_records r
+                  ON r.owner=knowledge_fts.owner AND r.record_id=knowledge_fts.record_id
+                LEFT JOIN knowledge_policies p ON p.owner=r.owner AND p.room_id=r.room_id
+                WHERE knowledge_fts MATCH ? AND r.owner=? AND r.deleted=0
+                  AND coalesce(p.excluded,0)=0
+                  AND (r.kind IN ('todo','event') AND r.confirmed=1
+                       OR (r.kind='source' AND json_extract(r.payload,'$.origin.source_type') IN
+                            ('wechat_root','wechat_pdf_message'))
+                       OR (r.kind='reference'
+                           AND json_extract(r.payload,'$.origin.source_type')='wechat_pdf'))
+                ORDER BY (r.kind IN ('todo','event')) DESC,
+                    CASE WHEN ? THEN knowledge_fts.rowid IN (
+                        SELECT rowid FROM knowledge_fts WHERE knowledge_fts MATCH ? AND owner=?
+                    ) ELSE 0 END DESC,
+                    bm25(knowledge_fts), r.updated_at DESC
+                LIMIT 96
+                """,
+                (match, owner, len(tokens) > 1, all_terms, owner),
+            )
+            rows = await cursor.fetchall()
+            await cursor.close()
+            result: list[Record] = []
+            for row in rows:
+                record = Record.model_validate_json(str(row[0]))
+                if await self.eligible_in(
+                    c, owner, Citation(record_id=record.record_id, revision=record.revision)
+                ):
+                    result.append(record)
+            return result
+
+    async def save_weixin_reply(self, generation_id: UUID, citations: tuple[Citation, ...]) -> None:
+        await self.db.execute(
+            "INSERT INTO weixin_knowledge_replies VALUES(?,?)",
+            (str(generation_id), encode([item.model_dump() for item in citations])),
+        )
+
+    async def weixin_reply_citations(
+        self, generation_id: UUID, *, delivered: bool = False
+    ) -> tuple[Citation, ...]:
+        query = "SELECT citations_json FROM weixin_knowledge_replies r WHERE r.generation_id=?"
+        if delivered:
+            query += (
+                " AND EXISTS (SELECT 1 FROM channel_turns t JOIN channel_deliveries d"
+                " ON d.channel_turn_id=t.channel_turn_id"
+                " WHERE t.generation_id=r.generation_id AND d.status='delivered')"
+            )
+        row = await self.db.fetchone(query, (str(generation_id),))
+        return tuple(Citation.model_validate(v) for v in json.loads(str(row[0]))) if row else ()
+
+    async def weixin_reply_allowed(self, generation_id: UUID) -> bool:
+        async with self.db.transaction() as c:
+            row = await one(
+                c,
+                "SELECT citations_json FROM weixin_knowledge_replies WHERE generation_id=?",
+                (str(generation_id),),
+            )
+            if row is None:
+                return True
+            for value in json.loads(str(row[0])):
+                if not await self.eligible_in(c, "local", Citation.model_validate(value)):
+                    return False
+            return True
 
     async def records_page(
         self,

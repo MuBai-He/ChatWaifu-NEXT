@@ -6,25 +6,27 @@ import hashlib
 import json
 import math
 import os
+import time
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Literal, cast
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx2
 from chatwaifu_protocol.character import ModelContextBudget, NonsecretModelRoute
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from chatwaifu_runtime.config.settings import Settings
+from chatwaifu_runtime.embedding_vectors import parse_embedding_vector
 from chatwaifu_runtime.persistence.database import Database
 from chatwaifu_runtime.photo_memory.ports import (
     EmbeddingDescriptor,
     EmbeddingModality,
     PhotoEmbeddingInput,
 )
-from chatwaifu_runtime.providers.admission import ModelAdmission, work_class
+from chatwaifu_runtime.providers.admission import ModelAdmission, check_model_send, work_class
 from chatwaifu_runtime.providers.context_budget import resolve_context_budget
 from chatwaifu_runtime.providers.contracts import (
     BehaviorDecisionProvider,
@@ -35,14 +37,29 @@ from chatwaifu_runtime.providers.contracts import (
     LlmTextDelta,
 )
 from chatwaifu_runtime.providers.demo_llm import DemoLlmProvider
+from chatwaifu_runtime.providers.failures import (
+    ModelInputTooLarge,
+    ModelRouteFailure,
+    RoutePause,
+    extraction_error,
+    model_failure_code,
+)
 from chatwaifu_runtime.providers.input_estimation import estimate_reference_input_tokens
-from chatwaifu_runtime.providers.metering import ModelMeter, UsageSink
+from chatwaifu_runtime.providers.metering import ModelMeter, ModelTrace, UsageSink, model_scope
 from chatwaifu_runtime.providers.openai_compatible import (
     OpenAiCompatibleLlmProvider,
     openai_compatible_endpoint,
     parse_reported_usage,
 )
 from chatwaifu_runtime.providers.typesafe import TypeSafeBehaviorProvider
+
+
+class ExtractionRateLimited(ModelRouteFailure):
+    """Only pass a bounded delay across the adapter boundary, never a provider response."""
+
+    def __init__(self, retry_after: str) -> None:
+        seconds = int(retry_after) if retry_after.isdecimal() and len(retry_after) <= 9 else 300
+        super().__init__("http_429", min(3600, max(60, seconds)))
 
 
 class UnsupportedEmbeddingModalityError(ValueError):
@@ -166,6 +183,7 @@ class ModelConfigurationService:
         self.usage_observer: UsageSink | None = None
         self._secrets = LocalModelSecretStore(settings.config_dir / "model-secrets.json")
         self._configs: dict[ModelRole, ModelRoleConfig] = {}
+        self._extraction_pause: RoutePause | None = None
         self.chat = ConfigurableChatModel(self)
 
     async def start(self) -> None:
@@ -219,7 +237,86 @@ class ModelConfigurationService:
                 }
             )
             configs[config.role] = config
+        # An embedding-only client can reload before any default roles are seeded.
+        route = configs.get("memory_extraction")
+        paused = (
+            await self._database.fetchone(
+                "SELECT reason,retry_at FROM model_route_pauses WHERE role=? AND route_revision=?",
+                (route.role, route.updated_at.isoformat()),
+            )
+            if route
+            else None
+        )
         self._configs = configs
+        self._extraction_pause = RoutePause(str(paused[0]), paused[1]) if paused else None
+
+    def extraction_pause(self) -> RoutePause | None:
+        pause = self._extraction_pause
+        return pause if pause and pause.remaining else None
+
+    async def note_extraction_output(self, route: ModelRoleConfig, batch: UUID, valid: bool) -> int:
+        """One final verdict per batch. Neither an HTTP retry nor a replay counts twice."""
+        if self._configs.get("memory_extraction") != route:
+            return 0
+        revision = route.updated_at.isoformat()
+        if valid:
+            await self._database.execute(
+                "DELETE FROM model_invalid_batches WHERE role=? AND route_revision=?",
+                (route.role, revision),
+            )
+            return 0
+        now = int(time.time())
+        async with self._database.transaction() as c:
+            previous = await c.execute_fetchall(
+                "SELECT batch_id FROM model_invalid_batches WHERE role=? "
+                "AND route_revision=? AND failed_at>?",
+                (route.role, revision, now - 300),
+            )
+            await c.execute(
+                "INSERT OR REPLACE INTO model_invalid_batches "
+                "SELECT role,updated_at,?,? FROM model_role_configs WHERE role=? AND updated_at=?",
+                (str(batch), now, route.role, revision),
+            )
+        if any(row[0] != str(batch) for row in previous):
+            await self._hold_extraction(route, ModelRouteFailure("invalid_output", 300))
+            return 300
+        return 0
+
+    async def _check_extraction_route(self, route: ModelRoleConfig) -> None:
+        """Also observe a pause or configuration change made by a sibling worker."""
+        row = await self._database.fetchone(
+            "SELECT p.reason,p.retry_at FROM model_role_configs m "
+            "LEFT JOIN model_route_pauses p ON p.role=m.role AND p.route_revision=m.updated_at "
+            "WHERE m.role=? AND m.updated_at=?",
+            (route.role, route.updated_at.isoformat()),
+        )
+        if not row or self.get("memory_extraction") != route:
+            raise ModelRouteFailure("route_paused", 60)
+        if row[0]:
+            pause = RoutePause(str(row[0]), row[1])
+            if pause.remaining:
+                self._extraction_pause = pause
+                raise ModelRouteFailure("route_paused", pause.remaining)
+
+    async def _hold_extraction(self, route: ModelRoleConfig, error: ModelRouteFailure) -> None:
+        if self._configs.get("memory_extraction") != route:
+            return
+        until = math.ceil(time.time()) + error.retry_seconds if error.retry_seconds else None
+        prior = self.extraction_pause()
+        if prior and (prior.manual or (until and prior.retry_at and prior.retry_at >= until)):
+            return
+        self._extraction_pause = RoutePause(error.code, until)
+        # A late failure must never overwrite a replacement route's hold. Share
+        # the pause with the graph process without storing the URL or response.
+        await self._database.execute(
+            "INSERT INTO model_route_pauses (role,route_revision,reason,retry_at) "
+            "SELECT role,updated_at,?,? FROM model_role_configs WHERE role=? AND updated_at=? "
+            "ON CONFLICT(role) DO UPDATE SET route_revision=excluded.route_revision, "
+            "reason=excluded.reason,retry_at=excluded.retry_at "
+            "WHERE route_revision<>excluded.route_revision OR (retry_at IS NOT NULL "
+            "AND (excluded.retry_at IS NULL OR excluded.retry_at>retry_at))",
+            (error.code, until, route.role, route.updated_at.isoformat()),
+        )
 
     @property
     def started(self) -> bool:
@@ -284,12 +381,25 @@ class ModelConfigurationService:
         config: ModelRoleConfig | None = None,
     ) -> str:
         effective = config if config is not None else self.get(role)
-        if not effective.enabled or effective.provider == "disabled":
+        if not self._background_enabled(effective):
             return ""
+        if role == "memory_extraction" and (pause := self.extraction_pause()):
+            raise ModelRouteFailure(pause.code, pause.remaining)
         async with ModelMeter(
             self.usage_observer, role, effective.model, synthetic=effective.provider == "demo"
         ) as meter:
-            return await self._complete(role, system, user, config=effective, meter=meter)
+            try:
+                return await self._complete(role, system, user, config=effective, meter=meter)
+            except ModelRouteFailure as failure:
+                if role == "memory_extraction" and failure.code != "route_paused":
+                    await self._hold_extraction(effective, failure)
+                raise
+            except (httpx2.TransportError, TimeoutError) as error:
+                if role != "memory_extraction":
+                    raise
+                failure = ModelRouteFailure(model_failure_code(error), 60)
+                await self._hold_extraction(effective, failure)
+                raise failure from None
 
     async def _complete(
         self,
@@ -323,10 +433,26 @@ class ModelConfigurationService:
         ).input_tokens
         if estimate_reference_input_tokens(request) > input_limit:
             # No silent truncation of extraction evidence or summary source text.
-            raise ValueError(f"{role} mandatory input exceeds its configured reference budget")
+            raise ModelInputTooLarge(
+                f"{role} mandatory input exceeds its configured reference budget"
+            )
+        # Reasoning tokens and visible output share one completion budget on Luna.
+        luna = (
+            role == "memory_extraction"
+            and effective_config.base_url.rstrip("/") == "https://api.openai.com/v1"
+            and effective_config.model == "gpt-6-luna"
+        )
+        options: dict[str, object] = (
+            {"reasoning_effort": "low", "store": False} if luna else {"temperature": 0}
+        )
+        if effective_config.budget.max_output_tokens is not None:
+            options["max_completion_tokens" if luna else "max_tokens"] = (
+                effective_config.budget.max_output_tokens
+            )
         headers = {"Content-Type": "application/json"}
         if key := self._secrets.get(role):
             headers["Authorization"] = f"Bearer {key}"
+        admitted_route = self.get(role)
         async with (
             self.admission.enter(
                 effective_config.base_url + "/" + effective_config.model,
@@ -334,6 +460,15 @@ class ModelConfigurationService:
             ),
             httpx2.AsyncClient(timeout=effective_config.timeout_seconds) as client,
         ):
+            if role == "memory_extraction":
+                await self._check_extraction_route(admitted_route)
+            await check_model_send()
+            if role == "memory_extraction" and (
+                self.extraction_pause() is not None or self.get(role) != admitted_route
+            ):
+                raise ModelRouteFailure("route_paused", 60)
+            if meter is not None:
+                meter.http_attempts += 1
             response = await client.post(
                 openai_compatible_endpoint(effective_config.base_url, "chat/completions"),
                 headers=headers,
@@ -344,16 +479,21 @@ class ModelConfigurationService:
                         {"role": "user", "content": user},
                     ],
                     "stream": False,
-                    "temperature": 0,
-                    **(
-                        {"max_tokens": effective_config.budget.max_output_tokens}
-                        if effective_config.budget.max_output_tokens is not None
-                        else {}
-                    ),
+                    **options,
                 },
             )
+            if role == "memory_extraction":
+                if self.get(role) != admitted_route:
+                    raise ModelRouteFailure("route_paused", 60)
+                if response.status_code >= 400:
+                    raise extraction_error(response)
             response.raise_for_status()
-            payload = cast(object, response.json())
+            try:
+                payload = cast(object, response.json())
+            except ValueError:
+                if role == "memory_extraction":
+                    raise ModelRouteFailure("invalid_output", 300) from None
+                raise
         if meter is not None and isinstance(payload, dict):
             usage = cast(dict[str, object], payload).get("usage")
             if isinstance(usage, dict):
@@ -363,22 +503,39 @@ class ModelConfigurationService:
             raw_choices = cast(dict[str, object], payload).get("choices")
             if isinstance(raw_choices, list):
                 choices = cast(list[object], raw_choices)
+
+        def invalid_response(reason: str) -> RuntimeError:
+            if role == "memory_extraction":
+                return ModelRouteFailure("invalid_output", 300)
+            return RuntimeError(f"{role} model returned {reason}")
+
         if not choices:
-            raise RuntimeError(f"{role} model returned no choices")
+            raise invalid_response("no choices")
         first = choices[0]
         if not isinstance(first, dict):
-            raise RuntimeError(f"{role} model returned invalid choice")
+            raise invalid_response("invalid choice")
         message = cast(dict[str, object], first).get("message")
         if not isinstance(message, dict):
-            raise RuntimeError(f"{role} model returned invalid message")
+            raise invalid_response("invalid message")
         content = cast(dict[str, object], message).get("content")
         if not isinstance(content, str):
-            raise RuntimeError(f"{role} model returned invalid content")
+            raise invalid_response("invalid content")
         return content
+
+    def _background_enabled(self, config: ModelRoleConfig) -> bool:
+        # The local inbox switch also fences background projections initiated by
+        # chat, summaries, pictures and rebuilds, even with a saved remote route.
+        return (
+            config.enabled
+            and config.provider != "disabled"
+            and (
+                not self._settings.knowledge.local_only or config.provider in {"local_hash", "demo"}
+            )
+        )
 
     def describe(self) -> EmbeddingDescriptor:
         config = self.get("embedding")
-        if not config.enabled or config.provider == "disabled":
+        if not self._background_enabled(config):
             return EmbeddingDescriptor(
                 supported_modalities=frozenset(),
                 vector_space_id="disabled",
@@ -404,6 +561,7 @@ class ModelConfigurationService:
                 semantic_capability=True,
                 enabled=True,
                 opaque_fingerprint=f"oai_{digest}",
+                route_revision=config.updated_at.isoformat(),
             )
         raw = f"{config.provider}:{config.model}"
         digest = hashlib.sha256(raw.encode()).hexdigest()[:16]
@@ -431,14 +589,22 @@ class ModelConfigurationService:
                 text_inputs.append(inp)
 
         config = self.get("embedding")
-        if not config.enabled or config.provider == "disabled":
+        if not self._background_enabled(config):
             return []
         if config.provider == "local_hash":
             return [_hash_embedding(text) for text in text_inputs]
         if config.provider != "openai_compatible":
             raise RuntimeError(f"unsupported embedding provider: {config.provider}")
-        async with ModelMeter(self.usage_observer, "embedding", config.model) as meter:
-            return await self._embed_remote(text_inputs, config, meter)
+        if not text_inputs:
+            return []
+        async with self.admission.enter(config.base_url + "/" + config.model):
+            if self.get("embedding") != config:
+                raise RuntimeError("embedding_route_changed")
+            async with ModelMeter(self.usage_observer, "embedding", config.model) as meter:
+                vectors = await self._embed_remote(text_inputs, config, meter)
+            if self.get("embedding") != config:
+                raise RuntimeError("embedding_route_changed")
+            return vectors
 
     async def _embed_remote(
         self, text_inputs: Sequence[str], config: ModelRoleConfig, meter: ModelMeter
@@ -447,6 +613,8 @@ class ModelConfigurationService:
         if key := self._secrets.get("embedding"):
             headers["Authorization"] = f"Bearer {key}"
         async with httpx2.AsyncClient(timeout=config.timeout_seconds) as client:
+            await check_model_send()
+            meter.http_attempts += 1
             response = await client.post(
                 openai_compatible_endpoint(config.base_url, "embeddings"),
                 headers=headers,
@@ -463,43 +631,43 @@ class ModelConfigurationService:
             value = cast(dict[str, object], payload).get("data")
             if isinstance(value, list):
                 raw_data = cast(list[object], value)
-        data = [cast(dict[str, object], item) for item in raw_data if isinstance(item, dict)]
-        ordered = sorted(data, key=lambda item: int(cast(Any, item.get("index", 0))))
-        vectors = [item.get("embedding") for item in ordered]
-        if len(vectors) != len(text_inputs):
+        if len(raw_data) != len(text_inputs):
             raise RuntimeError(
                 f"embedding provider returned invalid vector count: "
-                f"expected {len(text_inputs)}, got {len(vectors)}"
+                f"expected {len(text_inputs)}, got {len(raw_data)}"
             )
-
-        parsed_vectors: list[list[float]] = []
-        for raw_vec in vectors:
+        # Never infer input position from response order or coerce an index.
+        parsed_vectors: dict[int, list[float]] = {}
+        dimension: int | None = None
+        for item in raw_data:
+            if not isinstance(item, dict):
+                raise RuntimeError("embedding provider returned invalid entry")
+            entry = cast(dict[str, object], item)
+            index = entry.get("index")
+            if (
+                type(index) is not int
+                or not 0 <= index < len(text_inputs)
+                or index in parsed_vectors
+            ):
+                raise RuntimeError("embedding provider returned invalid index")
+            raw_vec = entry.get("embedding")
             if not isinstance(raw_vec, list):
                 raise RuntimeError("embedding provider returned non-list vector")
-            vector = cast(list[object], raw_vec)
-            if len(vector) == 0 or len(vector) > 8192:
-                raise RuntimeError(f"embedding vector has invalid dimension: {len(vector)}")
-            parsed: list[float] = []
-            for val in vector:
-                if isinstance(val, bool) or not isinstance(val, (int, float)):
-                    raise RuntimeError("embedding vector contains non-numeric value")
-                fval = float(val)
-                if not math.isfinite(fval):
-                    raise RuntimeError("embedding vector contains non-finite value")
-                parsed.append(fval)
-            try:
-                norm = math.hypot(*parsed)
-            except OverflowError as err:
-                raise RuntimeError("embedding vector norm overflowed float") from err
-            if not math.isfinite(norm) or norm <= 1e-12:
-                raise RuntimeError("embedding vector norm is near-zero or non-finite")
-            parsed_vectors.append(parsed)
-        return parsed_vectors
+            parsed = parse_embedding_vector(cast(list[object], raw_vec), dimension)
+            if parsed is None:
+                raise RuntimeError("embedding provider returned invalid vector or dimension")
+            dimension = len(parsed)
+            parsed_vectors[index] = parsed
+        return [parsed_vectors[i] for i in range(len(text_inputs))]
 
     def embedding_fingerprint(self) -> str:
         return self.describe().opaque_fingerprint
 
     async def probe(self, role: ModelRole) -> dict[str, object]:
+        with model_scope(ModelTrace(owner="", purpose="probe")):
+            return await self._probe(role)
+
+    async def _probe(self, role: ModelRole) -> dict[str, object]:
         if role == "behavior_decision":
             raise ValueError("behavior decisions must be probed through BehaviorDecisionService")
         if role == "embedding":
@@ -649,7 +817,7 @@ class _AdmittedProvider:
         self,
         admission: ModelAdmission,
         route: str,
-        provider: LlmProvider,
+        provider: OpenAiCompatibleLlmProvider,
         *,
         role: str,
         model: str,
@@ -671,7 +839,7 @@ class _AdmittedProvider:
             ModelMeter(self._sink, self._role, self._model) as meter,
             self._admission.enter(self._route),
         ):
-            async for event in self._provider.stream(request):
+            async for event in self._provider.stream(request, meter=meter):
                 if isinstance(event, LlmResponseCompleted):
                     meter.usage = event.usage
                 yield event

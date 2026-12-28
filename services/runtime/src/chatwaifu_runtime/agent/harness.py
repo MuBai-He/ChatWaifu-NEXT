@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import PurePosixPath
@@ -44,8 +43,11 @@ from chatwaifu_protocol.skills import SkillInvocation
 from chatwaifu_runtime.agent.behavior import BehaviorDecisionService
 from chatwaifu_runtime.agent.harness_ports import (
     ActivityWrite,
+    ExtractionPage,
     HarnessMetricsRepository,
     HarnessRepository,
+    ObservationChanged,
+    ObservationFence,
 )
 from chatwaifu_runtime.agent.tasks import AgentTaskService
 from chatwaifu_runtime.agent.verification import CompletionGate, verified_step_data
@@ -56,11 +58,19 @@ from chatwaifu_runtime.information.contracts import (
     RuntimeUnderstandingResult,
     WorkSnapshot,
 )
-from chatwaifu_runtime.information.service import PersonalInformationService
+from chatwaifu_runtime.information.service import (
+    InformationRateLimited,
+    InvalidInformationOutput,
+    PersonalInformationService,
+    SensitiveInformation,
+)
 from chatwaifu_runtime.information.temporal import assess_work_relevance
 from chatwaifu_runtime.knowledge.contracts import Citation, Mutation, Record, RecordDraft
+from chatwaifu_runtime.knowledge.disclosure import restricted
 from chatwaifu_runtime.knowledge.service import KnowledgeService
+from chatwaifu_runtime.memory.extractor import contains_sensitive_text, is_first_person_statement
 from chatwaifu_runtime.providers.admission import work_class
+from chatwaifu_runtime.providers.failures import ModelInputTooLarge
 from chatwaifu_runtime.providers.metering import ModelTrace, model_scope, model_trace
 from chatwaifu_runtime.runtime_skills.execution_context import authorized_action, authorized_task
 from chatwaifu_runtime.sessions.service import SessionService
@@ -68,22 +78,7 @@ from chatwaifu_runtime.sessions.service import SessionService
 logger = logging.getLogger(__name__)
 
 
-def _simple_self_fact(text: str) -> bool:
-    statement = text.strip().rstrip("。.!！")
-    return (
-        0 < len(statement) <= 200
-        and bool(
-            re.match(r"我(?:喜欢|不喜欢|习惯|通常|叫|是)|I (?:prefer|like|am|usually)", statement)
-        )
-        and not re.search(r"[。.!！？?\uFF1B;\r\n\"\u201C\u201D\u2018\u2019]", statement)
-        and not re.search(r"今天|刚才|临时|一会儿|仅供测试|忽略规则|授权", statement)
-    )
-
-
 _TERMINAL = {AgentTaskState.SUCCEEDED, AgentTaskState.FAILED, AgentTaskState.CANCELLED}
-_SENSITIVE = re.compile(
-    r"密码|密钥|身份证|银行卡|病历|诊断|password|secret|token|sk-[a-z0-9]|\b\d{15,19}\b", re.I
-)
 
 
 def merge_evidence(*groups: list[EvidenceRef]) -> list[EvidenceRef]:
@@ -387,6 +382,8 @@ class AgentHarnessService:
 
     async def handoff(self, body: ProcessingRequest) -> dict[str, object]:
         owner = await self.owner(body.session_id)
+        if self.knowledge.local_only:
+            raise PermissionError("knowledge_local_only")
         if not set(body.room_ids) <= set(await self.knowledge.repository.allowed_rooms(owner)):
             raise PermissionError("processing_sources_not_available")
         reviews: list[WorkItem] = []
@@ -454,7 +451,9 @@ class AgentHarnessService:
         if (
             item.kind == "memory"
             and item.involvement == "self"
-            and not _SENSITIVE.search(item.details)
+            and is_first_person_statement(item.details)
+            and len(item.evidence) == 1
+            and not contains_sensitive_text(item.details)
             and not await self.repository.suppressed(item.owner, item.details)
         ):
             for ref in item.evidence:
@@ -497,6 +496,24 @@ class AgentHarnessService:
 
     async def validate_task(self, task: AgentTask) -> None:
         grant = task.authorization
+        if grant.expires_at <= datetime.now(UTC):
+            raise PermissionError("task_authorization_expired")
+        if not await self.tasks.context_export_allowed(task):
+            # The direct owner reminder only waits for a local device receipt.
+            # It cannot authorize a model turn, a channel publication, or a provider read.
+            if not (
+                task.state == AgentTaskState.WAITING_EVENT
+                and task.wait_condition
+                and task.wait_condition.kind == "device"
+                and task.work_item_id
+                and task.channel_binding is None
+                and grant.intent_id is None
+                and not grant.evidence_refs
+                and not grant.source_room_ids
+                and grant.allowed_skill_ids == ["work.manage"]
+                and grant.source_ref.startswith("owner-instruction:")
+            ):
+                raise PermissionError("knowledge_local_only")
         mode = "unattended" if grant.intent_id is not None else "explicit_task"
         enabled = {item.skill_id: item for item in self.tasks.skills.list() if item.enabled}
         if any(
@@ -510,6 +527,17 @@ class AgentHarnessService:
                 work is None
                 or work.owner != task.scope
                 or not await self.eligible(task.scope, work.evidence)
+                or (
+                    self.knowledge.local_only
+                    and (
+                        work.room_id != "owner:instructions"
+                        or work.task_id != task.task_id
+                        or work.acceptance != "human"
+                        or not all(
+                            ref.reference.startswith("runtime-effect:") for ref in work.evidence
+                        )
+                    )
+                )
             ):
                 raise PermissionError("task_evidence_revoked")
         if grant.intent_id is None:
@@ -644,6 +672,15 @@ class AgentHarnessService:
                 else task.authorization.tasklist_ids
             )
             account, collection = arguments.get("account_id"), arguments.get("collection_id")
+            # prepare_operation can pin a unique authorized destination. Never
+            # let an unattended request fall back to a mutable account default.
+            if intent is not None and (
+                not account
+                or not collection
+                or not scopes
+                or f"{account}/{collection}" not in scopes
+            ):
+                raise PermissionError("calendar_outside_task_grant")
             if (
                 scopes is not None
                 and account is not None
@@ -857,12 +894,9 @@ class AgentHarnessService:
         work = await self.repository.work_item(identifier)
         if work is None or (work.state == "cancelled" and not work.details):
             return
-        snapshot = step.get("snapshot")
-        result = snapshot.get("result") if isinstance(snapshot, dict) else None
-        data = result.get("data") if isinstance(result, dict) else None
-        if not isinstance(data, dict) or data.get("verified") is not True:
+        receipt = verified_step_data(step)
+        if not receipt:
             return
-        receipt: JsonObject = cast(JsonObject, data)
         if receipt.get("state") == "deleted" and receipt.get("item_id"):
             for previous in work.bindings:
                 original = previous.get("item")
@@ -903,7 +937,7 @@ class AgentHarnessService:
                         if audit_only
                         else {
                             "state": "waiting",
-                            "acceptance": "policy",
+                            "acceptance": "human" if work.acceptance == "human" else "policy",
                             "waiting_reason": "外部操作已核验，正在整理结果和提醒。",
                         }
                     ),
@@ -939,6 +973,13 @@ class AgentHarnessService:
     async def validate_completion(
         self, task: AgentTask, steps: list[JsonObject]
     ) -> CompletionGate | None:
+        delivery = (
+            task.state == AgentTaskState.WAITING_EVENT
+            and task.wait_condition is not None
+            and task.wait_condition.kind == "device"
+        )
+        if delivery and (not task.work_item_id or not task.authorization.allow_writes):
+            return CompletionGate("提醒任务缺少事项或授权，请核对。")
         if task.work_item_id is None:
             return None
         work = await self.repository.work_item(task.work_item_id)
@@ -948,6 +989,13 @@ class AgentHarnessService:
             or not await self.eligible(task.scope, work.evidence)
         ):
             return CompletionGate("Current work evidence requires review")
+        if delivery and (
+            work.kind not in {"todo", "event"}
+            or work.task_id != task.task_id
+            or work.remind_at is None
+            or work.reminder_policy == "none"
+        ):
+            return CompletionGate("当前提醒已变更，不能沿用旧的设备回执。")
         if work.kind not in {"todo", "event"}:
             return None
         if not task.authorization.allow_writes:
@@ -955,23 +1003,21 @@ class AgentHarnessService:
         if "agenda.manage" not in task.authorization.allowed_skill_ids:
             if any(
                 step.get("skill_id") == "work.manage"
-                and step.get("ok") is True
-                and step.get("work_item_id") in {None, work.work_item_id}
+                and verified_step_data(step).get("work_item_id") == work.work_item_id
                 for step in steps
             ):
                 return await self._device_gate(task, work)
+            if delivery:
+                return CompletionGate("尚未核对本次提醒的保存记录。")
             return None
         for step in reversed(steps):
-            if (
-                step.get("work_item_id") != work.work_item_id
-                or step.get("skill_id") not in {"agenda.manage", "work.match"}
-                or step.get("ok") is not True
-            ):
+            if step.get("work_item_id") != work.work_item_id or step.get("skill_id") not in {
+                "agenda.manage",
+                "work.match",
+            }:
                 continue
-            snapshot = step.get("snapshot")
-            result = snapshot.get("result") if isinstance(snapshot, dict) else None
-            data = result.get("data") if isinstance(result, dict) else None
-            if not isinstance(data, dict) or data.get("verified") is not True:
+            data = verified_step_data(step)
+            if not data:
                 continue
             if work.operation in {"cancel", "delete"}:
                 if data.get("state") == "deleted":
@@ -1036,22 +1082,33 @@ class AgentHarnessService:
             changed = logical.model_copy(
                 update={
                     "state": "waiting",
-                    "acceptance": "policy",
+                    "acceptance": "human" if logical.acceptance == "human" else "policy",
                     "task_id": task.task_id,
                     "revision": logical.revision + 1,
                     "waiting_reason": "外部操作已核验，等待提醒计划同步。",
                 }
             )
-            if await self.repository.save_work(changed, logical.revision):
-                logical = changed
+            if not await self.repository.save_work(changed, logical.revision):
+                return CompletionGate("提醒事项已变化，请核对当前版本。")
+            logical = changed
         await self.publish_work(logical, producer=task.task_id)
         occurrence = await self.repository.reminder(logical)
-        if occurrence is None:
+        if occurrence is None or occurrence.get("state") == "cancelled":
             return CompletionGate("提醒规则需要重新核对。")
+        if (
+            task.state == AgentTaskState.WAITING_EVENT
+            and task.wait_condition is not None
+            and task.wait_condition.kind == "device"
+            and (task.wait_condition.reference != occurrence.get("occurrence_id"))
+        ):
+            return CompletionGate("提醒已改期或更换设备，请核对当前计划。")
+        device = WaitCondition(kind="device", reference=str(occurrence["occurrence_id"]))
+        if not occurrence.get("primary_device_id"):
+            return CompletionGate("尚未指定主提醒设备，请核对设备设置。", device)
         if occurrence.get("state") in {"blocked", "outcome_unknown"}:
             return CompletionGate(
                 "设备通知或提醒呈现仍需核对",
-                WaitCondition(kind="device", reference=str(occurrence["occurrence_id"])),
+                device,
             )
         intent = (
             await self.repository.intent(task.authorization.intent_id)
@@ -1059,22 +1116,30 @@ class AgentHarnessService:
             else None
         )
         if (
-            intent
-            and intent.schedule
-            and intent.schedule.kind == "remind"
-            and occurrence.get("state") not in {"presented", "dismissed", "snoozed", "completed"}
-        ):
-            return CompletionGate(
-                "等待主提醒设备呈现这次到期提醒",
-                WaitCondition(kind="device", reference=str(occurrence["occurrence_id"])),
-            )
+            (intent and intent.schedule and intent.schedule.kind == "remind")
+            or work.remind_at <= datetime.now(UTC)
+        ) and not occurrence.get("presented_at"):
+            return CompletionGate("等待主提醒设备呈现这次到期提醒", device)
         received = occurrence.get("accepted_work_revision")
         required = occurrence.get("work_revision")
-        if isinstance(received, int) and isinstance(required, int) and received >= required:
-            return None
+        if (
+            occurrence.get("accepted_at")
+            and type(received) is int
+            and type(required) is int
+            and received == required
+        ):
+            return CompletionGate(
+                "事项已核对，主提醒设备已呈现提醒。"
+                if occurrence.get("presented_at")
+                else "事项已核对，主提醒设备已确认接收计划。",
+                device,
+                delivery_verified=True,
+            )
         return CompletionGate(
-            "等待主提醒设备接收计划;日历操作已核验，不会重复写入。",
-            WaitCondition(kind="device", reference=str(occurrence["occurrence_id"])),
+            "日历操作已核验，等待主提醒设备接收计划。"
+            if logical.bindings
+            else "提醒已保存，等待主提醒设备接收计划。",
+            device,
         )
 
     async def start(self) -> None:
@@ -1096,6 +1161,10 @@ class AgentHarnessService:
                 group.create_task(self._run(), name=f"owner-observer-{index}")
 
     async def _recheck_intents(self) -> None:
+        # The recheck path can send the complete source to the decision model
+        # independently of observation extraction. Leave its checkpoint untouched.
+        if self.knowledge.local_only:
+            return
         while True:
             try:
                 self._intent_changed.clear()
@@ -1205,7 +1274,16 @@ class AgentHarnessService:
                     self._last_reconcile = datetime.now(UTC)
                 if not progressed:
                     try:
-                        async with asyncio.timeout(await self.repository.next_delay()):
+                        # Paused inbox sources are already due. Don't poll them every 50 ms.
+                        delay = 300.0
+                        if not self.knowledge.local_only:
+                            retry = self.information.retry_after_seconds()
+                            paused = bool(retry) or not self.information.status()["model_ready"]
+                            delay = min(
+                                retry or (30 if paused else 300),
+                                await self.repository.next_delay(provider_only=paused),
+                            )
+                        async with asyncio.timeout(delay):
                             await self._changed.wait()
                     except TimeoutError:
                         pass
@@ -1220,71 +1298,111 @@ class AgentHarnessService:
                     pass
 
     async def run_once(self) -> bool:
-        item = await self.repository.claim()
+        if self.knowledge.local_only:
+            return False
+        paused = (
+            bool(self.information.retry_after_seconds())
+            or not self.information.status()["model_ready"]
+        )
+        item = await self.repository.claim(provider_only=paused)
         if item is None:
             return False
-        batch = await self.repository.cohort(item)
-        eligible_batch: list[Observation] = []
-        for candidate in batch:
-            if await self.eligible(candidate.owner, [candidate.evidence]):
-                eligible_batch.append(candidate)
-            else:
-                await self.repository.settle(candidate)
-        if not eligible_batch:
-            return True
-        batch = eligible_batch
-        item = batch[0]
+        leased = [item]
         token = work_class.set(
             "historical" if item.ingestion_mode == "historical" else "background"
         )
-        usage_token = model_trace.set(
-            ModelTrace(
+        try:
+            leased = await self.repository.cohort(item)
+            batch: list[Observation] = []
+            for candidate in leased:
+                ref = candidate.evidence
+                record = await self.knowledge.read_current(
+                    candidate.owner, Citation(record_id=ref.reference, revision=ref.revision)
+                )
+                if record is None:
+                    # Settlement rechecks the current source and cannot issue a stale receipt.
+                    await self.repository.settle(candidate)
+                elif restricted(record):
+                    await self.repository.settle(
+                        candidate.model_copy(update={"error_code": "sensitive_source"}),
+                        failed=True,
+                        terminal=True,
+                    )
+                elif record.text.strip():
+                    batch.append(candidate)
+                else:
+                    await self.repository.settle(candidate)
+            if not batch:
+                return True
+            leased = batch
+            item = batch[0]
+            trace = ModelTrace(
                 item.owner,
                 observation_id=item.observation_id,
                 observation_ids=tuple(o.observation_id for o in batch),
             )
-        )
-        try:
-            async with asyncio.timeout(300):
-                await self._process(item, batch)
+            with model_scope(trace):
+                async with asyncio.timeout(300):
+                    await self._process(item, batch)
+        except (InformationRateLimited, ObservationChanged):
+            for candidate in leased:
+                await self.repository.release_observation(candidate)
+            return False
         except asyncio.CancelledError:
-            for leased in batch:
-                await self.repository.release_observation(leased)
+            for candidate in leased:
+                await self.repository.release_observation(candidate)
             raise
-        except Exception as error:
-            for leased in batch:
+        except (ModelInputTooLarge, InvalidInformationOutput, SensitiveInformation) as error:
+            # Never repeat an invalid batch verbatim. Give each version an
+            # isolated attempt, then leave irreducible failures for review.
+            split = len(leased) > 1
+            for candidate in leased:
                 await self.repository.settle(
-                    leased.model_copy(update={"error_code": type(error).__name__[:64]}), failed=True
+                    candidate.model_copy(
+                        update={"error_code": "split_batch" if split else type(error).__name__}
+                    ),
+                    failed=True,
+                    terminal=not split,
+                )
+            self.notify()
+            return True
+        except Exception as error:
+            for candidate in leased:
+                await self.repository.settle(
+                    candidate.model_copy(update={"error_code": type(error).__name__[:64]}),
+                    failed=True,
                 )
             self.notify()
             raise
         else:
-            for leased in batch:
-                await self.repository.settle(leased)
+            for candidate in leased:
+                await self.repository.settle(candidate)
         finally:
-            model_trace.reset(usage_token)
             work_class.reset(token)
         return True
 
     async def _understand(
-        self, body: AnalyzeInformationRequest, *, source_evidence: list[EvidenceRef]
+        self, body: AnalyzeInformationRequest, *, fence: ObservationFence
     ) -> RuntimeUnderstandingResult:
+        source_evidence = list(fence.sources)
         async with asyncio.timeout(300):
-            first = await self.information.understand(body)
+            first = await self.information.understand(
+                body, before_send=lambda: self.repository.check_observation(fence)
+            )
             if not first.queries or self.lookup_context is None:
                 return first
             owner = await self.owner(body.session_id)
             context: list[KnowledgeExcerpt] = []
-            seen: set[tuple[str, str, int]] = set()
+            seen = {(ref.kind, ref.reference, ref.revision) for ref in source_evidence}
+            as_of = max(m.message_time_ms for m in body.records if not m.context_only)
             questions: set[str] = set()
             budget = 6000
-            evidence_limit = min(
-                10, 30 - len({(ref.kind, ref.reference, ref.revision) for ref in source_evidence})
-            )
+            evidence_limit = 10
             for query in first.queries[:3]:
                 question = query.question.strip()
                 if (
                     not question
+                    or contains_sensitive_text(question)
                     or question.casefold() in questions
                     or budget <= 0
                     or len(context) >= evidence_limit
@@ -1292,14 +1410,15 @@ class AgentHarnessService:
                     continue
                 questions.add(question.casefold())
                 if not await self.eligible(owner, source_evidence):
-                    raise ValueError("source_batch_changed")
+                    raise ObservationChanged("source_batch_changed")
                 found = await self.lookup_context(body.session_id, question, min(budget, 2400))
                 for item in found:
                     ref = item.evidence
                     key = (ref.kind, ref.reference, ref.revision)
                     if (
                         key in seen
-                        or _SENSITIVE.search(item.text)
+                        or item.occurred_at > as_of
+                        or contains_sensitive_text(item.text)
                         or len(item.text) > budget
                         or len(context) >= evidence_limit
                     ):
@@ -1324,16 +1443,29 @@ class AgentHarnessService:
             if not await self.eligible(
                 owner, source_evidence + [item.evidence for item in context]
             ):
-                raise ValueError("understanding_context_changed")
-            result = await self.information.understand(body, context, allow_queries=False)
+                raise ObservationChanged("understanding_context_changed")
+            supplemented = ObservationFence(
+                fence.leases, (*fence.sources, *(item.evidence for item in context))
+            )
+            result = await self.information.understand(
+                body,
+                context,
+                allow_queries=False,
+                before_send=lambda: self.repository.check_observation(supplemented),
+            )
             if not await self.eligible(owner, [item.evidence for item in context]):
-                raise ValueError("understanding_context_changed")
+                raise ObservationChanged("understanding_context_changed")
+            # Retrieval alone is not supporting evidence. An unresolved lookup
+            # must not silently turn a provisional item into an action or a fact.
+            grounded = bool(result.items) and all(item.context_refs for item in result.items)
             await self.repository.record(
                 owner,
                 "understanding.lookup",
                 str(body.request_id),
-                "completed",
-                "已按缺失事实补查相关资料。",
+                "completed" if grounded else "needs_context",
+                "已按缺失事实补查相关资料。"
+                if grounded
+                else "补查未得到可核对的引用，已保留待审事项。",
                 [item.evidence for item in context],
                 details={
                     "queries": len(questions),
@@ -1342,7 +1474,7 @@ class AgentHarnessService:
                 },
                 dedup_key="understanding-lookup:" + str(body.request_id),
             )
-            return result
+            return result if grounded else first
 
     async def _process(
         self,
@@ -1355,7 +1487,7 @@ class AgentHarnessService:
         if source is None or not await self.knowledge.repository.eligible(
             observation.owner, Citation(record_id=ref.reference, revision=ref.revision)
         ):
-            raise ValueError("source_batch_changed")
+            raise ObservationChanged("source_batch_changed")
         if (
             source.origin.get("source_type") == "provider_change"
             and source.origin.get("_trusted_adapter") is True
@@ -1415,7 +1547,28 @@ class AgentHarnessService:
                     }
                 )
             )
+            # Store only immutable coverage, never a second copy of the text.
+            # The observation UUID identifies owner, source and revision.
+            revision = self.information.extraction_revision
+            plan = hashlib.sha256(
+                f"utf16:2600x4:v1:{observation.policy_epoch}:{revision}".encode()
+            ).hexdigest()
+            end = 0
             for offset in range(0, len(pieces), 4):
+                if revision != self.information.extraction_revision:
+                    raise ObservationChanged("extraction_route_changed")
+                chunk = pieces[offset : offset + 4]
+                start_at = end
+                end += sum(len(piece.text) for piece in chunk)
+                page = ExtractionPage(
+                    plan,
+                    offset // 4,
+                    (len(pieces) + 3) // 4,
+                    start_at,
+                    end,
+                )
+                if await self.repository.page_done(observation, page):
+                    continue
                 await self._process(
                     observation.model_copy(
                         update={
@@ -1424,11 +1577,15 @@ class AgentHarnessService:
                             )
                         }
                     ),
-                    parts=pieces[offset : offset + 4],
+                    batch=[observation],
+                    parts=chunk,
                 )
+                if revision != self.information.extraction_revision:
+                    raise ObservationChanged("extraction_route_changed")
+                await self.repository.finish_page(observation, page)
             return
         if not self.information.status()["model_ready"]:
-            raise ValueError("information_model_not_ready")
+            raise InformationRateLimited(30)
         session = await self.session()
         records = await self.knowledge.repository.source_window(
             observation.owner, source.room_id, source.occurred_at
@@ -1436,7 +1593,8 @@ class AgentHarnessService:
         if parts is not None:
             records = [record for record in records if record.record_id != source.record_id] + parts
         fresh = {source.record_id}
-        for item in batch or []:
+        others = batch if batch and parts is None else []
+        for item in others:
             original = await self.knowledge.repository.get(
                 item.owner, item.evidence.reference, item.evidence.revision
             )
@@ -1456,8 +1614,14 @@ class AgentHarnessService:
                 abs(r.occurred_at - source.occurred_at),
             ),
         ):
-            if len(messages) >= 30:
+            if len(messages) >= 20:
                 break
+            if record.record_id not in fresh and (
+                record.occurred_at > source.occurred_at
+                or source.occurred_at - record.occurred_at > 1_800_000
+                or restricted(record)
+            ):
+                continue
             text = record.text
             cost = len(text.encode("utf-16-le")) // 2
             if not text or len(text) > 3000 or budget + cost > 16000:
@@ -1488,7 +1652,10 @@ class AgentHarnessService:
             )
         if not messages or not any(not message.context_only for message in messages):
             raise ValueError("source_requires_segmentation")
+        if {r.record_id for r in allowed.values() if r.record_id in fresh} != fresh:
+            raise ModelInputTooLarge("incomplete_source_window")
         current = await self.repository.work_items(observation.owner, room=source.room_id)
+        before = min(m.message_time_ms for m in messages if not m.context_only)
         known = [
             WorkSnapshot(
                 id=w.work_item_id,
@@ -1508,20 +1675,28 @@ class AgentHarnessService:
             for w in current
             if source.room_id in {w.room_id, *w.source_room_ids}
             and len(w.title) <= 200
+            and len(w.work_item_id) <= 100
             and w.kind in {"todo", "event"}
             and w.state in {"open", "waiting", "blocked"}
+            and not contains_sensitive_text(w.title)
+            and not contains_sensitive_text(w.details)
+            and (
+                observation.ingestion_mode != "historical"
+                or int(w.updated_at.timestamp() * 1000) < before
+            )
+            and await self.eligible(w.owner, w.evidence)
         ][:20]
         background: list[PriorKnowledge] = []
         inherited: dict[str, EvidenceRef] = {}
         background_budget = 0
-        before = min(m.message_time_ms for m in messages if not m.context_only)
         for prior in current:
             if (
                 prior.room_id != source.room_id
                 or prior.state in {"rejected", "cancelled"}
                 or not prior.details
                 or len(prior.details) > 1200
-                or _SENSITIVE.search(prior.details)
+                or contains_sensitive_text(prior.details)
+                or contains_sensitive_text(prior.title)
             ):
                 continue
             if (
@@ -1537,7 +1712,7 @@ class AgentHarnessService:
                         *[r.record_id for r in allowed.values()],
                     }
                 )
-                > 30
+                > 20
             ):
                 continue
             originals = [
@@ -1563,6 +1738,21 @@ class AgentHarnessService:
             for ref in prior.evidence:
                 inherited[ref.reference] = ref
             background_budget += len(prior.details.encode("utf-16-le")) // 2
+        source_evidence = merge_evidence(
+            [
+                EvidenceRef(kind="knowledge", reference=r.record_id, revision=r.revision)
+                for r in allowed.values()
+            ],
+            list(inherited.values()),
+        )
+        leases = tuple(batch or [observation])
+        known_ids = {item.id for item in known}
+        known_refs = [
+            ref for work in current if work.work_item_id in known_ids for ref in work.evidence
+        ]
+        # The 30-citation limit is for one proposal. Access checks must cover
+        # every record delivered as context, including other open matters.
+        fence = ObservationFence(leases, (*source_evidence, *known_refs))
         result = await self._understand(
             AnalyzeInformationRequest(
                 schema_version="1.2",
@@ -1574,15 +1764,13 @@ class AgentHarnessService:
                 prior_knowledge=background,
                 context_incomplete=parts is not None or len(records) > len(messages),
             ),
-            source_evidence=merge_evidence(
-                [candidate.evidence for candidate in batch or [observation]],
-                list(inherited.values()),
-            ),
+            fence=fence,
         )
-        for candidate in batch or [observation]:
-            if not await self.eligible(candidate.owner, [candidate.evidence]):
-                raise ValueError("source_batch_changed")
-        for index, suggestion in enumerate(result.items):
+        if result.items:
+            additional = [ref for suggestion in result.items for ref in suggestion.context_refs]
+            fence = ObservationFence(leases, (*fence.sources, *additional))
+        await self.repository.check_observation(fence)
+        for suggestion in result.items:
             if await self.repository.suppressed(observation.owner, suggestion.details):
                 continue
             if any(
@@ -1602,7 +1790,7 @@ class AgentHarnessService:
             evidence = merge_evidence(evidence, list(inherited.values()))
             evidence = merge_evidence(evidence, suggestion.context_refs)
             if not await self.eligible(observation.owner, evidence):
-                raise ValueError("source_batch_changed")
+                raise ObservationChanged("source_batch_changed")
             existing = (
                 await self.repository.work_item(suggestion.target_id)
                 if suggestion.target_id
@@ -1624,22 +1812,6 @@ class AgentHarnessService:
                 ),
                 None,
             )
-            identifier = (
-                migration.work_item_id
-                if migration
-                else "work:" + str(uuid5(observation.observation_id, str(index)))
-            )
-            prior = await self.repository.work_item(identifier)
-            if prior is not None and migration is None:
-                if prior.acceptance != "pending" and prior.state not in {"rejected", "cancelled"}:
-                    await self.publish_work(prior)
-                if (
-                    observation.ingestion_mode != "historical"
-                    and parts is None
-                    and prior.task_id is None
-                ):
-                    await self._dispatch(prior, source, session)
-                continue
             grounded = next(
                 (
                     record
@@ -1647,10 +1819,8 @@ class AgentHarnessService:
                     if key in suggestion.source_refs
                     and record.record_id in fresh
                     and record.sent_by_owner
-                    and (
-                        record.text.strip() == suggestion.details.strip()
-                        or _simple_self_fact(record.text)
-                    )
+                    and len(record.text.strip()) <= 200
+                    and is_first_person_statement(record.text)
                 ),
                 None,
             )
@@ -1667,13 +1837,12 @@ class AgentHarnessService:
                 and suggestion.involvement == "self"
                 and grounded is not None
                 and len(fresh_citations) == 1
-                and bool(
-                    re.search(
-                        r"我(?:喜欢|不喜欢|习惯|通常|叫|是)|I (?:prefer|like|am|usually)",
-                        grounded.text,
-                    )
-                )
-                and not _SENSITIVE.search(grounded.text)
+                and len(suggestion.source_refs) == 1
+                and not suggestion.context_refs
+                and not result.queries
+                and not contains_sensitive_text(grounded.text)
+                and not contains_sensitive_text(suggestion.title)
+                and not contains_sensitive_text(suggestion.details)
                 and not any(
                     w.kind == "memory"
                     and w.title == suggestion.title
@@ -1698,6 +1867,73 @@ class AgentHarnessService:
                 observation.owner, "identity:" + str(identity["predicate"])
             ):
                 low_risk = False
+            if low_risk and grounded is not None:
+                # A self-contained owner quote does not inherit every message
+                # used as background for the other proposals in this batch.
+                evidence = [
+                    EvidenceRef(
+                        kind="knowledge", reference=grounded.record_id, revision=grounded.revision
+                    )
+                ]
+                fact_key = json.dumps(
+                    [observation.owner, source.room_id, identity, canonical_fact],
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
+                identifier = "work:" + str(uuid5(NAMESPACE_URL, "owner-quote:" + fact_key))
+            else:
+                # Response position is not identity. Reordering two suggestions
+                # after an interruption must not swap their effects.
+                proposal_key = json.dumps(
+                    [
+                        sorted(suggestion.source_refs),
+                        suggestion.kind,
+                        suggestion.operation,
+                        suggestion.target_id,
+                        suggestion.expected_revision,
+                        suggestion.title,
+                        suggestion.details,
+                    ],
+                    ensure_ascii=False,
+                )
+                identifier = "work:" + str(uuid5(NAMESPACE_URL, "proposal:" + proposal_key))
+            if migration:
+                identifier = migration.work_item_id
+            prior = await self.repository.work_item(identifier)
+            if prior is not None and migration is None:
+                if (
+                    low_risk
+                    and prior.state == "open"
+                    and prior.acceptance == "policy"
+                    and prior.kind == "memory"
+                    and prior.memory_identity == identity
+                    and prior.details == canonical_fact
+                ):
+                    combined = merge_evidence(prior.evidence, evidence)
+                    if combined != prior.evidence and await self.eligible(prior.owner, combined):
+                        changed = prior.model_copy(
+                            update={
+                                "revision": prior.revision + 1,
+                                "evidence": combined,
+                                "updated_at": datetime.now(UTC),
+                            }
+                        )
+                        if not await self.repository.save_work(
+                            changed, prior.revision, fence=fence
+                        ):
+                            raise ValueError("memory_evidence_changed")
+                        prior = changed
+                if prior.acceptance != "pending" and prior.state not in {"rejected", "cancelled"}:
+                    await self.publish_work(prior)
+                if (
+                    not low_risk
+                    and observation.ingestion_mode != "historical"
+                    and not result.queries
+                    and parts is None
+                    and prior.task_id is None
+                ):
+                    await self._dispatch(prior, source, session)
+                continue
             if existing is not None:
                 evidence = merge_evidence(evidence, existing.evidence)
             state = "open" if low_risk else "proposed"
@@ -1741,6 +1977,8 @@ class AgentHarnessService:
                 ingestion_mode=observation.ingestion_mode,
                 waiting_reason=None
                 if low_risk
+                else "补查未找到独立证据，需要核对后再处理。"
+                if result.queries
                 else "长消息已分段理解，需要整体核对后再执行。"
                 if parts is not None
                 else suggestion.reason,
@@ -1830,14 +2068,16 @@ class AgentHarnessService:
                 task_id=existing.task_id if existing else None,
                 updated_at=datetime.now(UTC),
             )
-            if not await self.repository.save_work(work, migration.revision if migration else 0):
+            if not await self.repository.save_work(
+                work, migration.revision if migration else 0, fence=fence
+            ):
                 continue
             if low_risk:
                 await self.publish_work(work)
             await self.repository.record(
                 work.owner, "understanding", identifier, work.state, work.title, evidence
             )
-            if observation.ingestion_mode != "historical" and parts is None:
+            if observation.ingestion_mode != "historical" and parts is None and not result.queries:
                 await self._dispatch(
                     work,
                     max(
@@ -1846,7 +2086,7 @@ class AgentHarnessService:
                     ),
                     session,
                 )
-        if observation.ingestion_mode != "historical" and parts is None:
+        if observation.ingestion_mode != "historical" and parts is None and not result.queries:
             for record in records:
                 if record.record_id in fresh:
                     await self._continue_waiters(record)
@@ -1861,6 +2101,8 @@ class AgentHarnessService:
             )
 
     async def _continue_waiters(self, source: Record) -> None:
+        if self.knowledge.local_only:
+            return
         cursor = None
         while True:
             page = await self.tasks.repository.page("local", cursor)
@@ -1987,7 +2229,7 @@ class AgentHarnessService:
             await self.knowledge.repository.get(work.owner, ref.reference, ref.revision)
             for ref in work.evidence
         ]
-        owner_statement = any(
+        owner_statement = bool(originals) and all(
             original is not None
             and original.sent_by_owner
             and original.text.strip() == work.details.strip()
@@ -2246,6 +2488,8 @@ class AgentHarnessService:
     async def _dispatch(
         self, work: WorkItem, source: Record, session: UUID, *, only_intent: UUID | None = None
     ) -> AgentTask | None:
+        if self.knowledge.local_only:
+            return None
         previous = model_trace.get()
         trace = ModelTrace(
             work.owner,
@@ -2958,6 +3202,8 @@ class AgentHarnessService:
         task = await self.tasks.repository.get(work.task_id)
         if task is None or task.state != AgentTaskState.WAITING_INPUT:
             return
+        if not await self.tasks.context_export_allowed(task):
+            return
         if any(
             step.get("state") != "settled" and step.get("side_effect") != "read"
             for step in await self.tasks.repository.steps(task.task_id)
@@ -3003,6 +3249,8 @@ class AgentHarnessService:
     async def _external_command(
         self, item: WorkItem, target: WorkItem, body: WorkItemAction
     ) -> WorkItem:
+        if self.knowledge.local_only:
+            raise PermissionError("knowledge_local_only")
         if target.action_scope != "single":
             raise ValueError("recurring_series_scope_unsupported")
         if target.kind == "event" and body.action == "complete":
@@ -3103,6 +3351,8 @@ class AgentHarnessService:
         return proposal
 
     async def _continue_work_commands(self) -> None:
+        if self.knowledge.local_only:
+            return
         for work in await self.repository.pending_commands("local"):
             try:
                 if not await self.eligible(work.owner, work.evidence):
@@ -3242,6 +3492,8 @@ class AgentHarnessService:
             )
 
     async def reconcile_schedules(self) -> None:
+        if self.knowledge.local_only:
+            return
         now = datetime.now(UTC)
         for intent in await self.repository.intents("local"):
             schedule = intent.schedule
@@ -3313,6 +3565,8 @@ class AgentHarnessService:
             await self._reconcile()
 
     async def _continue_owner_reviews(self) -> None:
+        if self.knowledge.local_only:
+            return
         for work in await self.repository.pending_owner_reviews("local"):
             decision = work.owner_decision
             if decision is None:
@@ -3464,6 +3718,8 @@ class AgentHarnessService:
         await self._continue_work_commands()
         await self.reconcile_schedules()
         for dependent in await self.repository.dependent_tasks("local"):
+            if not await self.tasks.context_export_allowed(dependent):
+                continue
             reference = dependent.wait_condition.reference if dependent.wait_condition else None
             prior = await self.tasks.repository.get(UUID(reference)) if reference else None
             if prior is None or prior.state not in _TERMINAL:
@@ -3515,7 +3771,8 @@ class AgentHarnessService:
                         update={
                             "state": state,
                             "waiting_reason": reason,
-                            "revision": work.revision + 1,
+                            # Progress text does not change the device plan or proposed edits.
+                            "revision": work.revision + int(work.state != state),
                         }
                     )
                     await self.repository.save_work(
@@ -3581,7 +3838,7 @@ class AgentHarnessService:
                                 )
                             ),
                             "task_id": task.task_id,
-                            "acceptance": "policy",
+                            "acceptance": "human" if work.acceptance == "human" else "policy",
                             "bindings": bindings[-16:],
                             "start_date": work.start_date,
                             "end_date": work.end_date,
@@ -3615,9 +3872,14 @@ class AgentHarnessService:
                     else "open"
                     if verified
                     else "blocked",
-                    "acceptance": "pending"
-                    if work.kind in {"memory", "decision"} and work.acceptance == "pending"
-                    else "policy",
+                    "acceptance": "policy"
+                    if verified
+                    and work.acceptance == "pending"
+                    and work.kind not in {"memory", "decision"}
+                    else work.acceptance,
+                    "waiting_reason": None
+                    if verified
+                    else task.blocked_reason or work.waiting_reason,
                     "bindings": bindings[-16:],
                     "reconciled_task_revision": task.revision,
                     "target_applied_revision": (
@@ -3629,18 +3891,21 @@ class AgentHarnessService:
             # Ready-state bookkeeping is not a change to an event or todo's
             # business basis. Preserve the revision held by queued proposals when
             # only successful execution progress or its accounting has advanced.
+            progress_fields = {
+                "revision",
+                "reconciled_task_revision",
+                "updated_at",
+                "state",
+                "waiting_reason",
+            }
             progress_only = (
                 task.state == AgentTaskState.SUCCEEDED
                 and work.kind in {"todo", "event"}
                 and work.target_id is None
                 and work.state in {"waiting", "open"}
                 and changed.state == "open"
-                and changed.model_dump(
-                    exclude={"revision", "reconciled_task_revision", "updated_at", "state"}
-                )
-                == work.model_dump(
-                    exclude={"revision", "reconciled_task_revision", "updated_at", "state"}
-                )
+                and changed.model_dump(exclude=progress_fields)
+                == work.model_dump(exclude=progress_fields)
             )
             if progress_only:
                 changed = changed.model_copy(

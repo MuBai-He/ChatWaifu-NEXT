@@ -17,6 +17,7 @@ from chatwaifu_runtime.providers.contracts import LlmProvider
 class CompletionGate:
     reason: str
     wait_condition: WaitCondition | None = None
+    delivery_verified: bool = False
 
 
 class CompletionDecision(BaseModel):

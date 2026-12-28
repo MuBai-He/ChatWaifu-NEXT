@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import cast
 from uuid import UUID
 
 from chatwaifu_protocol.photo_memory import SavedPhoto
 
+from chatwaifu_runtime.embedding_vectors import parse_embedding_vector
 from chatwaifu_runtime.persistence.database import Database
 from chatwaifu_runtime.persistence.photo_mapping import saved_photo_from_row
 from chatwaifu_runtime.photo_memory.ports import PhotoSemanticPersistencePort
@@ -19,11 +18,48 @@ from chatwaifu_runtime.photo_memory.ports import PhotoSemanticPersistencePort
 logger = logging.getLogger(__name__)
 
 
+# Read the source snapshot without loading retained image bytes.
+_PHOTO_COLUMNS = """
+    p.photo_id, p.sha256, p.mime_type, p.byte_size, p.width, p.height, p.title,
+    p.description, p.confidence, p.keywords, p.caption, p.received_at, p.saved_at,
+    p.source_connection_id, p.source_session_id, p.source_turn_id, p.source_generation_id,
+    p.captured_at, p.captured_at_offset, p.original_width, p.original_height,
+    p.original_mime_type, p.user_annotations_json
+"""
+
+
 class SQLitePhotoSemanticAdapter(PhotoSemanticPersistencePort):
     """Scoped index reads and transactional writes only; no provider calls or ranking."""
 
     def __init__(self, database: Database) -> None:
         self._database = database
+
+    async def projection_snapshot(
+        self,
+        scope: str,
+        character_id: str,
+        photo: SavedPhoto,
+        representation: str,
+        vector_space_id: str,
+    ) -> tuple[bool, list[float] | None]:
+        """Distinguish an obsolete source (skip) from a cache miss (encode)."""
+        row = await self._database.fetchone(
+            f"""
+            SELECT {_PHOTO_COLUMNS}, e.vector_json
+            FROM photo_assets p LEFT JOIN photo_embeddings e
+              ON e.photo_id = p.photo_id AND e.representation = ? AND e.vector_space_id = ?
+              AND e.principal_scope = p.principal_scope AND e.character_id = p.character_id
+            WHERE p.photo_id = ? AND p.principal_scope = ? AND p.character_id = ?
+            """,
+            (representation, vector_space_id, str(photo.photo_id), scope, character_id),
+        )
+        if row is None or saved_photo_from_row(row) != photo:
+            return False, None
+        try:
+            value: object = json.loads(row["vector_json"]) if row["vector_json"] else None
+        except (ValueError, TypeError):
+            value = None
+        return True, parse_embedding_vector(value)
 
     async def upsert_embedding(
         self,
@@ -39,10 +75,19 @@ class SQLitePhotoSemanticAdapter(PhotoSemanticPersistencePort):
         *,
         guard: Callable[[], bool] | None = None,
         expected_annotation_count: int | None = None,
+        expected_photo: SavedPhoto | None = None,
     ) -> bool:
         now = datetime.now(UTC).isoformat()
         vector_json = json.dumps(vector)
         async with self._database.transaction() as conn:
+            if expected_photo is not None:
+                rows = await conn.execute_fetchall(
+                    f"SELECT {_PHOTO_COLUMNS} FROM photo_assets p WHERE p.photo_id = ?",
+                    (str(photo_id),),
+                )
+                row = next(iter(rows), None)
+                if row is None or saved_photo_from_row(row) != expected_photo:
+                    return False
             if guard is not None and not guard():
                 return False
             cursor = await conn.execute(
@@ -61,8 +106,7 @@ class SQLitePhotoSemanticAdapter(PhotoSemanticPersistencePort):
                   AND p.character_id = ?
                   AND p.sha256 = ?
                   AND (? IS NULL OR json_array_length(p.user_annotations_json) = ?)
-                ON CONFLICT(photo_id, representation) DO UPDATE SET
-                    vector_space_id = excluded.vector_space_id,
+                ON CONFLICT(photo_id, representation, vector_space_id) DO UPDATE SET
                     model_fingerprint = excluded.model_fingerprint,
                     route_generation = excluded.route_generation,
                     vector_json = excluded.vector_json,
@@ -125,23 +169,11 @@ class SQLitePhotoSemanticAdapter(PhotoSemanticPersistencePort):
             results: list[tuple[UUID, list[float]]] = []
             for row in rows:
                 try:
-                    raw_vec = cast(object, json.loads(str(row["vector_json"])))
-                    if isinstance(raw_vec, list):
-                        parsed: list[float] = []
-                        valid = True
-                        for item in cast(list[object], raw_vec):
-                            if isinstance(item, bool) or not isinstance(item, (int, float)):
-                                valid = False
-                                break
-                            fval = float(item)
-                            if not math.isfinite(fval):
-                                valid = False
-                                break
-                            parsed.append(fval)
-                        if valid and parsed:
-                            results.append((UUID(str(row["photo_id"])), parsed))
-                except Exception as err:
-                    logger.warning("corrupt vector_json for photo %s: %s", row["photo_id"], err)
+                    parsed = parse_embedding_vector(json.loads(row["vector_json"]))
+                    if parsed is not None:
+                        results.append((UUID(str(row["photo_id"])), parsed))
+                except (ValueError, TypeError):
+                    logger.warning("invalid stored photo embedding")
             return results
 
     async def count_embeddings(
@@ -195,13 +227,8 @@ class SQLitePhotoSemanticAdapter(PhotoSemanticPersistencePort):
                 scope = str(p["principal_scope"])
                 char_id = str(p["character_id"])
                 c2 = await conn.execute(
-                    """
-                    SELECT p.principal_scope, p.character_id, p.photo_id, p.sha256, p.mime_type,
-                        p.byte_size, p.width, p.height, p.title, p.description, p.confidence,
-                        p.keywords, p.caption, p.received_at, p.saved_at, p.source_connection_id,
-                        p.source_session_id, p.source_turn_id, p.source_generation_id,
-                        p.captured_at, p.captured_at_offset, p.original_width, p.original_height,
-                        p.original_mime_type, p.user_annotations_json
+                    f"""
+                    SELECT p.principal_scope, p.character_id, {_PHOTO_COLUMNS}
                     FROM photo_assets p
                     WHERE p.principal_scope = ? AND p.character_id = ?
                     ORDER BY p.saved_at ASC
@@ -267,13 +294,8 @@ class SQLitePhotoSemanticAdapter(PhotoSemanticPersistencePort):
         limit = max(1, min(200, limit))
         async with self._database.transaction() as conn:
             cursor = await conn.execute(
-                """
-                SELECT p.photo_id, p.sha256, p.mime_type, p.byte_size, p.width, p.height, p.title,
-                    p.description, p.confidence, p.keywords, p.caption, p.received_at, p.saved_at,
-                    p.source_connection_id, p.source_session_id, p.source_turn_id,
-                    p.source_generation_id,
-                    p.captured_at, p.captured_at_offset, p.original_width, p.original_height,
-                    p.original_mime_type, p.user_annotations_json
+                f"""
+                SELECT {_PHOTO_COLUMNS}
                 FROM photo_assets p
                 LEFT JOIN photo_embeddings e
                     ON e.photo_id = p.photo_id
@@ -299,13 +321,8 @@ class SQLitePhotoSemanticAdapter(PhotoSemanticPersistencePort):
         limit = max(1, min(200, limit))
         async with self._database.transaction() as conn:
             cursor = await conn.execute(
-                """
-                SELECT p.principal_scope, p.character_id, p.photo_id, p.sha256, p.mime_type,
-                    p.byte_size, p.width, p.height, p.title, p.description, p.confidence,
-                    p.keywords, p.caption, p.received_at, p.saved_at, p.source_connection_id,
-                    p.source_session_id, p.source_turn_id, p.source_generation_id,
-                    p.captured_at, p.captured_at_offset, p.original_width, p.original_height,
-                    p.original_mime_type, p.user_annotations_json
+                f"""
+                SELECT p.principal_scope, p.character_id, {_PHOTO_COLUMNS}
                 FROM photo_assets p
                 LEFT JOIN photo_embeddings e
                     ON e.photo_id = p.photo_id

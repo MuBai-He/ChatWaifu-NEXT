@@ -88,6 +88,8 @@ class EmbeddingDescriptor:
     semantic_capability: bool
     enabled: bool
     opaque_fingerprint: str
+    # A save fences in-flight work but does not create a new vector space.
+    route_revision: str = ""
 
 
 class PhotoEmbeddingPort(Protocol):
@@ -115,7 +117,17 @@ class PhotoSemanticPersistencePort(Protocol):
         *,
         guard: Callable[[], bool] | None = None,
         expected_annotation_count: int | None = None,
+        expected_photo: SavedPhoto | None = None,
     ) -> bool: ...
+
+    async def projection_snapshot(
+        self,
+        scope: str,
+        character_id: str,
+        photo: SavedPhoto,
+        representation: str,
+        vector_space_id: str,
+    ) -> tuple[bool, list[float] | None]: ...
 
     async def get_max_route_generation(self) -> int: ...
 

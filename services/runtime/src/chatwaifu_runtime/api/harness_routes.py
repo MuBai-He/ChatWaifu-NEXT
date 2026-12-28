@@ -228,11 +228,17 @@ async def work_action(request: Request, work_item_id: str, body: WorkItemAction)
 
 
 @router.get("/v1/personal-information/processing")
-async def processing(request: Request, session_id: UUID):
+async def processing(request: Request, session_id: UUID, include_eligible_rooms: bool = False):
     app = service(request)
     scope = await owner(app, session_id)
     return {
         "items": await app.repository.processing(scope),
+        # This hints which rooms can be prepared together. POST still rechecks the full set.
+        **(
+            {"eligible_room_ids": await app.knowledge.repository.allowed_rooms(scope)}
+            if include_eligible_rooms
+            else {}
+        ),
         "supported_sync_versions": ["1.0", "1.1"],
         "processing_owner": "runtime",
         "owner_review_supported": True,

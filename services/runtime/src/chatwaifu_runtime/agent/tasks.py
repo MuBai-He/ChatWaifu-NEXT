@@ -45,6 +45,7 @@ from chatwaifu_runtime.sessions.service import SessionService
 
 _TERMINAL = {AgentTaskState.SUCCEEDED, AgentTaskState.FAILED, AgentTaskState.CANCELLED}
 _LOGGER = logging.getLogger(__name__)
+_KNOWLEDGE_TOOLS = frozenset({"knowledge.search", "agent.assist", "work.match"})
 _TASK_POLICY = (
     "Complete the user's authorized goal using actual tools. Discover capabilities when needed. "
     "Read existing state before changing it; after each write inspect or read back its result. "
@@ -70,6 +71,7 @@ class AgentTaskService:
         *,
         model_factory: Callable[[], LlmProvider] | None = None,
         context_builder: Callable[[AgentTask], Awaitable[tuple[str, str]]] | None = None,
+        knowledge_local_only: bool = False,
     ) -> None:
         self.repository = repository
         self.sessions = sessions
@@ -78,6 +80,7 @@ class AgentTaskService:
         self.llm = llm
         self.model_factory = model_factory
         self.context_builder = context_builder
+        self.knowledge_local_only = knowledge_local_only
         self.context_release: Callable[[UUID], None] | None = None
         self.context_fence: Callable[[AgentTask], None] | None = None
         self._context_tasks: dict[UUID, AgentTask] = {}
@@ -116,12 +119,48 @@ class AgentTaskService:
         self.completion_observer: Callable[[AgentTask], Awaitable[None]] | None = None
         self.result_publisher: Callable[[AgentTask], Awaitable[UUID | None]] | None = None
 
+    def model_export_allowed(self, task: AgentTask) -> bool:
+        # A stored continuation, prior tool result or task goal may already contain
+        # protected evidence. Checking only fresh tool calls cannot protect a restart.
+        grant = task.authorization
+        return not self.knowledge_local_only or not (
+            task.work_item_id
+            or grant.intent_id
+            or grant.source_room_ids
+            or any(ref.kind == "knowledge" for ref in grant.evidence_refs)
+            or _KNOWLEDGE_TOOLS.intersection(grant.allowed_skill_ids)
+        )
+
+    async def context_export_allowed(self, task: AgentTask) -> bool:
+        """Grant changes cannot declassify previously persisted tool results."""
+        if not self.model_export_allowed(task):
+            return False
+        if not self.knowledge_local_only:
+            return True
+        for step in await self.repository.steps(task.task_id):
+            refs = step.get("evidence_refs")
+            if (
+                step.get("skill_id") in _KNOWLEDGE_TOOLS
+                or step.get("work_item_id")
+                or step.get("intent_id")
+                or (
+                    isinstance(refs, list)
+                    and any(
+                        isinstance(ref, dict) and ref.get("kind") == "knowledge" for ref in refs
+                    )
+                )
+            ):
+                return False
+        return True
+
     async def start(self) -> None:
         self._closing = False
         cursor = None
         while True:
             page = await self.repository.page(None, cursor)
             for task in page.items:
+                if not await self.context_export_allowed(task):
+                    continue
                 if task.state is AgentTaskState.CANCELLED:
                     await self.recover_uncertain(task.task_id, audit_only=True)
                     continue
@@ -170,15 +209,33 @@ class AgentTaskService:
         for event in await self.repository.pending_events():
             await self._consume_event(event)
 
+    async def _save_recovery(
+        self, task: AgentTask, step: JsonObject, recovered: JsonObject
+    ) -> None:
+        # Serialize only the local checkpoint with cancellation and owner
+        # reconciliation. The provider read must not hold this lock.
+        async with self._lock:
+            current = await self.repository.get(task.task_id)
+            if (
+                current is None
+                or current.revision != task.revision
+                or step not in await self.repository.steps(task.task_id)
+            ):
+                raise ValueError("operation changed during recovery")
+            await self.repository.finish_step(task.task_id, str(step["step_key"]), recovered)
+
     async def recover_uncertain(self, task_id: UUID, *, audit_only: bool = False) -> bool:
         if self.operation_recoverer is None:
             return False
         task = await self.repository.get(task_id)
-        if task is None:
+        if (
+            task is None
+            or task.authorization.expires_at <= datetime.now(UTC)
+            or not await self.context_export_allowed(task)
+            or (not audit_only and (task.state in _TERMINAL or task.state is AgentTaskState.PAUSED))
+        ):
             return False
         try:
-            if self.authority_validator is not None and not audit_only:
-                await self.authority_validator(task)
             if task.blocked_reason == "source_forgotten":
                 return False
             steps = await self.repository.steps(task_id)
@@ -194,13 +251,18 @@ class AgentTaskService:
             if not uncertain:
                 return False
             for step in uncertain:
+                # Auditing a cancelled goal still requires authority to read that resource.
+                if self.authority_validator is not None:
+                    await self.authority_validator(task)
                 receipt = await self.operation_recoverer(task, step)
                 if receipt is None:
                     return False
+                if self.authority_validator is not None:
+                    await self.authority_validator(task)
                 if receipt.get("execution_state") == "not_started":
-                    await self.repository.finish_step(
-                        task_id,
-                        str(step["step_key"]),
+                    await self._save_recovery(
+                        task,
+                        step,
                         {
                             **step,
                             "state": "settled",
@@ -212,6 +274,8 @@ class AgentTaskService:
                         },
                     )
                     continue
+                if receipt.get("verified") is not True:
+                    return False
                 metadata = step.get("verification")
                 if (
                     receipt.get("write_acknowledgement_recovered") is False
@@ -219,9 +283,9 @@ class AgentTaskService:
                     and metadata.get("action") == "create"
                     and metadata.get("kind") == "reminder"
                 ):
-                    await self.repository.finish_step(
-                        task_id,
-                        str(step["step_key"]),
+                    await self._save_recovery(
+                        task,
+                        step,
                         {
                             **step,
                             "state": "unknown",
@@ -249,13 +313,15 @@ class AgentTaskService:
                         "verification_state": "verified",
                     },
                 )
-                await self.repository.finish_step(task_id, str(step["step_key"]), recovered)
+                await self._save_recovery(task, step, recovered)
                 if self.operation_observer is not None:
                     await self.operation_observer(task, recovered)
             if audit_only:
                 return True
-            await self.update_checkpoint(task_id, state=AgentTaskState.QUEUED, blocked_reason=None)
-            self._revoked.discard(task_id)
+            if not await self._commit_checked_task(
+                task, state=AgentTaskState.QUEUED, blocked_reason=None
+            ):
+                return False
             self._launch(task_id)
             return True
         except asyncio.CancelledError:
@@ -380,6 +446,8 @@ class AgentTaskService:
                 raise ValueError("task is terminal")
             future_wake: datetime | None = None
             if body.action in {"resume", "defer"}:
+                if not await self.context_export_allowed(task):
+                    raise PermissionError("knowledge_local_only")
                 steps = await self.repository.steps(task_id)
                 if any(
                     s.get("state") != "settled" and s.get("side_effect") != "read" for s in steps
@@ -410,6 +478,17 @@ class AgentTaskService:
                     "revision": task.revision + 1,
                     "updated_at": datetime.now(UTC),
                     "continuation": body.input_text or task.continuation,
+                    **(
+                        {
+                            "result_text": None,
+                            "blocked_reason": "委托已停止，已发生的操作请查看执行记录。",
+                            "wait_condition": None,
+                        }
+                        if body.action == "cancel"
+                        and task.wait_condition
+                        and task.wait_condition.kind == "device"
+                        else {}
+                    ),
                     "wake_at": body.wake_at
                     if body.action == "defer"
                     else future_wake
@@ -493,6 +572,8 @@ class AgentTaskService:
             task = await self.get(task_id, session_id)
             if task.revision != body.expected_revision or task.state in _TERMINAL:
                 raise ValueError("task revision conflict or terminal state")
+            if not await self.context_export_allowed(task):
+                raise PermissionError("knowledge_local_only")
             self._revoked.add(task_id)
             changed = task.model_copy(
                 update={
@@ -583,6 +664,8 @@ class AgentTaskService:
     async def _consume_event(self, event: AgentEvent) -> None:
         assert event.task_id is not None
         task = await self.repository.get(event.task_id)
+        if task is not None and not await self.context_export_allowed(task):
+            return
         if (
             task is not None
             and event.expires_at > datetime.now(UTC)
@@ -761,6 +844,19 @@ class AgentTaskService:
         finally:
             self._workers.pop(task_id, None)
 
+    async def _commit_checked_task(self, task: AgentTask, **changes: object) -> AgentTask | None:
+        """Only commit against the exact task revision whose evidence was checked."""
+        if self.authority_validator is not None:
+            await self.authority_validator(task)
+        async with self._lock:
+            now = datetime.now(UTC)
+            if task.task_id in self._revoked or task.authorization.expires_at <= now:
+                return None
+            changed = task.model_copy(
+                update={**changes, "revision": task.revision + 1, "updated_at": now}
+            )
+            return changed if await self.repository.save(changed, task.revision) else None
+
     async def complete_delivery(self, task_id: UUID) -> bool:
         task = await self.repository.get(task_id)
         if (
@@ -768,28 +864,41 @@ class AgentTaskService:
             or task.state != AgentTaskState.WAITING_EVENT
             or task.wait_condition is None
             or task.wait_condition.kind != "device"
+            or task.authorization.expires_at <= datetime.now(UTC)
             or self.completion_validator is None
         ):
             return False
         if self.authority_validator is not None:
             await self.authority_validator(task)
-        if await self.completion_validator(task, await self.repository.steps(task_id)) is not None:
+        gate = await self.completion_validator(task, await self.repository.steps(task_id))
+        if gate is None:
             return False
-        completed = await self.update_checkpoint(
-            task_id,
+        if not gate.delivery_verified:
+            if task.blocked_reason != gate.reason:
+                await self._commit_checked_task(
+                    task, blocked_reason=gate.reason, result_text=gate.reason
+                )
+            return False
+        completed = await self._commit_checked_task(
+            task,
             state=AgentTaskState.SUCCEEDED,
             blocked_reason=None,
             wait_condition=None,
-            result_text=(task.result_text or "事项已保存并核对。")
-            + "\n提醒计划已由主设备确认接收。",
+            result_text=gate.reason,
         )
+        if completed is None:
+            return False
         await self._publish_result(completed)
         return True
 
     async def _publish_result(self, task: AgentTask) -> None:
         if self.completion_observer is not None:
             await self.completion_observer(task)
-        if self.result_publisher is not None and task.channel_binding is not None:
+        if (
+            self.result_publisher is not None
+            and task.channel_binding is not None
+            and await self.context_export_allowed(task)
+        ):
             try:
                 delivery_id = await self.result_publisher(task)
             except (PermissionError, ValueError):
@@ -979,7 +1088,12 @@ class AgentTaskService:
                         ) and self.completion_validator is not None:
                             gate = await self.completion_validator(task, steps)
                             self.ensure_current(task_id)
-                            if gate:
+                            if gate and gate.delivery_verified and decision.complete:
+                                # The primary device may have acknowledged the plan
+                                # before model verification finished.
+                                output = gate.reason
+                                gate = None
+                            elif gate:
                                 decision = decision.model_copy(
                                     update={
                                         "complete": False,
@@ -1017,7 +1131,9 @@ class AgentTaskService:
                             await self.update_checkpoint(
                                 task_id,
                                 state=state,
-                                result_text=output,
+                                result_text=output
+                                if decision.complete or not task.work_item_id
+                                else decision.remaining_work,
                                 blocked_reason=None
                                 if decision.complete
                                 else decision.remaining_work,
@@ -1038,7 +1154,7 @@ class AgentTaskService:
                             await self.update_checkpoint(
                                 task_id,
                                 state=AgentTaskState.WAITING_INPUT,
-                                result_text=output,
+                                result_text="操作结果尚未核实，等待查证，暂不重复提交。",
                                 blocked_reason="operation_outcome_unknown",
                             )
                             return
@@ -1047,7 +1163,7 @@ class AgentTaskService:
                             await self.update_checkpoint(
                                 task_id,
                                 state=AgentTaskState.PAUSED,
-                                result_text=output,
+                                result_text=None if task.work_item_id else output,
                                 blocked_reason="verification_retry_budget: " + feedback,
                             )
                     except TaskContextChanged:

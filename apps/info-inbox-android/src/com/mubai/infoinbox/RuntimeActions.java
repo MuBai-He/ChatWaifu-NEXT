@@ -58,7 +58,7 @@ final class RuntimeActions {
     if (backend.base().isEmpty() || backend.session().isEmpty()) return;
     KnowledgeStore store = new KnowledgeStore(memory, backend.base());
     try (Cursor known = store.db.rawQuery(
-        "SELECT payload FROM knowledge_shadow WHERE space=? AND local_id=? AND revision>0 LIMIT 1",
+        "SELECT payload FROM knowledge_shadow WHERE space=? AND local_id=? AND local_id<>'' AND revision>0 LIMIT 1",
         new String[] {store.space, localId})) {
       if (known.moveToFirst() && new JSONObject(known.getString(0)).getJSONObject("origin")
           .optBoolean("external_bound")) return; // Existing bound edits already use commands.
@@ -77,7 +77,8 @@ final class RuntimeActions {
       try {
         JSONObject payload = action.getJSONObject("payload");
         if (payload.has("_native_local_id")) {
-          if (!store.meta("owner_review_supported", "false").equals("true")) continue;
+          if (!store.meta("owner_review_supported", "false").equals("true")
+              || SourceWithdrawal.hidden(store.db, payload.getString("_native_local_id"))) continue;
           JSONObject work = new OrganizerStore(store.memory).work(payload.getString("_native_local_id"));
           if (work == null || work.optString("state").matches("completed|cancelled")) {
             discard(store, action.getString("operation"));

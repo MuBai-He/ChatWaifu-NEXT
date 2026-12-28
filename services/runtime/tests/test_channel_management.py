@@ -2211,3 +2211,219 @@ async def test_typing_is_optional_and_never_blocks_text_delivery(
         container.event_hub.unsubscribe(completed)
         await container.stop()
     assert transport.typing_calls.empty()
+
+
+@pytest.mark.asyncio
+async def test_weixin_archive_questions_and_current_source_delivery(
+    runtime_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chatwaifu_runtime.config.settings import KnowledgeConfig
+    from chatwaifu_runtime.knowledge.contracts import Citation, PushRequest
+
+    settings = runtime_settings.model_copy(
+        update={"knowledge": KnowledgeConfig(enabled=True, allow_owner_channel_lookup=True)}
+    )
+    container = RuntimeContainer(settings)
+    credentials = InMemoryChannelCredentialStore()
+    transport = _FakeWeixin()
+    management = _replace_management(container, credentials, transport)
+    requests: list[LlmRequest] = []
+
+    async def stream(
+        _provider: DemoLlmProvider, request: LlmRequest
+    ) -> AsyncIterator[LlmStreamEvent]:
+        requests.append(request)
+        yield LlmTextDelta("嗯，我在。")
+        yield LlmResponseCompleted("stop")
+
+    monkeypatch.setattr(DemoLlmProvider, "stream", stream)
+    await container.start()
+    try:
+        owner = await container.sessions.create_session("default")
+        now = int(datetime.now(UTC).timestamp() * 1000)
+        device_id = uuid4()
+        key = uuid4()
+        configuration = _configuration(key).model_copy(
+            update={
+                "presentation_policy": ChannelPresentationPolicy(
+                    profile=ChannelPresentationProfile.SINGLE_TEXT
+                )
+            }
+        )
+        connection = await container.external_channels.create_connection(configuration)
+        await credentials.set(
+            f"weixin_ilink:{key}", _credentials(connection.access_token).to_json()
+        )
+        await management.connection_configuration_changed(connection.snapshot)
+
+        def record(key: str, text: str, **updates: Any) -> dict[str, Any]:
+            return {
+                "record_id": key,
+                "room_id": "room:fixture",
+                "kind": "source",
+                "occurred_at": now,
+                "text": text,
+                "origin": {"source_type": "wechat_root"},
+            } | updates
+
+        async def push(
+            items: list[dict[str, Any]], *, expected: int = 0, exclude: bool = False
+        ) -> None:
+            result = await container.knowledge.push(
+                PushRequest.model_validate(
+                    {
+                        "session_id": owner.session_id,
+                        "device_id": device_id,
+                        "policy_epoch": 0,
+                        "mutations": [
+                            {
+                                "operation_id": uuid4(),
+                                "record": item,
+                                "expected_revision": expected,
+                            }
+                            for item in items
+                        ],
+                        "policies": [
+                            {
+                                "operation_id": uuid4(),
+                                "room_id": "room:fixture",
+                                "expected_revision": 0,
+                                "excluded": True,
+                            }
+                        ]
+                        if exclude
+                        else [],
+                    }
+                )
+            )
+            assert all(r["status"] == "accepted" for r in result["receipts"])  # type: ignore
+
+        async def ask(text: str, *, expect_delivery: bool = True) -> str:
+            id = str(uuid4())
+            terminal = container.event_hub.subscribe(
+                lambda event: (
+                    event.get("event_type")
+                    in {"channel.delivery_plan_completed", "channel.delivery_plan_failed"}
+                )
+            )
+            await transport.updates.put(
+                WeixinUpdates(
+                    cursor=id,
+                    messages=(
+                        WeixinInboundText(
+                            external_message_id=id,
+                            sender_user_id="owner-1",
+                            recipient_bot_id="bot-1",
+                            text=text,
+                            context_token=f"reply-{id}",
+                            received_at=datetime.now(UTC),
+                        ),
+                    ),
+                )
+            )
+            try:
+                event = await asyncio.wait_for(terminal.receive(), 5)
+                assert event["event_type"] == (
+                    "channel.delivery_plan_completed"
+                    if expect_delivery
+                    else "channel.delivery_plan_failed"
+                )
+                return transport.sent_messages[-1]["text"]
+            finally:
+                container.event_hub.unsubscribe(terminal)
+
+        def work(due_at: str, source_id: str) -> dict[str, Any]:
+            return record(
+                "todo:materials",
+                "交材料",
+                kind="todo",
+                title="交材料",
+                confirmed=True,
+                state="open",
+                due_at=int(datetime.fromisoformat(due_at).timestamp() * 1000),
+                source_refs=[{"record_id": source_id, "revision": 1}],
+                origin={},
+            )
+
+        await push(
+            [
+                record("src:original", "周四下午三点交材料", sender_name="小周"),
+                record("src:update", "交材料改到周五四点", sender_name="小李", occurred_at=now + 1),
+                record("src:key", "备用钥匙在蓝色文件袋", sender_name="小刘"),
+                record(
+                    "todo:derived",
+                    "白板支架",
+                    title="白板支架",
+                    kind="todo",
+                    confirmed=True,
+                    state="open",
+                ),
+            ]
+        )
+        await push([work("2026-12-03T15:00:00+08:00", "src:original")])
+        assert "15:00" in await ask("交材料最后定在几点？")
+        await push([work("2026-12-04T16:00:00+08:00", "src:update")], expected=1)
+        assert "无法核实" in await ask("谁改的？")
+        assert "16:00" in await ask("交材料最后定在几点？")
+        reply = await ask("谁改的，哪条消息说的？")
+        assert "小李" in reply and "改到周五四点" in reply and "小周" not in reply
+        assert "蓝色文件袋" in await ask("备用钥匙放哪了？")
+        assert "蓝色文件袋" in await ask("帮我找钥匙")
+        assert "没查到" in await ask("查白板支架的原话")
+        await push(
+            [
+                record(
+                    "src:pdf",
+                    "会务说明.pdf",
+                    sender_name="小陈",
+                    origin={"source_type": "wechat_pdf_message", "pdf_name": "会务说明.pdf"},
+                ),
+            ]
+        )
+        assert "没有可核实的 PDF 正文" in await ask("帮我找会务说明 PDF")
+        await container.knowledge.repository.store_pdf_pages(
+            "local",
+            Citation(record_id="src:pdf", revision=1),
+            "会务说明.pdf",
+            "fixture-digest",
+            [(2, "报到窗口设在东门二号窗")],
+        )
+        pdf_reply = await ask("会务说明里的报到窗口在哪？")
+        assert "东门二号窗" in pdf_reply and "第2页" in pdf_reply
+        assert "第2页" in await ask("哪一页？")
+        # Cross-surface readers such as QQ's decision model consume this before prompt assembly.
+        recent = await container.conversation_repository.recent_history(
+            owner.session_id, uuid4(), limit=12
+        )
+        assert recent and all("东门二号窗" not in item.text for item in recent)
+        assert await ask("今天有点累") == "嗯，我在。"
+        assert not requests[-1].current_turn_evidence
+        assert not requests[-1].tools
+        assert all("蓝色文件袋" not in content for _, content in requests[-1].history)
+        await ask("我明天准备开始做交材料的事情")
+        assert "改到周五四点" in " ".join(requests[-1].current_turn_evidence)
+        assert "小李" in await ask("谁说的？")
+        await ask("工作先不聊了")
+        assert not requests[-1].current_turn_evidence
+
+        second = work("2026-12-05T10:00:00+08:00", "src:original")
+        second.update(record_id="todo:other", title="交材料备份")
+        await push([second])
+        assert "交材料备份" in await ask("交材料几点？")
+        await ask("换个话题")
+        assert all("交材料备份" not in content for _, content in requests[-1].history)
+
+        deliver = management.execute_weixin_delivery_part
+
+        async def exclude_while_pending(*args: Any, **kwargs: Any) -> Any:
+            await push([], exclude=True)
+            return await deliver(*args, **kwargs)
+
+        monkeypatch.setattr(management, "execute_weixin_delivery_part", exclude_while_pending)
+        sent = len(transport.sent_messages)
+        await ask("交材料几点？", expect_delivery=False)
+        assert len(transport.sent_messages) == sent
+        monkeypatch.setattr(management, "execute_weixin_delivery_part", deliver)
+        assert "没查到" in await ask("备用钥匙放哪了？")
+    finally:
+        await container.stop()

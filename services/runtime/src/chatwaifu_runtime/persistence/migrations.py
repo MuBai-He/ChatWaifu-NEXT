@@ -1,12 +1,14 @@
 """Ordered SQLite migrations for the local Runtime."""
 
 from chatwaifu_runtime.persistence.agent_delivery_migration import AGENT_DELIVERY_MIGRATION_SQL
+from chatwaifu_runtime.persistence.embedding_migration import EMBEDDING_CACHE_MIGRATION
 from chatwaifu_runtime.persistence.harness_migration import (
     CALENDAR_PUSH_MIGRATION,
     HARNESS_METRICS_MIGRATION,
     HARNESS_MIGRATION,
 )
 from chatwaifu_runtime.persistence.knowledge_migration import KNOWLEDGE_MIGRATION
+from chatwaifu_runtime.persistence.memory_projection_migration import MEMORY_PROJECTION_MIGRATION
 
 _BASE_MIGRATIONS: tuple[tuple[int, str], ...] = (
     (
@@ -1639,6 +1641,83 @@ MIGRATIONS = (
             DEFAULT 'gpt-6-luna';
         ALTER TABLE realtime_configurations ADD COLUMN live_egress_consent INTEGER NOT NULL
             DEFAULT 0 CHECK(live_egress_consent IN (0, 1));
+        """,
+    ),
+    (
+        53,
+        """
+        CREATE TABLE weixin_knowledge_replies (
+            generation_id TEXT PRIMARY KEY REFERENCES generations(generation_id) ON DELETE CASCADE,
+            citations_json TEXT NOT NULL
+        );
+        """,
+    ),
+    (54, MEMORY_PROJECTION_MIGRATION),
+    (55, EMBEDDING_CACHE_MIGRATION),
+    (
+        56,
+        """
+        ALTER TABLE harness_model_usage ADD COLUMN job_id TEXT;
+        ALTER TABLE harness_model_usage ADD COLUMN batch_id TEXT;
+        ALTER TABLE harness_model_usage ADD COLUMN purpose TEXT;
+        ALTER TABLE harness_model_usage ADD COLUMN failure_code TEXT;
+        ALTER TABLE harness_model_usage ADD COLUMN validation TEXT;
+        ALTER TABLE harness_model_usage ADD COLUMN cached_prompt_tokens INTEGER;
+        ALTER TABLE harness_model_usage ADD COLUMN http_attempts INTEGER;
+        CREATE TABLE model_route_pauses (
+            role TEXT PRIMARY KEY,
+            route_revision TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            retry_at INTEGER
+        );
+        CREATE TABLE model_invalid_batches (
+            role TEXT PRIMARY KEY, route_revision TEXT NOT NULL,
+            batch_id TEXT NOT NULL, failed_at INTEGER NOT NULL
+        );
+        CREATE TABLE harness_extraction_pages (
+            observation_id TEXT NOT NULL REFERENCES harness_observations(observation_id)
+                ON DELETE CASCADE,
+            plan TEXT NOT NULL, page INTEGER NOT NULL, total INTEGER NOT NULL,
+            start_char INTEGER NOT NULL, end_char INTEGER NOT NULL,
+            PRIMARY KEY(observation_id,plan,page),
+            CHECK(page>=0 AND page<total AND start_char>=0 AND end_char>start_char)
+        );
+        -- A common two-character term must not materialize every matching
+        -- message in the archive just to rank a few confirmed records.
+        CREATE VIRTUAL TABLE knowledge_confirmed_fts
+            USING fts5(owner UNINDEXED,record_id UNINDEXED,text);
+        INSERT INTO knowledge_confirmed_fts(owner,record_id,text)
+            SELECT f.owner,f.record_id,f.text FROM knowledge_fts f
+            JOIN knowledge_records r ON f.owner=r.owner AND f.record_id=r.record_id
+            WHERE r.deleted=0 AND r.confirmed=1 AND r.kind!='source';
+        -- A withdrawal can affect many derived records. Lookup by source
+        -- identity rather than scanning the transcript and receipt log per child.
+        CREATE INDEX knowledge_derived ON knowledge_records(owner,record_id)
+            WHERE kind!='source' AND deleted=0;
+        CREATE INDEX knowledge_change_target ON knowledge_changes(owner,kind,object_id);
+        CREATE INDEX knowledge_node_evidence ON knowledge_node_sources(owner,record_id,node_id);
+        CREATE INDEX knowledge_receipt_target
+            ON knowledge_receipts(owner,json_extract(receipt,'$.record_id'));
+        CREATE TABLE knowledge_fts_rows (
+            owner TEXT NOT NULL, record_id TEXT NOT NULL, fts_row INTEGER NOT NULL,
+            PRIMARY KEY(owner,record_id)
+        ) WITHOUT ROWID;
+        INSERT INTO knowledge_fts_rows SELECT owner,record_id,rowid FROM knowledge_fts;
+        CREATE INDEX knowledge_sources_by_room_time
+            ON knowledge_records(owner,room_id,json_extract(payload,'$.occurred_at') DESC,record_id)
+            WHERE kind='source' AND deleted=0;
+        CREATE INDEX harness_pending_by_time
+            ON harness_observations(owner,room_id,json_extract(payload,'$.ingestion_mode'),
+                                    json_extract(payload,'$.occurred_at'))
+            WHERE state='pending';
+        UPDATE harness_observations AS o
+           SET state='superseded',lease_until=0,
+               payload=json_set(payload,'$.state','superseded',
+                                        '$.error_code','completed_by_device')
+         WHERE state='pending' AND EXISTS (
+            SELECT 1 FROM harness_processed_sources p
+            WHERE p.owner=o.owner AND p.reference=o.reference AND p.revision=o.revision
+        );
         """,
     ),
 )

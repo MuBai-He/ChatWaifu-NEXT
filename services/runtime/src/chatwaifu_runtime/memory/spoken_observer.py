@@ -7,8 +7,10 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
+from chatwaifu_runtime.memory.inference import extraction_failure_code
 from chatwaifu_runtime.memory.ports import SpokenMemoryFact, SpokenMemoryRepository
 from chatwaifu_runtime.memory.service import deserialize_candidates, serialize_candidates
+from chatwaifu_runtime.providers.failures import ModelRouteFailure
 
 if TYPE_CHECKING:
     from chatwaifu_runtime.eventing.hub import EventHub, EventSubscription
@@ -114,7 +116,7 @@ class SpokenMemoryObserver:
             try:
                 event = await self._subscription.receive()
             except asyncio.CancelledError:
-                break
+                raise
             except Exception:
                 _LOGGER.exception("Error receiving from event hub in SpokenMemoryObserver")
                 continue
@@ -194,13 +196,13 @@ class SpokenMemoryObserver:
                         break
                     await self._process_single_fact(fact)
             except asyncio.CancelledError:
-                break
+                raise
             except Exception:
                 _LOGGER.exception("Error in SpokenMemoryObserver worker loop")
                 await asyncio.sleep(0.5)
 
     async def _process_single_fact(self, fact: SpokenMemoryFact) -> None:
-        if await self._repository.is_completed(fact.source_event_id):
+        if fact.state != "pending" or await self._repository.is_completed(fact.source_event_id):
             return
 
         session = await self._sessions.get_session(fact.session_id)
@@ -272,11 +274,20 @@ class SpokenMemoryObserver:
         except Exception as error:
             now = self._clock()
             new_retry = fact.retry_count + 1
-            error_msg = type(error).__name__
-            if new_retry >= self._max_retries:
+            error_msg = extraction_failure_code(error)
+            if type(error) is RuntimeError:
+                error_msg = "RuntimeError"
+            retryable = error_msg in {
+                "timeout",
+                "http_408",
+                "http_429",
+                "RuntimeError",
+                "provider_error",
+            } or error_msg.startswith("http_5")
+            if not retryable or new_retry >= self._max_retries:
                 _LOGGER.error(
-                    "SpokenMemoryObserver reached max retries (%d) for fact %s: %s",
-                    self._max_retries,
+                    "Spoken memory extraction stopped after %d attempt(s) for fact %s: %s",
+                    new_retry,
                     fact.source_event_id,
                     error_msg,
                 )
@@ -288,6 +299,8 @@ class SpokenMemoryObserver:
                     self._initial_retry_delay_s * (self._backoff_factor ** (new_retry - 1)),
                     self._max_retry_delay_s,
                 )
+                if isinstance(error, ModelRouteFailure):
+                    delay = max(delay, error.retry_seconds)
                 next_retry_at = now + timedelta(seconds=delay)
                 _LOGGER.warning(
                     "SpokenMemoryObserver failed for fact %s (retry %d/%d in %.2fs): %s",
@@ -295,7 +308,7 @@ class SpokenMemoryObserver:
                     new_retry,
                     self._max_retries,
                     delay,
-                    type(error).__name__,
+                    error_msg,
                 )
                 await self._repository.record_retry_failure(
                     fact.source_event_id, error_msg, new_retry, next_retry_at

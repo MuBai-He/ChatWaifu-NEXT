@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Protocol
@@ -19,22 +18,17 @@ from chatwaifu_runtime.index_orchestration.contracts import (
     OverallRebuildState,
 )
 from chatwaifu_runtime.photo_memory.ports import (
-    DocumentRepresentationKind,
     EmbeddingDescriptor,
-    PhotoEmbeddingInput,
     PhotoMemoryRepository,
     PhotoSemanticPersistencePort,
 )
-from chatwaifu_runtime.photo_memory.semantic import (
-    PhotoSemanticService,
-    photo_embedding_text,
-    validate_embedding_vector,
-)
+from chatwaifu_runtime.photo_memory.semantic import PhotoSemanticService
+from chatwaifu_runtime.providers.admission import work_class
+from chatwaifu_runtime.providers.metering import ModelTrace, model_scope
 
 
 class RebuildModels(Protocol):
     def describe(self) -> EmbeddingDescriptor: ...
-    async def embed(self, inputs: Sequence[str | PhotoEmbeddingInput]) -> list[list[float]]: ...
 
 
 class RebuildMemoryRepository(Protocol):
@@ -44,10 +38,9 @@ class RebuildMemoryRepository(Protocol):
 
 
 class RebuildMemoryIndex(Protocol):
-    async def upsert_active_record(
-        self, record: MemoryRecord, vector: list[float], *, expected_fingerprint: str | None = None
+    async def ensure_current(
+        self, record: MemoryRecord, descriptor: EmbeddingDescriptor
     ) -> bool: ...
-    async def purge_stale_embeddings(self, active_fingerprint: str) -> int: ...
 
 
 logger = logging.getLogger(__name__)
@@ -135,10 +128,12 @@ class IndexRebuildService:
                 started_at=now_iso,
             )
             self._active_job = initial_status
-            task = asyncio.create_task(
-                self._run_rebuild(job_id),
-                name=f"index-rebuild-{job_id}",
-            )
+            descriptor = self._models.describe()
+            with model_scope(ModelTrace(owner="local", job_id=job_id)):
+                task = asyncio.create_task(
+                    self._run_rebuild(job_id, descriptor),
+                    name=f"index-rebuild-{job_id}",
+                )
             self._active_task = task
             return initial_status
 
@@ -177,9 +172,9 @@ class IndexRebuildService:
                 pass
             self._active_task = None
 
-    async def _run_rebuild(self, job_id: str) -> None:
+    async def _run_rebuild(self, job_id: str, desc: EmbeddingDescriptor) -> None:
+        work_class.set("background")
         try:
-            desc = self._models.describe()
             if not desc.enabled or not desc.semantic_capability:
                 logger.warning(
                     "rebuild aborted: embedding model disabled or lacking semantic capability"
@@ -211,20 +206,16 @@ class IndexRebuildService:
                 )
                 return
 
-            # Capture route snapshot
-            initial_fingerprint = desc.opaque_fingerprint
-            initial_space_id = desc.vector_space_id
-
             # 1. Rebuild Memory domain
-            mem_status = await self._rebuild_memory(job_id, initial_fingerprint)
+            mem_status = await self._rebuild_memory(job_id, desc)
 
             # Check if cancelled or model changed
             if (
-                self._models.describe().opaque_fingerprint != initial_fingerprint
+                self._models.describe() != desc
                 or self._active_job is None
                 or self._active_job.state == OverallRebuildState.CANCELLED
             ):
-                return
+                raise asyncio.CancelledError
 
             # Update intermediate progress
             self._active_job = IndexRebuildStatus(
@@ -244,14 +235,14 @@ class IndexRebuildService:
             )
 
             # 2. Rebuild Photo domain
-            photo_status = await self._rebuild_photos(job_id, initial_fingerprint, initial_space_id)
+            photo_status = await self._rebuild_photos(job_id, desc)
 
             # Check if cancelled or model changed during photo rebuild
             if (
-                self._models.describe().opaque_fingerprint != initial_fingerprint
+                self._models.describe() != desc
                 or self._active_job.state == OverallRebuildState.CANCELLED
             ):
-                return
+                raise asyncio.CancelledError
 
             overall_failed = (
                 mem_status.state == DomainRebuildState.FAILED
@@ -299,7 +290,7 @@ class IndexRebuildService:
                 )
             raise
         except Exception as err:
-            logger.exception("unexpected error during index rebuild job %s: %s", job_id, err)
+            logger.warning("index rebuild job %s failed: %s", job_id, type(err).__name__)
             if self._active_job is not None:
                 self._active_job = IndexRebuildStatus(
                     job_id=job_id,
@@ -336,7 +327,7 @@ class IndexRebuildService:
         )
         self._active_job = replace(job, domains=domains)
 
-    async def _rebuild_memory(self, job_id: str, expected_fingerprint: str) -> DomainRebuildStatus:
+    async def _rebuild_memory(self, job_id: str, desc: EmbeddingDescriptor) -> DomainRebuildStatus:
         try:
             active_records: list[MemoryRecord] = []
             cursor = ""
@@ -344,7 +335,7 @@ class IndexRebuildService:
                 page = await self._memory_repository.list_rebuild_page(after_id=cursor, limit=200)
                 if not page:
                     break
-                active_records.extend(page)
+                active_records.extend(rec for rec in page if rec.sensitivity != "sensitive")
                 cursor = str(page[-1].memory_id)
             total = len(active_records)
             indexed = 0
@@ -353,7 +344,7 @@ class IndexRebuildService:
 
             self._publish_progress(job_id, "memory", total, indexed, failed)
             for rec in active_records:
-                if self._models.describe().opaque_fingerprint != expected_fingerprint:
+                if self._models.describe() != desc:
                     return DomainRebuildStatus(
                         domain="memory",
                         state=DomainRebuildState.CANCELLED,
@@ -364,27 +355,7 @@ class IndexRebuildService:
                     )
                 try:
                     async with asyncio.timeout(REBUILD_ITEM_TIMEOUT_SECONDS):
-                        vectors = await self._models.embed([rec.text])
-                    if len(vectors) != 1 or not validate_embedding_vector(vectors[0]):
-                        failed += 1
-                        last_err = "Invalid vector generated"
-                        continue
-
-                    # Post-await check
-                    if self._models.describe().opaque_fingerprint != expected_fingerprint:
-                        return DomainRebuildStatus(
-                            domain="memory",
-                            state=DomainRebuildState.CANCELLED,
-                            total_count=total,
-                            indexed_count=indexed,
-                            failed_count=failed,
-                            error="Embedding model changed during memory rebuild",
-                        )
-
-                    # Atomically insert only if active record still exists (no resurrection!)
-                    ok = await self._semantic_memory_index.upsert_active_record(
-                        rec, vectors[0], expected_fingerprint=expected_fingerprint
-                    )
+                        ok = await self._semantic_memory_index.ensure_current(rec, desc)
                     if ok:
                         indexed += 1
                     else:
@@ -401,10 +372,6 @@ class IndexRebuildService:
                 finally:
                     self._publish_progress(job_id, "memory", total, indexed, failed)
 
-            # Purge stale embeddings for memory if no fatal errors
-            if failed == 0 and self._models.describe().opaque_fingerprint == expected_fingerprint:
-                await self._semantic_memory_index.purge_stale_embeddings(expected_fingerprint)
-
             domain_state = DomainRebuildState.FAILED if failed > 0 else DomainRebuildState.COMPLETED
             return DomainRebuildStatus(
                 domain="memory",
@@ -415,7 +382,7 @@ class IndexRebuildService:
                 error=last_err if failed > 0 else None,
             )
         except Exception as err:
-            logger.exception("memory rebuild domain failed: %s", err)
+            logger.warning("memory rebuild domain failed: %s", type(err).__name__)
             return DomainRebuildStatus(
                 domain="memory",
                 state=DomainRebuildState.FAILED,
@@ -425,20 +392,18 @@ class IndexRebuildService:
                 error="索引重建失败，请检查模型连接后重试。",
             )
 
-    async def _rebuild_photos(
-        self, job_id: str, expected_fingerprint: str, expected_space_id: str
-    ) -> DomainRebuildStatus:
+    async def _rebuild_photos(self, job_id: str, desc: EmbeddingDescriptor) -> DomainRebuildStatus:
         try:
             photos_data = await self._photo_semantic_adapter.list_all_photos()
             total = len(photos_data)
             indexed = 0
             failed = 0
             last_err: str | None = None
-            representation = DocumentRepresentationKind.PHOTO_DESCRIPTION_V1.value
+            generation = self._photo_semantic.route_generation
 
             self._publish_progress(job_id, "photo", total, indexed, failed)
             for scope, char_id, photo in photos_data:
-                if self._models.describe().opaque_fingerprint != expected_fingerprint:
+                if self._models.describe() != desc:
                     return DomainRebuildStatus(
                         domain="photo",
                         state=DomainRebuildState.CANCELLED,
@@ -447,44 +412,12 @@ class IndexRebuildService:
                         failed_count=failed,
                         error="Embedding model changed during photo rebuild",
                     )
-                text = photo_embedding_text(photo)
-                if not text.strip():
-                    continue
-
                 try:
-                    async with asyncio.timeout(REBUILD_ITEM_TIMEOUT_SECONDS):
-                        vectors = await self._models.embed([PhotoEmbeddingInput.from_text(text)])
-                    if len(vectors) != 1 or not validate_embedding_vector(vectors[0]):
-                        failed += 1
-                        last_err = "Invalid vector generated"
-                        continue
-
-                    # Post-await check
-                    if self._models.describe().opaque_fingerprint != expected_fingerprint:
-                        return DomainRebuildStatus(
-                            domain="photo",
-                            state=DomainRebuildState.CANCELLED,
-                            total_count=total,
-                            indexed_count=indexed,
-                            failed_count=failed,
-                            error="Embedding model changed during photo rebuild",
-                        )
-
-                    # Atomically insert only if photo still exists in photo_assets with matching sha
-                    ok = await self._photo_semantic_adapter.upsert_embedding(
-                        scope,
-                        char_id,
-                        photo.photo_id,
-                        photo.sha256,
-                        representation,
-                        expected_space_id,
-                        expected_fingerprint,
-                        self._photo_semantic.route_generation,
-                        vectors[0],
-                        guard=lambda: (
-                            self._models.describe().opaque_fingerprint == expected_fingerprint
-                        ),
-                    )
+                    with model_scope(ModelTrace(owner=scope, job_id=job_id)):
+                        async with asyncio.timeout(REBUILD_ITEM_TIMEOUT_SECONDS):
+                            ok = await self._photo_semantic.ensure_current(
+                                scope, char_id, photo, desc, generation
+                            )
                     if ok:
                         indexed += 1
                     else:
@@ -502,12 +435,6 @@ class IndexRebuildService:
                 finally:
                     self._publish_progress(job_id, "photo", total, indexed, failed)
 
-            # Purge stale vector spaces for photos if rebuild succeeded
-            if failed == 0 and self._models.describe().opaque_fingerprint == expected_fingerprint:
-                await self._photo_semantic_adapter.purge_stale_spaces(
-                    representation, expected_space_id
-                )
-
             domain_state = DomainRebuildState.FAILED if failed > 0 else DomainRebuildState.COMPLETED
             return DomainRebuildStatus(
                 domain="photo",
@@ -518,7 +445,7 @@ class IndexRebuildService:
                 error=last_err if failed > 0 else None,
             )
         except Exception as err:
-            logger.exception("photo rebuild domain failed: %s", err)
+            logger.warning("photo rebuild domain failed: %s", type(err).__name__)
             return DomainRebuildStatus(
                 domain="photo",
                 state=DomainRebuildState.FAILED,

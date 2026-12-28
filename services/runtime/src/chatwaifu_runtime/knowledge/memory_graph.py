@@ -12,6 +12,7 @@ from chatwaifu_protocol.memory import MemoryRecord
 from chatwaifu_runtime.knowledge.contracts import Citation, Record
 from chatwaifu_runtime.knowledge.indexer import GraphIndex
 from chatwaifu_runtime.knowledge.retrieval import GraphReader
+from chatwaifu_runtime.memory.extractor import contains_sensitive_text
 from chatwaifu_runtime.memory.ports import ScoredMemoryReference
 
 
@@ -53,7 +54,7 @@ class KnowledgeMemoryGraph:
             return []
         ids = (
             await self.index.search("local", query, await self.store.allowed_rooms("local"))
-            if self.index
+            if self.index and not contains_sensitive_text(query)
             else []
         )
         graph = await self.graph.graph("local", query=query, index_ids=ids, hops=2, limit=80)
