@@ -4,12 +4,13 @@ import asyncio
 import base64
 import hmac
 import logging
-from collections.abc import Awaitable
+from collections.abc import Coroutine
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, NoReturn, cast
 from uuid import UUID, uuid4
 
+from anyio import CancelScope
 from chatwaifu_model_worker import WorkerPackError, discover_installed_packs
 from chatwaifu_protocol.base import PrivacyLevel
 from chatwaifu_protocol.channels import (
@@ -1758,6 +1759,30 @@ def _mcp_configuration(
     )
 
 
+async def _receive_or_disconnect[T](websocket: WebSocket, item: Coroutine[object, object, T]) -> T:
+    """Own both waits until the packet arrives, the peer leaves, or the route is cancelled."""
+
+    async def wait_for_disconnect() -> None:
+        while (await websocket.receive())["type"] != "websocket.disconnect":
+            pass
+
+    incoming = asyncio.create_task(item)
+    disconnected = asyncio.create_task(wait_for_disconnect())
+    try:
+        await asyncio.wait((incoming, disconnected), return_when=asyncio.FIRST_COMPLETED)
+        if disconnected.done():
+            disconnected.result()
+            raise WebSocketDisconnect()
+        return incoming.result()
+    finally:
+        incoming.cancel()
+        disconnected.cancel()
+        # ASGI may cancel its request scope immediately after the disconnect frame.
+        # Drain both children before letting the original exit/cancellation propagate.
+        with CancelScope(shield=True):
+            await asyncio.gather(incoming, disconnected, return_exceptions=True)
+
+
 @router.websocket("/events")
 async def runtime_events(websocket: WebSocket) -> None:
     container: RuntimeContainer = websocket.app.state.container
@@ -1795,21 +1820,6 @@ async def runtime_events(websocket: WebSocket) -> None:
     def event_filter(event: dict[str, object]) -> bool:
         return requested_session is None or str(event.get("session_id")) == requested_session
 
-    # Subscribe before reading durable history. Events committed during replay
-    # enter this queue and are later de-duplicated by sequence, closing the
-    # snapshot/subscription gap without locking the publisher.
-    subscription = container.event_hub.subscribe(event_filter)
-    await websocket.accept()
-    await websocket.send_json(
-        GenericCoreEvent(
-            event_id=uuid4(),
-            event_type="system.runtime_started",
-            occurred_at=datetime.now(UTC),
-            source="runtime.api",
-            privacy=PrivacyLevel.LOCAL,
-            payload={"version": __version__},
-        ).model_dump(mode="json")
-    )
     last_sequence = after_sequence
 
     async def replay_missing() -> None:
@@ -1833,28 +1843,28 @@ async def runtime_events(websocket: WebSocket) -> None:
             if not advanced or len(events) < 500:
                 return
 
+    # Subscribe before reading durable history. Events committed during replay
+    # enter this queue and are later de-duplicated by sequence, closing the
+    # snapshot/subscription gap without locking the publisher.
+    subscription = container.event_hub.subscribe(event_filter)
     try:
+        await websocket.accept()
+        await websocket.send_json(
+            GenericCoreEvent(
+                event_id=uuid4(),
+                event_type="system.runtime_started",
+                occurred_at=datetime.now(UTC),
+                source="runtime.api",
+                privacy=PrivacyLevel.LOCAL,
+                payload={"version": __version__},
+            ).model_dump(mode="json")
+        )
         await replay_missing()
         while True:
-            event_task = asyncio.create_task(subscription.receive())
-            disconnect_task = asyncio.create_task(websocket.receive())
-            completed, pending = await asyncio.wait(
-                {event_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED
-            )
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(
-                *(cast(Awaitable[object], task) for task in pending),
-                return_exceptions=True,
-            )
-            if disconnect_task in completed:
-                message = disconnect_task.result()
-                if message["type"] == "websocket.disconnect":
-                    break
-                continue
-            event = event_task.result()
+            event = await _receive_or_disconnect(websocket, subscription.receive())
             sequence = event.get("sequence")
-            if isinstance(sequence, int):
+            # An admin feed spans independent session sequences and is live-only.
+            if session_id is not None and isinstance(sequence, int):
                 if sequence <= last_sequence:
                     continue
                 if sequence > last_sequence + 1:
@@ -1863,7 +1873,7 @@ async def runtime_events(websocket: WebSocket) -> None:
                         continue
                 last_sequence = sequence
             await websocket.send_json(event)
-    except (WebSocketDisconnect, asyncio.CancelledError):
+    except WebSocketDisconnect:
         pass
     finally:
         container.event_hub.unsubscribe(subscription)
@@ -1899,23 +1909,7 @@ async def runtime_audio_stream(websocket: WebSocket) -> None:
     subscription = container.audio_streams.subscribe(session_id)
     try:
         while True:
-            packet_task = asyncio.create_task(subscription.receive())
-            disconnect_task = asyncio.create_task(websocket.receive())
-            completed, pending = await asyncio.wait(
-                {packet_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED
-            )
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(
-                *(cast(Awaitable[object], task) for task in pending),
-                return_exceptions=True,
-            )
-            if disconnect_task in completed:
-                message = disconnect_task.result()
-                if message["type"] == "websocket.disconnect":
-                    break
-                continue
-            packet = packet_task.result()
+            packet = await _receive_or_disconnect(websocket, subscription.receive())
             await websocket.send_json(
                 {
                     "type": "chatwaifu.tts_stream",
@@ -1944,7 +1938,7 @@ async def runtime_audio_stream(websocket: WebSocket) -> None:
             if packet.reason == "stream_backpressure_overflow":
                 await websocket.close(code=1013, reason="audio stream backpressure overflow")
                 break
-    except (WebSocketDisconnect, asyncio.CancelledError):
+    except WebSocketDisconnect:
         pass
     finally:
         container.audio_streams.unsubscribe(subscription)

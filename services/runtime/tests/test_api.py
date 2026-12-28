@@ -18,9 +18,10 @@ from chatwaifu_runtime.api import routes as runtime_routes
 from chatwaifu_runtime.bootstrap.container import RuntimeContainer
 from chatwaifu_runtime.config.settings import Settings
 from chatwaifu_runtime.main import create_app
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.testclient import TestClient
 from httpx2 import Response
+from starlette.types import Message
 
 from services.runtime.tests.runtime_wait import wait_for_generation_terminal
 
@@ -117,6 +118,45 @@ def test_health_session_persistence_and_event_stream(client: TestClient) -> None
     assert closed.status_code == 200
     closed_json = cast(dict[str, object], closed.json())
     assert closed_json["state"] == "closed"
+
+
+@pytest.mark.parametrize("fail_hello", [False, True])
+async def test_event_socket_cleanup_on_early_exit(fail_hello: bool) -> None:
+    from chatwaifu_runtime.eventing.hub import EventHub
+
+    hub = EventHub()
+    connected = False
+    waiting = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def receive() -> dict[str, str]:
+        nonlocal connected
+        if not connected:
+            connected = True
+            return {"type": "websocket.connect"}
+        waiting.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+        raise AssertionError("receive must be cancelled")
+
+    async def send(message: Message) -> None:
+        if fail_hello and message["type"] == "websocket.send":
+            raise WebSocketDisconnect()
+
+    app = SimpleNamespace(state=SimpleNamespace(container=SimpleNamespace(event_hub=hub)))
+    socket = WebSocket({"type": "websocket", "app": app, "query_string": b""}, receive, send)
+    route = asyncio.create_task(runtime_routes.runtime_events(socket))
+    if fail_hello:
+        await asyncio.wait_for(route, 2)
+    else:
+        await asyncio.wait_for(waiting.wait(), 2)
+        route.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await route
+        assert closed.is_set()
+    assert hub.subscriber_count == 0
 
 
 def test_websocket_announces_runtime(client: TestClient) -> None:

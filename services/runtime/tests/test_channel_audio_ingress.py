@@ -574,6 +574,12 @@ async def test_audio_input_kind_migration_is_atomic_and_old_rows_default_to_text
         )
         connection.commit()
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        connection.row_factory = sqlite3.Row
+        legacy = connection.execute(
+            "SELECT *, NULL AS delivery_status FROM channel_turns WHERE external_message_id='old'"
+        ).fetchone()
+        assert "input_kind" not in legacy.keys()
+        assert _turn_record(legacy).input_kind is ChannelMessageKind.TEXT
 
     audio_script = next(script for version, script in MIGRATIONS if version == 37)
     broken = Database(
@@ -598,14 +604,10 @@ async def test_audio_input_kind_migration_is_atomic_and_old_rows_default_to_text
             if row["name"] == "input_kind"
         )
         assert column["notnull"] == 1 and column["dflt_value"] == "'text'"
-        # A legacy SELECT result without the column remains readable by the
-        # adapter; all omitted insert columns receive SQLite's TEXT default.
         row = await current.fetchone(
             "SELECT *, NULL AS delivery_status FROM channel_turns WHERE external_message_id='old'"
         )
         assert row is not None and _turn_record(row).input_kind is ChannelMessageKind.TEXT
-        legacy = {key: row[key] for key in row.keys() if key != "input_kind"}
-        assert _turn_record(legacy).input_kind is ChannelMessageKind.TEXT
         with pytest.raises(aiosqlite.IntegrityError):
             await current.execute("UPDATE channel_turns SET input_kind='file'")
     finally:

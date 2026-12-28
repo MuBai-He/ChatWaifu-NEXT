@@ -72,17 +72,20 @@ def test_runtime_environment_uses_safe_fallback_without_local_workers() -> None:
     assert "CHATWAIFU_SECURITY__CAPABILITY_TOKEN" not in environment
 
 
-def test_runtime_environment_injects_capability_token_when_present() -> None:
+def test_runtime_environment_enables_pcm_negotiation_only_for_streaming_engines() -> None:
+    providers = ("qwen3_tts_mlx", "gpt_sovits", "qwen3_tts_torch")
     environment = desktop_services._runtime_environment(
         {},
         runtime_port=41001,
         stt_port=None,
         stt_token=None,
-        tts_profiles={},
-        ports={"runtime": 41001},
-        tokens={"runtime": "test-runtime-capability-token"},
+        tts_profiles={p: {"display_name": p, "model": "fixture"} for p in providers},
+        ports={p: 41002 + i for i, p in enumerate(providers)},
+        tokens={"runtime": "test-runtime-capability-token", **dict.fromkeys(providers, "fixture")},
     )
     assert environment["CHATWAIFU_SECURITY__CAPABILITY_TOKEN"] == "test-runtime-capability-token"
+    workers = json.loads(environment["CHATWAIFU_TTS__WORKERS"])
+    assert [workers[p]["native_streaming"] for p in providers] == [True, True, False]
 
 
 def test_bootstrap_line_is_machine_readable_with_token(capsys: Any) -> None:

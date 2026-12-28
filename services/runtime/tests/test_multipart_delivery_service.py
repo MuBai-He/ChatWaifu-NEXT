@@ -3,33 +3,25 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 from chatwaifu_protocol.channels import (
-    ChannelConnectionConfiguration,
     ChannelDeliveryPartAcknowledgement,
     ChannelDeliveryPartClaimRequest,
-    ChannelDeliveryPartDraft,
     ChannelDeliveryPartKind,
     ChannelDeliveryPartsCancelRequest,
     ChannelDeliveryPartStatus,
     ChannelDeliveryStatus,
     ChannelInboundTextMessage,
-    ChannelPresentationPolicy,
     ChannelTextDeliveryPartPayload,
 )
 from chatwaifu_runtime.bootstrap.container import RuntimeContainer
 from chatwaifu_runtime.config.settings import Settings
 from chatwaifu_runtime.external_channels.adapters.weixin_ilink.models import (
-    WeixinAuthorizationPoll,
-    WeixinAuthorizationStart,
-    WeixinAuthorizationState,
     WeixinCredentials,
-    WeixinInboundImage,
     WeixinInboundText,
     WeixinUpdates,
 )
@@ -41,158 +33,11 @@ from chatwaifu_runtime.external_channels.service import (
 from chatwaifu_runtime.main import create_app
 from httpx import ASGITransport, AsyncClient
 
-
-class _ThreePartsPlanFactory:
-    """Test plan factory that splits reply text into three sequential text parts."""
-
-    def create_parts(
-        self,
-        reply_text: str,
-        policy: ChannelPresentationPolicy | None = None,
-    ) -> tuple[ChannelDeliveryPartDraft, ...]:
-        return (
-            ChannelDeliveryPartDraft(
-                ordinal=0,
-                kind=ChannelDeliveryPartKind.TEXT,
-                payload=ChannelTextDeliveryPartPayload(
-                    kind=ChannelDeliveryPartKind.TEXT,
-                    text=f"[Part 1/3] {reply_text}",
-                ),
-                required=True,
-                delay_after_ms=0,
-                not_before_at=None,
-            ),
-            ChannelDeliveryPartDraft(
-                ordinal=1,
-                kind=ChannelDeliveryPartKind.TEXT,
-                payload=ChannelTextDeliveryPartPayload(
-                    kind=ChannelDeliveryPartKind.TEXT,
-                    text="[Part 2/3] Second bubble",
-                ),
-                required=True,
-                delay_after_ms=0,
-                not_before_at=None,
-            ),
-            ChannelDeliveryPartDraft(
-                ordinal=2,
-                kind=ChannelDeliveryPartKind.TEXT,
-                payload=ChannelTextDeliveryPartPayload(
-                    kind=ChannelDeliveryPartKind.TEXT,
-                    text="[Part 3/3] Third bubble",
-                ),
-                required=True,
-                delay_after_ms=0,
-                not_before_at=None,
-            ),
-        )
-
-
-class _FakeWeixin:
-    def __init__(self) -> None:
-        self.updates: asyncio.Queue[WeixinUpdates] = asyncio.Queue()
-        self.sent_messages: list[dict[str, str]] = []
-        self.sent = asyncio.Event()
-
-    async def close(self) -> None:
-        pass
-
-    async def start_authorization(self) -> WeixinAuthorizationStart:
-        return WeixinAuthorizationStart(qrcode="opaque-qr", qr_code_content="qr-content")
-
-    async def poll_authorization(
-        self,
-        *,
-        qrcode: str,
-        poll_base_url: str,
-        verification_code: str | None = None,
-    ) -> WeixinAuthorizationPoll:
-        del qrcode, poll_base_url, verification_code
-        return WeixinAuthorizationPoll(state=WeixinAuthorizationState.CONFIRMED)
-
-    async def notify_start(self, credentials: WeixinCredentials) -> None:
-        del credentials
-
-    async def notify_stop(self, credentials: WeixinCredentials) -> None:
-        del credentials
-
-    async def get_updates(self, credentials: WeixinCredentials, cursor: str) -> WeixinUpdates:
-        del credentials, cursor
-        return await self.updates.get()
-
-    async def get_typing_ticket(
-        self, credentials: WeixinCredentials, *, recipient_user_id: str, context_token: str
-    ) -> str | None:
-        return None
-
-    async def send_typing(
-        self,
-        credentials: WeixinCredentials,
-        *,
-        recipient_user_id: str,
-        typing_ticket: str,
-        active: bool,
-    ) -> None:
-        pass
-
-    async def send_text(
-        self,
-        credentials: WeixinCredentials,
-        *,
-        recipient_user_id: str,
-        context_token: str,
-        client_id: str,
-        text: str,
-    ) -> str:
-        del credentials
-        self.sent_messages.append(
-            {
-                "recipient_user_id": recipient_user_id,
-                "context_token": context_token,
-                "client_id": client_id,
-                "text": text,
-            }
-        )
-        self.sent.set()
-        return f"prov-msg-{client_id}"
-
-    async def send_image(
-        self,
-        credentials: WeixinCredentials,
-        *,
-        recipient_user_id: str,
-        context_token: str,
-        client_id: str,
-        image_bytes: bytes,
-        mime_type: str,
-    ) -> str | None:
-        del credentials, recipient_user_id, context_token, image_bytes, mime_type
-        return f"prov-img-{client_id}"
-
-    async def download_image(
-        self,
-        image: WeixinInboundImage,
-    ) -> tuple[bytes, str]:
-        del image
-        return b"", "image/png"
-
-    async def download_images(
-        self,
-        images: Sequence[WeixinInboundImage],
-    ) -> Sequence[tuple[bytes, str]]:
-        return [await self.download_image(img) for img in images]
-
-
-def _configuration(connection_id: UUID) -> ChannelConnectionConfiguration:
-    return ChannelConnectionConfiguration(
-        connection_id=connection_id,
-        provider_id="weixin_ilink",
-        name="我的微信",
-        character_id="default",
-        principal_scope="local",
-        account_key="bot-owner",
-        allowed_sender_keys=["sender-user-1"],
-        enabled=True,
-    )
+from services.runtime.tests.multipart_support import (
+    FakeWeixin,
+    ThreePartsPlanFactory,
+    weixin_configuration,
+)
 
 
 def _message(connection_id: UUID, external_message_id: str = "msg-1") -> ChannelInboundTextMessage:
@@ -243,7 +88,7 @@ async def test_multipart_service_flow_and_events(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     container = RuntimeContainer(runtime_settings)
-    container.external_channels.delivery_plan_factory = _ThreePartsPlanFactory()
+    container.external_channels.delivery_plan_factory = ThreePartsPlanFactory()
     emitted_events: list[Any] = []
     original_publish = container.event_publisher.publish_persisted
 
@@ -255,7 +100,9 @@ async def test_multipart_service_flow_and_events(
     await container.start()
     try:
         connection_id = uuid4()
-        created = await container.external_channels.create_connection(_configuration(connection_id))
+        created = await container.external_channels.create_connection(
+            weixin_configuration(connection_id)
+        )
         receipt = await container.external_channels.ingest(
             _message(connection_id, external_message_id="multipart-flow-1"),
             access_token=created.access_token,
@@ -421,7 +268,7 @@ async def test_multipart_tail_cancellation_service_level(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     container = RuntimeContainer(runtime_settings)
-    container.external_channels.delivery_plan_factory = _ThreePartsPlanFactory()
+    container.external_channels.delivery_plan_factory = ThreePartsPlanFactory()
     emitted_events: list[Any] = []
     original_publish = container.event_publisher.publish_persisted
 
@@ -433,7 +280,9 @@ async def test_multipart_tail_cancellation_service_level(
     await container.start()
     try:
         connection_id = uuid4()
-        created = await container.external_channels.create_connection(_configuration(connection_id))
+        created = await container.external_channels.create_connection(
+            weixin_configuration(connection_id)
+        )
         receipt = await container.external_channels.ingest(
             _message(connection_id, external_message_id="tail-cancel-1"),
             access_token=created.access_token,
@@ -533,9 +382,9 @@ async def test_weixin_management_loop_multipart_sequential_delivery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     container = RuntimeContainer(runtime_settings)
-    container.external_channels.delivery_plan_factory = _ThreePartsPlanFactory()
+    container.external_channels.delivery_plan_factory = ThreePartsPlanFactory()
     store = InMemoryChannelCredentialStore()
-    transport = _FakeWeixin()
+    transport = FakeWeixin()
     management = ChannelManagementService(
         container.external_channels,
         container.external_channel_repository,
@@ -548,7 +397,7 @@ async def test_weixin_management_loop_multipart_sequential_delivery(
     connection_id = uuid4()
     access_token = "g" * 43
     created = await container.external_channels.create_connection(
-        _configuration(connection_id), access_token=access_token
+        weixin_configuration(connection_id), access_token=access_token
     )
     await store.set(f"weixin_ilink:{connection_id}", _credentials(access_token).to_json())
 
@@ -651,7 +500,7 @@ async def test_weixin_management_loop_mismatched_image_payload_fails_closed(
 ) -> None:
     container = RuntimeContainer(runtime_settings)
     store = InMemoryChannelCredentialStore()
-    transport = _FakeWeixin()
+    transport = FakeWeixin()
     management = ChannelManagementService(
         container.external_channels,
         container.external_channel_repository,
@@ -688,7 +537,7 @@ async def test_weixin_management_loop_mismatched_image_payload_fails_closed(
     connection_id = uuid4()
     access_token = "g" * 43
     created = await container.external_channels.create_connection(
-        _configuration(connection_id), access_token=access_token
+        weixin_configuration(connection_id), access_token=access_token
     )
     await store.set(f"weixin_ilink:{connection_id}", _credentials(access_token).to_json())
 
@@ -743,11 +592,13 @@ async def test_weixin_management_loop_mismatched_image_payload_fails_closed(
 async def test_multipart_http_api_endpoints(runtime_settings: Settings) -> None:
     app = create_app(runtime_settings)
     container = app.state.container
-    container.external_channels.delivery_plan_factory = _ThreePartsPlanFactory()
+    container.external_channels.delivery_plan_factory = ThreePartsPlanFactory()
     await container.start()
     try:
         connection_id = uuid4()
-        created = await container.external_channels.create_connection(_configuration(connection_id))
+        created = await container.external_channels.create_connection(
+            weixin_configuration(connection_id)
+        )
         receipt = await container.external_channels.ingest(
             _message(connection_id, external_message_id="http-api-turn"),
             access_token=created.access_token,
