@@ -170,6 +170,7 @@ public class KnowledgeStoreTest {
     store.captureLocalState();
     assertEquals(1, store.policies().length());
     assertTrue(store.policies().getJSONObject(0).getBoolean("excluded"));
+    assertFalse(HistoryImport.drained(new JSONObject(), store));
     assertTrue(store.excluded(KnowledgeWire.room(room)));
     policy.set(room, false);
     store.captureLocalState();
@@ -203,6 +204,24 @@ public class KnowledgeStoreTest {
     android.app.job.JobScheduler jobs=context.getSystemService(android.app.job.JobScheduler.class);
     assertNotNull(jobs.getPendingJob(8811));
     assertNull(jobs.getPendingJob(8803));
+  }
+
+  @Test
+  public void manualRuntimeAnalysisReportsActualScheduling() throws Exception {
+    readyRuntimeConnection(false);
+    android.app.job.JobScheduler jobs = context.getSystemService(android.app.job.JobScheduler.class);
+    android.content.SharedPreferences sync = context.getSharedPreferences("knowledge", Context.MODE_PRIVATE);
+    sync.edit().putBoolean("enabled", false).commit();
+    assertTrue(AnalysisEngine.run(context).contains("同步已关闭"));
+    assertNull(jobs.getPendingJob(8811));
+    assertFalse(KnowledgeSync.enabled(context));
+    sync.edit().putBoolean("enabled", true).commit();
+    assertTrue(AnalysisEngine.run(context).contains("已排队"));
+    assertNotNull(jobs.getPendingJob(8811));
+    jobs.cancel(8811);
+    org.robolectric.Shadows.shadowOf(jobs).failOnJob(8811);
+    assertTrue(AnalysisEngine.run(context).contains("未能安排"));
+    assertNull(jobs.getPendingJob(8811));
   }
 
   @Test
@@ -398,7 +417,15 @@ public class KnowledgeStoreTest {
     String runtimeRoom=store.registerRoom(runtime), preparingRoom=store.registerRoom(preparing);
     String nativeRoom=store.registerRoom(nativeSource);
     BackendSettings backend=new BackendSettings(context);
-    RuntimeProcessing.rememberOwnership(context,store,backend,new JSONArray()
+    JSONObject status;
+    try (java.io.InputStream fixture = getClass().getResourceAsStream("/processing-status.json")) {
+      assertNotNull(fixture);
+      status = new JSONObject(new String(fixture.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+    }
+    assertTrue(status.getBoolean("owner_review_supported"));
+    JSONArray states = status.getJSONArray("items");
+    assertEquals(0, states.length());
+    RuntimeProcessing.rememberOwnership(context, store, backend, states
         .put(new JSONObject().put("room_id",runtimeRoom).put("state","runtime").put("epoch",2))
         .put(new JSONObject().put("room_id",preparingRoom).put("state","preparing").put("epoch",3)));
     assertFalse(RuntimeProcessing.owns(context));
@@ -592,6 +619,8 @@ public class KnowledgeStoreTest {
     store.captureConfirmed();
     JSONObject offline = store.mutations().getJSONObject(0),
         remote = received(first.getJSONObject("record"), 2).put("title", "网页修改");
+    JSONObject idle = new OrganizerStore(memory).queueStats();
+    assertFalse(HistoryImport.drained(idle, store));
     store.applyPull(pull("record", remote, 1));
     assertEquals("手机离线修改", memory.list().getJSONObject(0).getString("title"));
     String conflict = UUID.randomUUID().toString();
@@ -602,6 +631,7 @@ public class KnowledgeStoreTest {
             .put("status", "conflict")
             .put("conflict_id", conflict));
     assertEquals(0, store.mutations().length());
+    assertFalse(HistoryImport.drained(idle, store));
     store.applyPull(
         pull(
             "conflict_resolved",
@@ -610,6 +640,7 @@ public class KnowledgeStoreTest {
     assertEquals("网页修改", memory.list().getJSONObject(0).getString("title"));
     store.captureConfirmed();
     assertEquals(0, store.mutations().length());
+    assertTrue(HistoryImport.drained(idle, store));
   }
 
   @Test
@@ -883,6 +914,28 @@ public class KnowledgeStoreTest {
     assertEquals(1, memory.list().length());
     assertEquals(
         "跨端记忆在本机核对后的完整结论。", store.localRecord(local.getString("ref"), "memory").getString("text"));
+  }
+
+  @Test
+  public void leaseExpiryReturnsOnlyDueSourcesAndClearsTheirTemporaryInput() throws Exception {
+    OrganizerStore queue = new OrganizerStore(memory);
+    queue.enqueue(new JSONArray().put(source("到期原文").put("type", 1).put("created_at", 2))
+        .put(source("活跃原文").put("type", 1).put("talker", "other").put("msg_id", 2).put("created_at", 1)));
+    JSONObject due = queue.claim(100);
+    JSONObject live = queue.claim(101);
+    long cutoff = 100 + 6L * 60000L;
+    OrganizerStore.expireLeases(store.db, cutoff);
+    assertEquals(1, queue.queueStats().getInt("pending"));
+    assertEquals(1, queue.queueStats().getInt("leased"));
+    queue.requireActiveBatch(live, cutoff);
+    try (Cursor row = store.db.rawQuery("SELECT state,input_json FROM analysis_runs WHERE id=?",
+        new String[] {due.getString("id")})) {
+      assertTrue(row.moveToFirst());
+      assertEquals("expired", row.getString(0));
+      assertEquals("[]", row.getString(1));
+    }
+    assertEquals("到期原文", queue.claim(cutoff).getJSONArray("sources").getJSONObject(0).getString("content"));
+    assertNull(queue.claim(cutoff));
   }
 
   @Test

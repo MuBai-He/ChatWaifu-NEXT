@@ -46,6 +46,7 @@ android {
             java.include '**/*Instrumentation.java'
         }
         test.java.srcDirs = ['../tests/java']
+        test.resources.srcDir '../../../tests/fixtures/harness/v1'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_1_8

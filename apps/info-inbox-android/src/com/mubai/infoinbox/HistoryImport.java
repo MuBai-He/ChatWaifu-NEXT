@@ -20,6 +20,10 @@ public final class HistoryImport {
     return prefs(context).getLong("epoch", 0);
   }
 
+  static void requireCurrent(Context context, long run) throws InterruptedException {
+    if (!requested(context) || epoch(context) != run) throw new InterruptedException();
+  }
+
   public static boolean oldestFirst(Context context) {
     return prefs(context).getBoolean("oldest_first", false);
   }
@@ -57,19 +61,20 @@ public final class HistoryImport {
   static void maybeComplete(Context context) throws Exception {
     if (!requested(context) || !KnowledgeSync.wifi(context)) return;
     try (MemoryStore memory = new MemoryStore(context)) {
-      OrganizerStore organizer = new OrganizerStore(memory);
-      JSONObject stats = organizer.queueStats();
-      if (stats.optInt("pending") > 0 || stats.optInt("leased") > 0 || stats.optInt("failed") > 0)
-        return;
       KnowledgeStore knowledge = new KnowledgeStore(memory, new BackendSettings(context).base());
-      if (knowledge.conflictCount() > 0
-          || knowledge.policies().length() > 0
-          || knowledge.mutations().length() > 0) return;
-      RootGateway root = new RootGateway(context);
-      if (root.pendingSources(memory, 0).length() == 0
-          && root.knowledgeCandidates(memory, knowledge.space, true).length() == 0)
-        complete(context);
+      maybeComplete(context, new OrganizerStore(memory).queueStats(), knowledge);
     }
+  }
+
+  static void maybeComplete(Context context, JSONObject stats, KnowledgeStore knowledge)
+      throws Exception {
+    long run = epoch(context);
+    if (!requested(context) || !drained(stats, knowledge)) return;
+    RootGateway root = new RootGateway(context);
+    if (root.pendingSources(knowledge.memory, 0).length() != 0
+        || root.knowledgeCandidates(knowledge.memory, knowledge.space, true).length() != 0
+        || !KnowledgeSync.wifi(context)) return;
+    complete(context, run);
   }
 
   static synchronized void phase(Context context, String phase, String message) {
@@ -134,8 +139,8 @@ public final class HistoryImport {
         .commit();
   }
 
-  static synchronized void complete(Context context) {
-    if (!requested(context)) return;
+  static synchronized void complete(Context context, long run) {
+    if (!requested(context) || epoch(context) != run) return;
     prefs(context)
         .edit()
         .putBoolean("requested", false)
@@ -148,12 +153,13 @@ public final class HistoryImport {
     return prefs(context).getString("message", "尚未启动全量处理；新消息按原有设置整理");
   }
 
-  static boolean drained(int newIntake, JSONObject stats, int uploadCandidates, int outbox) {
-    return newIntake == 0
-        && uploadCandidates == 0
-        && outbox == 0
-        && stats.optInt("pending") == 0
+  static boolean drained(JSONObject stats, KnowledgeStore knowledge) throws Exception {
+    // Conflicts stay in the outbox but are deliberately absent from sendable mutations.
+    return stats.optInt("pending") == 0
         && stats.optInt("leased") == 0
-        && stats.optInt("failed") == 0;
+        && stats.optInt("failed") == 0
+        && knowledge.conflictCount() == 0
+        && knowledge.policies().length() == 0
+        && knowledge.mutations().length() == 0;
   }
 }

@@ -46,14 +46,6 @@ public final class BackendConnectInstrumentation extends Instrumentation {
       backend.client().connect();
       check(backend.ready(), "backend connected");
       check(
-          context
-              .getSharedPreferences("analysis-route", Context.MODE_PRIVATE)
-              .edit()
-              .putBoolean("standalone", false)
-              .commit(),
-          "backend route persisted");
-      check(AnalysisRouting.ready(context) && !AnalysisRouting.standalone(context), "app routing");
-      check(
           new ApiSettings(context).automatic() == automatic,
           "automatic upload preference preserved");
       context.deleteDatabase(DATABASE);

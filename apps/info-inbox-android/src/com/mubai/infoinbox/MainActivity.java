@@ -485,14 +485,7 @@ public final class MainActivity extends Activity {
           boolean ready = AnalysisRouting.ready(this);
           ai.addView(text(ready ? "AI 整理已就绪" : "连接宁宁进行整理", 16, INK, true));
           gap(ai, 6);
-          ai.addView(
-              text(
-                  AnalysisRouting.standalone(this)
-                      ? "独立接口模式；结果需要核对。"
-                      : "模型与密钥由宁宁后端管理，手机负责采集、确认和通知。",
-                  14,
-                  MUTED,
-                  false));
+          ai.addView(text("模型与密钥由宁宁后端管理，手机负责采集、确认和通知。", 14, MUTED, false));
           addButton(
               ai,
               ready ? "整理一批" : "连接宁宁",
@@ -1532,7 +1525,6 @@ public final class MainActivity extends Activity {
               () -> backend.client().connect(),
               result -> {
                 toast((String) result);
-                AnalysisRouting.standalone(this, false);
                 settings();
               });
         },
@@ -1599,7 +1591,7 @@ public final class MainActivity extends Activity {
     LinearLayout process = card();
     process.addView(text("整理方式", 18, INK, true));
     gap(process, 8);
-    process.addView(text(AnalysisRouting.status(this), 14, PURPLE, true));
+    process.addView(text("宁宁后端模式", 14, PURPLE, true));
     Switch auto = new Switch(this);
     NativeUi.toggle(auto);
     auto.setText("新消息自动整理");
@@ -1607,7 +1599,7 @@ public final class MainActivity extends Activity {
     auto.setOnCheckedChangeListener(
         (view, on) -> {
           if (on && !AnalysisRouting.ready(this)) {
-            toast(AnalysisRouting.standalone(this) ? "请先保存独立接口配置" : "请先连接宁宁后端");
+            toast("请先连接宁宁后端");
             view.setChecked(false);
             return;
           }
@@ -1742,20 +1734,17 @@ public final class MainActivity extends Activity {
 
   private void analyze() {
     if (!AnalysisRouting.ready(this)) {
-      toast(AnalysisRouting.standalone(this) ? "请先配置独立接口" : "请先连接宁宁后端");
+      toast("请先连接宁宁后端");
       select(4);
       return;
     }
     new AlertDialog.Builder(this)
         .setTitle("整理一批近期信息？")
-        .setMessage(
-            AnalysisRouting.standalone(this)
-                ? "会把一批资料提交到独立接口。建议需要确认。"
-                : "会把一批文字资料与相关上下文提交给宁宁后端，使用后端现有模型整理。手机无需模型密钥，建议需要确认。")
+        .setMessage("会把一批文字资料与相关上下文提交给宁宁后端，使用后端现有模型整理。手机无需模型密钥，建议需要确认。")
         .setPositiveButton(
             "开始整理",
             (dialog, index) -> {
-              page("AI 正在整理", AnalysisRouting.standalone(this) ? "正在请求独立接口…" : "正在提交给宁宁后端…");
+              page("AI 正在整理", "正在提交给宁宁后端…");
               progress("完成后会展示建议及消息出处");
               async(
                   () -> AnalysisEngine.run(this),

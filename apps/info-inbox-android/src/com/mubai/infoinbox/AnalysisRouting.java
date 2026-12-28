@@ -7,26 +7,8 @@ import org.json.JSONObject;
 public final class AnalysisRouting {
   private AnalysisRouting() {}
 
-  public static boolean standalone(Context context) {
-    return false;
-  }
-
-  public static void standalone(Context context, boolean value) {
-    context
-        .getSharedPreferences("analysis-route", Context.MODE_PRIVATE)
-        .edit()
-        .putBoolean("standalone", value)
-        .apply();
-  }
-
   public static boolean ready(Context context) {
-    return standalone(context)
-        ? new ApiSettings(context).ready()
-        : new BackendSettings(context).ready();
-  }
-
-  public static String status(Context context) {
-    return standalone(context) ? "独立接口模式" : "宁宁后端模式";
+    return new BackendSettings(context).ready();
   }
 
   public static JSONObject analyze(
@@ -44,8 +26,6 @@ public final class AnalysisRouting {
       AnalysisSendGate gate)
       throws Exception {
     String timezone = new ApiSettings(context).timezone();
-    if (standalone(context))
-      return new ApiSettings(context).client().analyze(sources, known, prior, timezone, gate);
     return new BackendSettings(context)
         .client()
         .analyze(requestId, sources, known, prior, timezone, gate);
