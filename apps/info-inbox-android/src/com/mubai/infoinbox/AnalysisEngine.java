@@ -24,6 +24,7 @@ public final class AnalysisEngine {
       return 0;
     }
     synchronized (INTAKE_LOCK) {
+      if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
       try (MemoryStore memory = new MemoryStore(context)) {
         OrganizerStore store = new OrganizerStore(memory);
         JSONArray sources =
@@ -32,6 +33,7 @@ public final class AnalysisEngine {
                     memory,
                     fullHistory ? 0 : store.intakeFloor(),
                     fullHistory && HistoryImport.oldestFirst(context));
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         store.enqueue(sources);
         return sources.length();
       }
@@ -43,11 +45,13 @@ public final class AnalysisEngine {
   }
 
   public static String run(Context context, boolean fullHistory) throws Exception {
-    if (RuntimeProcessing.owns(context)) {
+    boolean paused = AnalysisRouting.localOnly(context);
+    if (paused || RuntimeProcessing.owns(context)) {
       switch (KnowledgeJob.enqueueNow(context)) {
-        case DISABLED: return "知识库同步已关闭，资料保留在本机";
-        case QUEUED: return "知识库同步已排队，可在持续协助中查看整理进度";
-        default: return "系统未能安排同步，资料已保留，请稍后重试";
+        case DISABLED: return (paused ? "AI 整理已暂停，" : "") + "知识库同步已关闭，资料保留在本机";
+        case QUEUED: return paused ? "AI 整理已暂停，知识库同步已排队"
+            : "知识库同步已排队，可在持续协助中查看整理进度";
+        default: return (paused ? "AI 整理已暂停，" : "") + "系统未能安排同步，资料已保留，请稍后重试";
       }
     }
     intake(context, fullHistory);
@@ -63,8 +67,10 @@ public final class AnalysisEngine {
 
   /** One bounded wave; the store serializes each room and enforces the global lease cap. */
   public static int runWave(Context context, boolean fullHistory) throws Exception {
+    if (AnalysisRouting.localOnly(context)) return 0;
     if (RuntimeProcessing.owns(context)) { KnowledgeJob.enqueueNow(context); return 0; }
-    intake(context, fullHistory);
+    // Intake belongs to jobs 8801/8803 or the foreground history loop.
+    if (retryDelay(context, System.currentTimeMillis()) > 0) return 0;
     ExecutorService pool = Executors.newFixedThreadPool(OrganizerStore.MAX_CONCURRENCY);
     List<Future<JSONObject>> tasks = new ArrayList<>();
     ExecutorCompletionService<JSONObject> completed = new ExecutorCompletionService<>(pool);
@@ -91,6 +97,7 @@ public final class AnalysisEngine {
           else throw error;
         }
         if (progressed
+            && retryDelay(context, System.currentTimeMillis()) == 0
             && submitted < limit
             && System.nanoTime() < deadline
             && !Thread.currentThread().isInterrupted()) {
@@ -112,6 +119,7 @@ public final class AnalysisEngine {
   }
 
   private static JSONObject runBatch(Context context, boolean fullHistory) throws Exception {
+    if (AnalysisRouting.localOnly(context)) return null;
     JSONObject batch = null;
     final long epoch = HistoryImport.epoch(context);
     try (MemoryStore memory = new MemoryStore(context)) {
@@ -152,6 +160,10 @@ public final class AnalysisEngine {
       if (needsHistory) HistoryImport.requireCurrent(context, epoch);
       if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
       store.finish(batch, response, System.currentTimeMillis(), needsHistory ? epoch : null);
+      // A successful parallel request cannot cancel a newer rate-limit signal.
+      synchronized (AnalysisEngine.class) {
+        if (retryDelay(context, System.currentTimeMillis()) == 0) resetBackoff(context);
+      }
       try {
         if (fullHistory && HistoryImport.requested(context)) {
           KnowledgeStore knowledge =
@@ -177,6 +189,12 @@ public final class AnalysisEngine {
       boolean storageBusy = isStorageBusy(error);
       boolean busy = modelBusy || storageBusy;
       String failureCode = failureCode(error);
+      if (!stopped && serviceUnavailable(failureCode)) {
+        long minimum = error instanceof RuntimeBackendClient.AnalysisFailure
+            ? ((RuntimeBackendClient.AnalysisFailure) error).retryAfterMs : 0;
+        deferService(context, System.currentTimeMillis(), minimum);
+      }
+      if (!stopped && "processing_moved".equals(failureCode)) KnowledgeJob.enqueue(context);
       if (batch != null)
         try (MemoryStore memory = new MemoryStore(context)) {
           new OrganizerStore(memory)
@@ -203,6 +221,44 @@ public final class AnalysisEngine {
     }
   }
 
+  static boolean serviceUnavailable(String code) {
+    return "model_unavailable".equals(code) || "backend_unavailable".equals(code)
+        || "model_rate_limited".equals(code) || "model_not_ready".equals(code)
+        || "network_timeout".equals(code) || "connection_failed".equals(code);
+  }
+
+  private static final long MAX_BACKOFF = 60 * 60_000L;
+
+  static long retryDelay(Context context, long now) {
+    long until = context.getSharedPreferences("analysis", Context.MODE_PRIVATE)
+        .getLong("retry_after", 0);
+    long delay = until - now;
+    return delay > 0 && delay <= MAX_BACKOFF ? delay : 0;
+  }
+
+  static void deferService(Context context, long now) {
+    deferService(context, now, 0);
+  }
+
+  static synchronized void deferService(Context context, long now, long minimum) {
+    // Parallel failures in a wave count as one outage, including across process restarts.
+    android.content.SharedPreferences prefs =
+        context.getSharedPreferences("analysis", Context.MODE_PRIVATE);
+    long remaining = retryDelay(context, now);
+    if (remaining > 0) {
+      if (minimum > remaining) prefs.edit().putLong("retry_after", now + minimum).apply();
+      return;
+    }
+    int step = Math.min(4, prefs.getInt("backoff_step", 0));
+    long delay = Math.min(MAX_BACKOFF, Math.max(minimum, 5 * 60_000L << step));
+    prefs.edit().putLong("retry_after", now + delay).putInt("backoff_step", step + 1).apply();
+  }
+
+  static synchronized void resetBackoff(Context context) {
+    context.getSharedPreferences("analysis", Context.MODE_PRIVATE).edit()
+        .remove("retry_after").remove("backoff_step").apply();
+  }
+
   static String failureCode(Exception error) {
     if (isStorageBusy(error)) return "storage_busy";
     if (error instanceof RuntimeBackendClient.AnalysisFailure)
@@ -225,6 +281,9 @@ public final class AnalysisEngine {
       case "storage_busy": return "本地资料库正忙，稍后会自动重试，原文与处理进度保留。";
       case "model_output_invalid": return "模型结果未通过格式或出处校验，可重试失败资料。";
       case "model_unavailable": return "整理模型暂不可用，恢复后重试失败资料。";
+      case "model_rate_limited": return "整理模型触发限流，稍后自动重试。知识同步不受影响。";
+      case "model_not_ready": return "后端尚未启用整理模型，知识同步不受影响。";
+      case "processing_moved": return "该会话已交给后端整理，正在更新同步状态。";
       case "backend_unavailable": return "后端或网关暂不可用，恢复连接后重试。";
       case "network_timeout": return "连接超时，可在网络稳定后重试。";
       case "connection_failed": return "连接中断，可在网络恢复后重试。";

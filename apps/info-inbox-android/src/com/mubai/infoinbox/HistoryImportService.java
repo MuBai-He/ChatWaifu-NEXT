@@ -55,6 +55,7 @@ public final class HistoryImportService extends Service {
     try (MemoryStore memory = new MemoryStore(context)) {
       new OrganizerStore(memory).retryFailed();
     }
+    AnalysisEngine.resetBackoff(context);
     HistoryImport.request(context, oldestFirst);
     AnalysisJob.schedule(context, new ApiSettings(context).automatic());
     AnalysisJob.enqueueIntake(context, 1000L);
@@ -152,6 +153,14 @@ public final class HistoryImportService extends Service {
           publish();
           synchronized (networkSignal) {
             networkSignal.wait(30000);
+          }
+          continue;
+        }
+        long delay = AnalysisEngine.retryDelay(this, System.currentTimeMillis());
+        if (delay > 0 && !RuntimeProcessing.owns(this)) {
+          phase("analysis", "整理服务暂不可用，进度已保存，稍后自动重试");
+          synchronized (networkSignal) {
+            networkSignal.wait(delay);
           }
           continue;
         }

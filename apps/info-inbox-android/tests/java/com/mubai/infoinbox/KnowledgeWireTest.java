@@ -33,6 +33,22 @@ public class KnowledgeWireTest {
   }
 
   @Test
+  public void pdfSourcePreservesMessageIdentityAndOmitsTransportPayload() throws Exception {
+    JSONObject local = source("person_a:\n<appmsg>opaque fixture only</appmsg>");
+    JSONObject original = KnowledgeWire.sourceRecords(local).getJSONObject(0);
+    JSONObject attachment = KnowledgeWire.sourceRecords(local.put("_pdf_name", "会务说明.pdf"))
+        .getJSONObject(0);
+    assertEquals(original.getString("record_id"), attachment.getString("record_id"));
+    assertEquals(original.getString("sender_id"), attachment.getString("sender_id"));
+    assertEquals(original.getString("room_id"), attachment.getString("room_id"));
+    assertEquals("wechat_pdf_message", attachment.getJSONObject("origin").getString("source_type"));
+    assertEquals("会务说明.pdf", attachment.getJSONObject("origin").getString("pdf_name"));
+    assertFalse(original.getJSONObject("origin").has("pdf_name"));
+    assertEquals("微信 PDF 附件：会务说明.pdf", attachment.getString("text"));
+    assertFalse(attachment.toString().contains("opaque fixture"));
+  }
+
+  @Test
   public void longUnicodeMessageIsCompleteAndStable() throws Exception {
     StringBuilder text = new StringBuilder();
     for (int i = 0; i < 60001; i++) text.append("😀");

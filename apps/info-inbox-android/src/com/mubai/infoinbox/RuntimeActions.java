@@ -58,7 +58,7 @@ final class RuntimeActions {
     if (backend.base().isEmpty() || backend.session().isEmpty()) return;
     KnowledgeStore store = new KnowledgeStore(memory, backend.base());
     try (Cursor known = store.db.rawQuery(
-        "SELECT payload FROM knowledge_shadow WHERE space=? AND local_id=? AND revision>0 LIMIT 1",
+        "SELECT payload FROM knowledge_shadow WHERE space=? AND local_id=? AND local_id<>'' AND revision>0 LIMIT 1",
         new String[] {store.space, localId})) {
       if (known.moveToFirst() && new JSONObject(known.getString(0)).getJSONObject("origin")
           .optBoolean("external_bound")) return; // Existing bound edits already use commands.

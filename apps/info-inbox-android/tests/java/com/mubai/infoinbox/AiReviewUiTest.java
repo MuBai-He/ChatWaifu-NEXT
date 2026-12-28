@@ -691,6 +691,38 @@ public class AiReviewUiTest {
   }
 
   @Test
+  public void attachmentOpensOnlyTheSystemPdfPickerAndCancelDoesNotQueue() throws Exception {
+    open();
+    context.getSharedPreferences("knowledge", Context.MODE_PRIVATE).edit()
+        .putBoolean("enabled", true).commit();
+    context.getSharedPreferences("backend", Context.MODE_PRIVATE).edit()
+        .putBoolean("configured", true).putBoolean("connected", true)
+        .putString("model", "runtime-connection").putString("owner_session", "fixture").commit();
+    JSONObject message = new JSONObject().put("account_id", "owner").put("talker", "fixture")
+        .put("msg_id", 9).put("type", 49).put("created_at", 1000).put("content", "private-xml");
+    java.lang.reflect.Method show =
+        MainActivity.class.getDeclaredMethod("sourceDialog", JSONObject.class, boolean.class);
+    show.setAccessible(true);
+    show.invoke(activity, message, false);
+    List<View> controls = new ArrayList<>();
+    collect(ShadowAlertDialog.getLatestAlertDialog().getWindow().getDecorView(), controls);
+    controls.stream().filter(v -> v instanceof Button
+        && ((Button) v).getText().toString().contains("PDF")).findFirst().get().performClick();
+    org.robolectric.shadows.ShadowActivity.IntentForResult request =
+        org.robolectric.Shadows.shadowOf(activity).getNextStartedActivityForResult();
+    assertEquals(Intent.ACTION_OPEN_DOCUMENT, request.intent.getAction());
+    assertTrue(request.intent.hasCategory(Intent.CATEGORY_OPENABLE));
+    assertEquals("application/pdf", request.intent.getType());
+    android.os.Bundle state = new android.os.Bundle();
+    activity.onSaveInstanceState(state);
+    assertFalse(state.getString("pdf_message").contains("private-xml"));
+    activity.onActivityResult(request.requestCode, android.app.Activity.RESULT_CANCELED, null);
+    settle();
+    assertEquals(0, android.database.DatabaseUtils.queryNumEntries(
+        memory.getReadableDatabase(), "knowledge_outbox"));
+  }
+
+  @Test
   public void manualMemoryConfirmationDoesNotWaitForTheReadWorker() throws Exception {
     add(920);open();
     JSONObject source=memory.suggestions().getJSONObject(0).getJSONObject("source");

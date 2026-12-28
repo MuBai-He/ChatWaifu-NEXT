@@ -74,7 +74,8 @@ public final class KnowledgeWire {
 
   public static JSONArray sourceRecords(JSONObject source) throws Exception {
     String base = MemoryStore.reference(source);
-    String text = MessagePresentation.body(source);
+    String pdfName = source.optString("_pdf_name");
+    String text = pdfName.isEmpty() ? MessagePresentation.body(source) : "微信 PDF 附件：" + pdfName;
     String sender = source.optInt("is_send") == 1 ? "owner" : MessagePresentation.senderKey(source);
     if (sender.isEmpty()) sender = source.getString("talker");
     sender = "contact:" + AnalysisContract.hash(source.getString("account_id") + "\0" + sender);
@@ -99,7 +100,8 @@ public final class KnowledgeWire {
               .put(
                   "origin",
                   new JSONObject()
-                      .put("source_type", "wechat_root")
+                      .put("source_type", pdfName.isEmpty() ? "wechat_root" : "wechat_pdf_message")
+                      .put("pdf_name", pdfName.isEmpty() ? null : pdfName)
                       .put("message_ref", base)
                       .put("part", part)));
       offset = end;

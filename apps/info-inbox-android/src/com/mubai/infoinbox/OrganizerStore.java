@@ -96,6 +96,7 @@ public final class OrganizerStore {
     db.beginTransactionNonExclusive();
     try {
       for (int i = 0; i < messages.length(); i++) {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         JSONObject source = messages.getJSONObject(i);
         if (new ConversationPolicy(store).excluded(source)) continue;
         String base = MemoryStore.reference(source);
@@ -246,7 +247,8 @@ public final class OrganizerStore {
                   + " NOT EXISTS(SELECT 1 FROM conversation_exclusions e WHERE"
                   + " e.account_id=s.account_id AND e.talker=s.talker) AND q.next_attempt<=? AND"
                   + " (q.created_at>=? OR q.priority=0) AND "
-                  + RuntimeProcessing.nativeScopeSql(store,"s.account_id","s.talker",false)
+                  + "NOT EXISTS(" + RuntimeProcessing.ownedRoomsSql(store, false)
+                  + " AND k.account_id=s.account_id AND k.talker=s.talker)"
                   + " AND (s.account_id,s.talker) NOT IN (SELECT"
                   + " a.account_id,a.talker FROM queued_sources active JOIN source_snapshots a ON"
                   + " a.base_ref=active.base_ref WHERE active.state='leased') "
@@ -776,6 +778,9 @@ public final class OrganizerStore {
   }
 
   public void fail(String id, long now, boolean interrupted, String failureCode) {
+    // A service outage says nothing about the validity of this particular source.
+    boolean preserveRetries = interrupted || AnalysisEngine.serviceUnavailable(failureCode)
+        || "processing_moved".equals(failureCode);
     SQLiteDatabase db = store.getWritableDatabase();
     db.beginTransactionNonExclusive();
     try {
@@ -784,7 +789,7 @@ public final class OrganizerStore {
               + " 'pending' END,retries=retries+?,next_attempt=?,run_id=NULL WHERE run_id=? AND"
               + " state='leased'",
           new Object[] {
-            interrupted ? 1 : 0, interrupted ? 0 : 1, interrupted ? now : now + 60000L, id
+            preserveRetries ? 1 : 0, preserveRetries ? 0 : 1, interrupted ? now : now + 60000L, id
           });
       db.execSQL(
           "UPDATE analysis_runs SET state='failed',lease_until=0,input_json='[]',error_code=? WHERE"

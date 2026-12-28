@@ -71,12 +71,17 @@ public final class RootGateway {
             },
             "root-output");
     drain.start();
-    if (!p.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
-      p.destroyForcibly();
+    try {
+      if (!p.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+        p.destroyForcibly();
+        drain.join(2000);
+        throw new Exception("Root 请求超时，请在 KernelSU 中检查此应用的授权");
+      }
       drain.join(2000);
-      throw new Exception("Root 请求超时，请在 KernelSU 中检查此应用的授权");
+    } catch (InterruptedException stopped) {
+      p.destroyForcibly();
+      throw stopped;
     }
-    drain.join(2000);
     if (drain.isAlive()) throw new Exception("读取结果未完整返回，请重试");
     if (p.exitValue() != 0) throw new RootFailure(p.exitValue(), bytes.toString("UTF-8"));
     return bytes.toString("UTF-8").trim();
@@ -134,7 +139,7 @@ public final class RootGateway {
 
   public void ensureCaptureMetadata() throws Exception {
     if (exec("grep -q 'CREATE TABLE IF NOT EXISTS message_capture' " + BASE
-        + "/collector.sh && grep -q '^process_command()' " + BASE
+        + "/collector.sh && grep -q '^source_stamp()' " + BASE
         + "/collector.sh && echo yes || echo no").equals("yes")) return;
     // Upgrade before asking the old status implementation to read an exited procfs target.
     installCollectorScript();
@@ -175,7 +180,7 @@ public final class RootGateway {
         exec(
             "if [ -f "
                 + BASE
-                + "/collector.sh ]; then if grep -q 'com.mubai.infoinbox.COLLECTED' "
+                + "/collector.sh ]; then if grep -q '^source_stamp()' "
                 + BASE
                 + "/collector.sh; then echo ready; else echo upgrade; fi; else echo absent; fi");
     if (!installed.equals("upgrade")) return;
@@ -302,40 +307,60 @@ public final class RootGateway {
 
   public JSONArray knowledgeCandidates(MemoryStore store, String space, boolean history)
       throws Exception {
+    return knowledgeCandidates(store, space, history, false);
+  }
+
+  JSONArray knowledgeCandidates(MemoryStore store, String space, boolean history, boolean charging)
+      throws Exception {
     long floor = System.currentTimeMillis() - 30L * 86400000L;
+    String fullFields = captureFields().replace("substr(m.content,1,20000)", "m.content");
+    return query(attachAppState(store)
+        + candidateSql(space, history, floor, fullFields, charging && history ? 900 : 60));
+  }
+
+  String candidateSql(String space, boolean history, long floor, String fullFields) {
+    return candidateSql(space, history, floor, fullFields, 60);
+  }
+
+  private String candidateSql(String space, boolean history, long floor, String fullFields, int limit) {
     String confirmed =
         "EXISTS(SELECT 1 FROM appstate.knowledge_priority p WHERE p.space="
             + SourceRules.sqlQuote(space)
             + " AND p.account_id=m.account_id AND p.msg_id=m.msg_id)";
-    String fullFields = captureFields().replace("substr(m.content,1,20000)", "m.content");
-    String recent="(m.created_at>="+floor+" OR "+currentCaptureSql()+")";
-    // Choose identities before projecting full text and sender/contact metadata.
-    // Large restored histories must not sort hundreds of thousands of message bodies.
-    return query(
-        attachAppState(store)
-            + "WITH chosen AS (SELECT m.account_id,m.msg_id,CASE WHEN "
-            + confirmed
-            + " THEN 0 WHEN "
-            + recent
-            + " THEN 1 ELSE 2 END AS priority"
-            + " FROM messages m WHERE m.type=1 AND "
-            + inboxScope(false)
-            + (history ? "" : " AND ("+recent+" OR " + confirmed + ")")
-            + " AND NOT EXISTS(SELECT 1 FROM appstate.knowledge_sources k WHERE k.space="
-            + SourceRules.sqlQuote(space)
-            + " AND k.account_id=m.account_id AND k.msg_id=m.msg_id AND k.content=m.content)"
-            + " ORDER BY CASE WHEN "
-            + confirmed
-            + " THEN 0 WHEN "
-            + recent
-            + " THEN 1 ELSE 2 END,m.created_at DESC,m.account_id,m.msg_id DESC LIMIT 100),packed AS (SELECT q.*,"
+    String eligible = "m.type=1 AND " + inboxScope(false)
+        + " AND NOT EXISTS(SELECT 1 FROM appstate.knowledge_sources k WHERE k.space="
+        + SourceRules.sqlQuote(space)
+        + " AND k.account_id=m.account_id AND k.msg_id=m.msg_id AND k.content=m.content)";
+    String order = " ORDER BY m.created_at DESC,m.account_id,m.msg_id DESC";
+    String other = " FROM messages m WHERE " + eligible + " AND NOT " + confirmed;
+    String older = " AND (m.created_at<" + floor + " OR m.created_at IS NULL)";
+    // Leave capacity for queued edits in the last upload. A zero LIMIT skips
+    // lower tiers entirely. Each time-ordered tier can stop at its first sufficient prefix.
+    String capacity = limit + "-(SELECT count(*) FROM reviewed)";
+    String remaining = capacity + "-(SELECT count(*) FROM recent)";
+    String historical = history
+        ? ",archive AS (SELECT m.account_id,m.msg_id,2 AS priority" + other + older
+            + " AND NOT " + currentCaptureSql() + order
+            + " LIMIT " + remaining + "-(SELECT count(*) FROM captured))"
+        : "";
+    return "WITH reviewed AS (SELECT m.account_id,m.msg_id,0 AS priority"
+        + " FROM appstate.knowledge_priority p CROSS JOIN messages m"
+        + " WHERE p.space=" + SourceRules.sqlQuote(space)
+        + " AND p.account_id=m.account_id AND p.msg_id=m.msg_id AND " + eligible
+        + order + " LIMIT " + limit + "),recent AS (SELECT m.account_id,m.msg_id,1 AS priority"
+        + other + " AND m.created_at>=" + floor + order + " LIMIT " + capacity
+        + "),captured AS (SELECT m.account_id,m.msg_id,1 AS priority" + other + older
+        + " AND " + currentCaptureSql() + order + " LIMIT " + remaining + ")" + historical
+        + ",chosen AS (SELECT * FROM reviewed UNION ALL SELECT * FROM recent"
+        + " UNION ALL SELECT * FROM captured" + (history ? " UNION ALL SELECT * FROM archive" : "")
+        + "),packed AS (SELECT q.*,"
             + "row_number() OVER (ORDER BY q.priority,m.created_at DESC,m.account_id,m.msg_id DESC) AS position,"
             + "sum(length(coalesce(m.content,''))) OVER (ORDER BY q.priority,m.created_at DESC,m.account_id,m.msg_id DESC) AS chars"
             + " FROM chosen q JOIN messages m ON m.account_id=q.account_id AND m.msg_id=q.msg_id) SELECT "
             + fullFields
             + " FROM packed q JOIN messages m ON m.account_id=q.account_id AND m.msg_id=q.msg_id"
             + " LEFT JOIN contacts c ON c.account_id=m.account_id AND c.username=m.talker"
-            + " WHERE q.chars<=200000 OR q.position=1 ORDER BY q.priority,m.created_at DESC,m.account_id,m.msg_id DESC;");
+            + " WHERE q.chars<=200000 OR q.position=1 ORDER BY q.priority,m.created_at DESC,m.account_id,m.msg_id DESC;";
   }
 
   /** Include known contacts without archived messages, so they can be excluded before intake. */
@@ -450,15 +475,14 @@ public final class RootGateway {
                 + " AND m.msg_id<"
                 + anchor.getLong("msg_id")
                 + "))";
-    store.getWritableDatabase();
-    String state =
-        "file:" + context.getDatabasePath("information.db").getAbsolutePath() + "?mode=ro";
     String fields =
         captureFields().replace("substr(m.content,1,20000) AS content", "m.content AS content");
+    // SQLCipher supports MATERIALIZED. Evaluate ownership once per snapshot, even on empty polls.
     return query(
-        "ATTACH DATABASE "
-            + SourceRules.sqlQuote(state)
-            + " AS appstate; SELECT "
+        attachAppState(store)
+            + "WITH runtime_rooms AS MATERIALIZED ("
+            + RuntimeProcessing.ownedRoomsSql(store, true)
+            + ") SELECT "
             + fields
             + " FROM messages m LEFT JOIN contacts c ON c.account_id=m.account_id AND"
             + " c.username=m.talker LEFT JOIN appstate.source_snapshots s ON"
@@ -466,7 +490,8 @@ public final class RootGateway {
             + floor
             + " OR " + currentCaptureSql() + ")"
             + earlier
-            + " AND " + RuntimeProcessing.nativeScopeSql(store,"m.account_id","m.talker",true)
+            + " AND NOT EXISTS(SELECT 1 FROM runtime_rooms k WHERE k.account_id=m.account_id"
+            + " AND k.talker=m.talker)"
             + " AND NOT EXISTS(SELECT 1 FROM appstate.conversation_exclusions e WHERE"
             + " e.account_id=m.account_id AND e.talker=m.talker)"
             + " AND ((s.base_ref IS NULL AND NOT EXISTS(SELECT 1 FROM appstate.ai_processed p WHERE"

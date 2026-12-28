@@ -1,0 +1,3 @@
+<resources>
+    <string name="history_sync_status">%1$s · 上次同步时服务端共有 %2$d 条资料</string>
+</resources>

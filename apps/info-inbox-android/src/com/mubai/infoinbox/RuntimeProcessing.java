@@ -24,29 +24,77 @@ public final class RuntimeProcessing {
   private static void progress(KnowledgeStore store,RuntimeBackendClient client,BackendSettings backend) throws Exception {
     long cursor=Long.parseLong(store.meta("processing_cursor","0"));
     JSONObject page=client.request("/v1/personal-information/processing/progress?session_id="+backend.session()+"&after="+cursor,null);
+    applyProgress(store, page);
+  }
+
+  static void applyProgress(KnowledgeStore store, JSONObject page) throws Exception {
+    JSONArray receipts = page.getJSONArray("items");
+    if (receipts.length() == 0) return;
     store.db.beginTransactionNonExclusive();
     try {
-      JSONArray receipts=page.getJSONArray("items");
+      long cursor = Long.parseLong(store.meta("processing_cursor", "0"));
+      if (page.getLong("next_cursor") <= cursor) return;
       for(int i=0;i<receipts.length();i++) {
+        KnowledgeSync.checkInterrupted();
         JSONObject value=receipts.getJSONObject(i);
         store.db.execSQL("INSERT OR IGNORE INTO runtime_processed VALUES(?,?,?)",new Object[]{store.space,value.getString("reference"),value.getInt("revision")});
-      }
-      try(Cursor c=store.db.rawQuery("SELECT ref,source_json FROM queued_sources q WHERE state='pending' AND EXISTS(SELECT 1 FROM source_snapshots s WHERE s.base_ref=q.base_ref AND s.revision=q.revision)",null)) {
-        while(c.moveToNext()) {
-          JSONArray refs=store.sourceRefs(new JSONObject(c.getString(1)));
-          boolean done=refs.length()>0;
-          for(int i=0;i<refs.length()&&done;i++)try(Cursor received=store.db.rawQuery("SELECT 1 FROM runtime_processed WHERE space=? AND reference=? AND revision=?",new String[]{store.space,refs.getJSONObject(i).getString("record_id"),refs.getJSONObject(i).getString("revision")})){done=received.moveToFirst();}
-          if(done)store.db.execSQL("UPDATE queued_sources SET state='done' WHERE ref=? AND state='pending'",new Object[]{c.getString(0)});
-        }
+        reconcileProgress(store, value.getString("reference"), value.getLong("revision"));
       }
       store.putMeta("processing_cursor",Long.toString(page.getLong("next_cursor")));
       store.db.setTransactionSuccessful();
     }finally{store.db.endTransaction();}
   }
 
+  // Start from one receipt, never from the entire pending analysis queue. A newer native
+  // version, partial upload, exclusion or deletion must not inherit an earlier completion.
+  static void reconcileProgress(KnowledgeStore store, String reference, long revision)
+      throws Exception {
+    try (Cursor c = store.db.rawQuery(
+        "SELECT s.base_ref,s.revision,s.content,q.source_json,k.source_json,k.ids"
+            + " FROM runtime_processed p CROSS JOIN knowledge_source_refs r"
+            + " CROSS JOIN knowledge_sources k CROSS JOIN source_snapshots s CROSS JOIN queued_sources q"
+            + " WHERE p.space=? AND p.reference=? AND p.revision=?"
+            + " AND r.space=p.space AND r.id=p.reference AND k.space=r.space"
+            + " AND k.account_id=r.account_id AND k.msg_id=r.msg_id"
+            + " AND s.account_id=k.account_id AND s.msg_id=k.msg_id AND s.content=k.content"
+            + " AND q.base_ref=s.base_ref AND q.revision=s.revision AND q.segment=0",
+        new String[] {store.space, reference, Long.toString(revision)})) {
+      if (!c.moveToFirst()) return;
+      JSONObject nativeSource = new JSONObject(c.getString(3)).put("content", c.getString(2));
+      if (!sameNativeVersion(nativeSource, new JSONObject(c.getString(4)))
+          || store.excluded(KnowledgeWire.room(nativeSource))) return;
+      JSONArray ids = new JSONArray(c.getString(5));
+      if (ids.length() == 0) return;
+      for (int i = 0; i < ids.length(); i++) {
+        try (Cursor part = store.db.rawQuery(
+            "SELECT s.payload FROM knowledge_shadow s JOIN runtime_processed p"
+                + " ON p.space=s.space AND p.reference=s.id AND p.revision=s.revision"
+                + " WHERE s.space=? AND s.id=? AND s.revision>0 AND s.conflict_id IS NULL"
+                + " AND NOT EXISTS(SELECT 1 FROM knowledge_outbox o WHERE o.space=s.space AND o.id=s.id)",
+            new String[] {store.space, ids.getString(i)})) {
+          if (!part.moveToFirst() || new JSONObject(part.getString(0)).getBoolean("deleted")) return;
+        }
+      }
+      store.db.execSQL("UPDATE queued_sources SET state='done' WHERE base_ref=? AND revision=? AND state='pending'",
+          new Object[] {c.getString(0), c.getString(1)});
+    }
+  }
+
   private static void retireReviews(KnowledgeStore store,String room) throws Exception {
-    try(Cursor c=store.db.rawQuery("SELECT ref,item_json FROM ai_reviews WHERE state='pending'",null)) {
-      while(c.moveToNext())if(KnowledgeWire.room(new JSONObject(c.getString(1)).getJSONObject("source")).equals(room))store.db.execSQL("UPDATE ai_reviews SET state='migrated' WHERE ref=?",new Object[]{c.getString(0)});
+    // A large result spans several CursorWindows. Updating its WHERE column mid-scan
+    // shifts the next window and may skip reviews or invalidate the cursor.
+    java.util.ArrayList<String> refs = new java.util.ArrayList<>();
+    try (Cursor c = store.db.rawQuery("SELECT ref,item_json FROM ai_reviews WHERE state='pending'", null)) {
+      while (c.moveToNext()) {
+        KnowledgeSync.checkInterrupted();
+        if (KnowledgeWire.room(new JSONObject(c.getString(1)).getJSONObject("source")).equals(room))
+          refs.add(c.getString(0));
+      }
+    }
+    for (String ref : refs) {
+      KnowledgeSync.checkInterrupted();
+      store.db.execSQL("UPDATE ai_reviews SET state='migrated' WHERE ref=? AND state='pending'",
+          new Object[] {ref});
     }
   }
 
@@ -56,16 +104,13 @@ public final class RuntimeProcessing {
     return state.equals("runtime") || (!state.isEmpty() && !prefs.getBoolean("granular:" + base, false));
   }
 
-  static String nativeScopeSql(MemoryStore memory, String account, String talker, boolean attached)
-      throws Exception {
+  static String ownedRoomsSql(MemoryStore memory, boolean attached) throws Exception {
     String base = new BackendSettings(memory.applicationContext()).base();
-    if (base.isEmpty()) return "1";
     String prefix = attached ? "appstate." : "";
-    return "NOT EXISTS(SELECT 1 FROM " + prefix + "knowledge_rooms k JOIN " + prefix
+    return "SELECT k.account_id,k.talker FROM " + prefix + "knowledge_rooms k JOIN " + prefix
         + "knowledge_meta p ON p.space=k.space AND p.key='processing_owner:'||k.room_id"
         + " WHERE k.space=" + SourceRules.sqlQuote(AnalysisContract.hash(base))
-        + " AND k.account_id=" + account + " AND k.talker=" + talker
-        + " AND p.value IN ('preparing','runtime'))";
+        + " AND p.value IN ('preparing','runtime')" + (base.isEmpty() ? " AND 0" : "");
   }
 
   static void rememberOwnership(Context context, KnowledgeStore store, BackendSettings backend,
@@ -142,19 +187,46 @@ public final class RuntimeProcessing {
     return new JSONObject().put("sources",sources).put("after",next).put("complete",sources.length()<100);
   }
 
+  static java.util.Set<String> handoffRooms(KnowledgeStore store, JSONObject status)
+      throws Exception {
+    // A registered room may have only pending uploads, a policy or deleted records.
+    // Older servers omit this hint and still enforce eligibility on every POST.
+    java.util.Set<String> eligible = new java.util.HashSet<>();
+    if (status.has("eligible_room_ids")) {
+      JSONArray ids = status.getJSONArray("eligible_room_ids");
+      for (int i = 0; i < ids.length(); i++) eligible.add(ids.getString(i));
+    }
+    java.util.Set<String> rooms = new java.util.LinkedHashSet<>();
+    try (Cursor c = store.db.rawQuery(
+        "SELECT k.room_id FROM knowledge_rooms k WHERE k.space=? AND k.remote_excluded=0"
+            + " AND k.desired IS NULL AND k.account_id<>'' AND k.talker<>''"
+            + " AND NOT EXISTS(SELECT 1 FROM conversation_exclusions e"
+            + " WHERE e.account_id=k.account_id AND e.talker=k.talker) ORDER BY k.room_id",
+        new String[] {store.space})) {
+      while (c.moveToNext()) {
+        String room = c.getString(0);
+        if (!status.has("eligible_room_ids") || eligible.contains(room)) rooms.add(room);
+      }
+    }
+    return rooms;
+  }
+
   static void synchronize(Context context, KnowledgeStore store, RuntimeBackendClient client,
-      BackendSettings backend) throws Exception {
-    JSONObject status = client.request("/v1/personal-information/processing?session_id=" + backend.session(), null);
+      BackendSettings backend, boolean modelAvailable) throws Exception {
+    JSONObject status = client.request("/v1/personal-information/processing?session_id="
+        + backend.session() + "&include_eligible_rooms=true", null);
     store.putMeta("owner_review_supported", Boolean.toString(status.optBoolean("owner_review_supported")));
     JSONArray states = status.getJSONArray("items");
     rememberOwnership(context,store,backend,states);
+    java.util.Set<String> eligible = handoffRooms(store, status);
+    java.util.Set<String> enrolled = new java.util.HashSet<>();
+    for (int i = 0; i < states.length(); i++) enrolled.add(states.getJSONObject(i).getString("room_id"));
     JSONArray rooms = new JSONArray();
-    try (Cursor c = store.db.rawQuery("SELECT room_id FROM knowledge_rooms WHERE space=? AND coalesce(remote_excluded,0)=0", new String[] {store.space})) {
-      while (c.moveToNext()) {
-        boolean enrolled = false;
-        for (int i=0;i<states.length();i++) enrolled |= states.getJSONObject(i).getString("room_id").equals(c.getString(0));
-        if (!enrolled) rooms.put(c.getString(0));
-      }
+    // Do not transfer a large archive in one job or grow a new processing queue during a 429.
+    final int pageBudget = 8;
+    if (modelAvailable) for (String room : eligible) {
+      if (!enrolled.contains(room)) rooms.put(room);
+      if (rooms.length() == pageBudget) break;
     }
     JSONArray preparations=prepareRequests(backend,store,rooms);
     for (int offset=0;offset<preparations.length();offset++) {
@@ -164,19 +236,24 @@ public final class RuntimeProcessing {
     }
     int nextRoom=Integer.parseInt(store.meta("handoff_next_room","0"));
     long leaseCutoff = 0;
-    for (int step=0;step<states.length();step++) {
+    int pages = 0;
+    handoff: for (int step=0;step<states.length();step++) {
+      KnowledgeSync.checkInterrupted();
       int i=(nextRoom+step)%states.length();
       JSONObject state = states.getJSONObject(i);
-      try(Cursor known=store.db.rawQuery("SELECT 1 FROM knowledge_rooms WHERE space=? AND room_id=?",new String[]{store.space,state.getString("room_id")})) {
-        if(!known.moveToFirst())continue;
-      }
+      String room = state.getString("room_id");
+      if (!eligible.contains(room) || store.excluded(room)) continue;
       boolean runtime=state.getString("state").equals("runtime");
       boolean mine=state.getString("device_id").equals(store.device());
       if(runtime&&(mine||store.meta("joined:"+state.getString("room_id"),"").equals(Integer.toString(state.getInt("epoch"))))) {
         store.putMeta("processing_epoch", Integer.toString(state.getInt("epoch")));
-        retireReviews(store,state.getString("room_id"));
+        if (!store.meta("retired:" + room, "").equals(state.getString("epoch"))) {
+          retireReviews(store,room);
+          store.putMeta("retired:" + room, state.getString("epoch"));
+        }
         continue;
       }
+      if (!modelAvailable) continue;
       if (!(runtime||state.getString("state").equals("preparing")&&mine)) continue;
       if (leaseCutoff == 0) {
         leaseCutoff = System.currentTimeMillis();
@@ -188,6 +265,10 @@ public final class RuntimeProcessing {
       String after=store.meta(cursorKey,"");
       boolean complete=false;
       while (!complete) {
+        if (pages++ >= pageBudget) {
+          store.putMeta("handoff_next_room", Integer.toString(i));
+          break handoff;
+        }
         JSONObject snapshot=request(backend,store,one,"prepare",state.getInt("epoch"));
         JSONArray done=new JSONArray();
         JSONObject page=completedSourcesPage(store,state.getString("room_id"),after);
@@ -228,7 +309,7 @@ public final class RuntimeProcessing {
             store.db.execSQL("INSERT OR IGNORE INTO knowledge_priority VALUES(?,?,?)",new Object[]{store.space,source.getString("account_id"),source.getLong("msg_id")});
           }
         }
-        if(waiting) {store.putMeta("handoff_waiting","source_sync");store.putMeta("handoff_next_room",Integer.toString((i+1)%states.length()));return;}
+        if(waiting) {store.putMeta("handoff_waiting","source_sync");store.putMeta("handoff_next_room",Integer.toString((i+1)%states.length()));break handoff;}
         snapshot.put("completed_sources",done);
         client.request("/v1/personal-information/processing",snapshot);
         store.putMeta(cursorKey,after);
@@ -239,14 +320,17 @@ public final class RuntimeProcessing {
           JSONObject proposal=new JSONObject(c.getString(1)), source=proposal.getJSONObject("source");
           if(!KnowledgeWire.room(source).equals(state.getString("room_id")))continue;
           JSONArray refs=store.sourceRefs(source), evidence=new JSONArray();
-          if(refs.length()==0)return;
+          if(refs.length()==0) {
+            store.putMeta("handoff_next_room", Integer.toString((i+1)%states.length()));
+            break handoff;
+          }
           for(int r=0;r<refs.length();r++) evidence.put(new JSONObject().put("kind","knowledge").put("reference",refs.getJSONObject(r).getString("record_id")).put("revision",refs.getJSONObject(r).getInt("revision")));
           String kind=proposal.optString("kind","reference");
           if(!kind.matches("todo|event|memory|decision|reference"))kind="reference";
           JSONObject mapping=new JSONObject();String targetId=proposal.optString("target_id","");
           if(!targetId.isEmpty()) {
             int localRevision=0;try(Cursor local=store.db.rawQuery("SELECT revision FROM work_items WHERE id=?",new String[]{targetId})){if(local.moveToFirst())localRevision=local.getInt(0);}
-            try(Cursor shadow=store.db.rawQuery("SELECT id,revision,payload FROM knowledge_shadow WHERE space=? AND local_id=? AND revision>0",new String[]{store.space,targetId})){
+            try(Cursor shadow=store.db.rawQuery("SELECT id,revision,payload FROM knowledge_shadow WHERE space=? AND local_id=? AND local_id<>'' AND revision>0",new String[]{store.space,targetId})){
               if(localRevision>0&&shadow.moveToFirst())mapping.put("record_id",shadow.getString(0)).put("record_revision",shadow.getInt(1)).put("native_revision",localRevision).put("expected_native_revision",proposal.optInt("expected_revision",0));
             }
           }
@@ -271,6 +355,7 @@ public final class RuntimeProcessing {
       store.putMeta("processing_owner:"+state.getString("room_id"),"runtime");
       store.putMeta("processing_epoch:"+state.getString("room_id"),Integer.toString(activated.getInt("epoch")));
       retireReviews(store,state.getString("room_id"));
+      store.putMeta("retired:" + room, activated.getString("epoch"));
     }
     rememberOwnership(context,store,backend,new JSONArray());
     RuntimeActions.flush(store,client,backend);

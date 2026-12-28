@@ -361,7 +361,7 @@ public final class OrganizerActivity extends Activity {
                     async(
                         () -> {
                           store.retryFailed();
-                          AnalysisJob.enqueue(this, 1000L);
+                          AnalysisJob.retryNow(this);
                           return null;
                         },
                         r -> render()));
