@@ -1,14 +1,31 @@
 """Per-route bounded model admission with a reserved foreground slot."""
 
 import asyncio
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from typing import Literal
 
 work_class: ContextVar[Literal["interactive", "background", "historical"]] = ContextVar(
     "model_work_class", default="interactive"
 )
+SendGuard = Callable[[], Awaitable[None]]
+_send_guard: ContextVar[SendGuard | None] = ContextVar("model_send_guard", default=None)
+
+
+@contextmanager
+def guard_model_send(check: SendGuard | None) -> Generator[None]:
+    """Carry an input authorization across time spent waiting for a model slot."""
+    token = _send_guard.set(check)
+    try:
+        yield
+    finally:
+        _send_guard.reset(token)
+
+
+async def check_model_send() -> None:
+    if check := _send_guard.get():
+        await check()
 
 
 class ModelAdmission:

@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx2
 from chatwaifu_protocol.character import ModelContextBudget, NonsecretModelRoute
@@ -26,7 +26,7 @@ from chatwaifu_runtime.photo_memory.ports import (
     EmbeddingModality,
     PhotoEmbeddingInput,
 )
-from chatwaifu_runtime.providers.admission import ModelAdmission, work_class
+from chatwaifu_runtime.providers.admission import ModelAdmission, check_model_send, work_class
 from chatwaifu_runtime.providers.context_budget import resolve_context_budget
 from chatwaifu_runtime.providers.contracts import (
     BehaviorDecisionProvider,
@@ -249,6 +249,50 @@ class ModelConfigurationService:
         pause = self._extraction_pause
         return pause if pause and pause.remaining else None
 
+    async def note_extraction_output(self, route: ModelRoleConfig, batch: UUID, valid: bool) -> int:
+        """One final verdict per batch. Neither an HTTP retry nor a replay counts twice."""
+        if self._configs.get("memory_extraction") != route:
+            return 0
+        revision = route.updated_at.isoformat()
+        if valid:
+            await self._database.execute(
+                "DELETE FROM model_invalid_batches WHERE role=? AND route_revision=?",
+                (route.role, revision),
+            )
+            return 0
+        now = int(time.time())
+        async with self._database.transaction() as c:
+            previous = await c.execute_fetchall(
+                "SELECT batch_id FROM model_invalid_batches WHERE role=? "
+                "AND route_revision=? AND failed_at>?",
+                (route.role, revision, now - 300),
+            )
+            await c.execute(
+                "INSERT OR REPLACE INTO model_invalid_batches "
+                "SELECT role,updated_at,?,? FROM model_role_configs WHERE role=? AND updated_at=?",
+                (str(batch), now, route.role, revision),
+            )
+        if any(row[0] != str(batch) for row in previous):
+            await self._hold_extraction(route, ModelRouteFailure("invalid_output", 300))
+            return 300
+        return 0
+
+    async def _check_extraction_route(self, route: ModelRoleConfig) -> None:
+        """Also observe a pause or configuration change made by a sibling worker."""
+        row = await self._database.fetchone(
+            "SELECT p.reason,p.retry_at FROM model_role_configs m "
+            "LEFT JOIN model_route_pauses p ON p.role=m.role AND p.route_revision=m.updated_at "
+            "WHERE m.role=? AND m.updated_at=?",
+            (route.role, route.updated_at.isoformat()),
+        )
+        if not row or self.get("memory_extraction") != route:
+            raise ModelRouteFailure("route_paused", 60)
+        if row[0]:
+            pause = RoutePause(str(row[0]), row[1])
+            if pause.remaining:
+                self._extraction_pause = pause
+                raise ModelRouteFailure("route_paused", pause.remaining)
+
     async def _hold_extraction(self, route: ModelRoleConfig, error: ModelRouteFailure) -> None:
         if self._configs.get("memory_extraction") != route:
             return
@@ -411,6 +455,9 @@ class ModelConfigurationService:
             ),
             httpx2.AsyncClient(timeout=effective_config.timeout_seconds) as client,
         ):
+            if role == "memory_extraction":
+                await self._check_extraction_route(admitted_route)
+                await check_model_send()
             if role == "memory_extraction" and (
                 self.extraction_pause() is not None or self.get(role) != admitted_route
             ):
@@ -434,7 +481,12 @@ class ModelConfigurationService:
                 if response.status_code >= 400:
                     raise extraction_error(response)
             response.raise_for_status()
-            payload = cast(object, response.json())
+            try:
+                payload = cast(object, response.json())
+            except ValueError:
+                if role == "memory_extraction":
+                    raise ModelRouteFailure("invalid_output", 300) from None
+                raise
         if meter is not None and isinstance(payload, dict):
             usage = cast(dict[str, object], payload).get("usage")
             if isinstance(usage, dict):
@@ -444,17 +496,23 @@ class ModelConfigurationService:
             raw_choices = cast(dict[str, object], payload).get("choices")
             if isinstance(raw_choices, list):
                 choices = cast(list[object], raw_choices)
+
+        def invalid_response(reason: str) -> RuntimeError:
+            if role == "memory_extraction":
+                return ModelRouteFailure("invalid_output", 300)
+            return RuntimeError(f"{role} model returned {reason}")
+
         if not choices:
-            raise RuntimeError(f"{role} model returned no choices")
+            raise invalid_response("no choices")
         first = choices[0]
         if not isinstance(first, dict):
-            raise RuntimeError(f"{role} model returned invalid choice")
+            raise invalid_response("invalid choice")
         message = cast(dict[str, object], first).get("message")
         if not isinstance(message, dict):
-            raise RuntimeError(f"{role} model returned invalid message")
+            raise invalid_response("invalid message")
         content = cast(dict[str, object], message).get("content")
         if not isinstance(content, str):
-            raise RuntimeError(f"{role} model returned invalid content")
+            raise invalid_response("invalid content")
         return content
 
     def _background_enabled(self, config: ModelRoleConfig) -> bool:

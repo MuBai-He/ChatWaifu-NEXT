@@ -538,9 +538,14 @@ async def test_extraction_pause_survives_restart_and_does_not_follow_replaced_ro
                 }
             )
         )
+        sibling = ModelConfigurationService(db, runtime_settings)
+        await sibling.start()
         with pytest.raises(ModelRouteFailure) as raised:
             await models.complete("memory_extraction", "policy", "private input")
         assert raised.value.code == expected and "private" not in str(raised.value)
+        with pytest.raises(ModelRouteFailure, match="route_paused"):
+            await sibling.complete("memory_extraction", "policy", "claimed before the failure")
+        assert calls == 1
         other = ModelConfigurationService(db, runtime_settings)
         await other.start()
         pause = other.extraction_pause()
@@ -550,6 +555,15 @@ async def test_extraction_pause_survives_restart_and_does_not_follow_replaced_ro
         assert calls == 1
         await other.update(route.model_copy(update={"model": "reconfigured"}))
         assert other.extraction_pause() is None
+        from chatwaifu_runtime.providers.admission import guard_model_send
+        from chatwaifu_runtime.providers.failures import ModelInputChanged
+
+        async def withdrawn_while_waiting() -> None:
+            raise ModelInputChanged("revoked")
+
+        with guard_model_send(withdrawn_while_waiting), pytest.raises(ModelInputChanged):
+            await other.complete("memory_extraction", "policy", "already withdrawn")
+        assert calls == 1
         assert await other.complete("memory_extraction", "policy", "ready") == "ok"
         assert calls == 2
     finally:

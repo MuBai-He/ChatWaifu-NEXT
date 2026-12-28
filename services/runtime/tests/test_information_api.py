@@ -430,6 +430,52 @@ def test_invalid_model_output_does_not_advance_source(
     assert "processed_refs" not in response.json()
 
 
+def test_repeated_invalid_batches_pause_only_the_failing_route(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx2
+
+    runtime = cast(RuntimeContainer, cast(FastAPI, client.app).state.container)
+    models = runtime.model_configurations
+    assert client.portal
+    session = client.post("/v1/sessions", json={}).json()["session_id"]
+    route = client.portal.call(
+        models.update,
+        models.get("memory_extraction").model_copy(
+            update={
+                "provider": "openai_compatible",
+                "enabled": True,
+                "base_url": "https://fixture.invalid/v1",
+            }
+        ),
+    )
+    calls = 0
+
+    async def broken(*args: object, **kwargs: object) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        return httpx2.Response(
+            200,
+            request=httpx2.Request("POST", "https://fixture.invalid/"),
+            json={"choices": [{"message": {"content": "{}"}}]},
+        )
+
+    monkeypatch.setattr(httpx2.AsyncClient, "post", broken)
+    endpoint = "/v1/personal-information/analyze"
+    assert client.post(endpoint, json=request_body(session)).status_code == 502
+    assert calls == 2 and models.extraction_pause() is None
+    client.portal.call(models.reload)
+    second = client.post(endpoint, json=request_body(session))
+    assert second.status_code == 503 and int(second.headers["retry-after"]) > 0
+    client.portal.call(models.reload)
+    held = client.get("/v1/personal-information/status").json()
+    assert held["model_block_reason"] == "invalid_output"
+    assert client.post(endpoint, json=request_body(session)).status_code == 503
+    assert calls == 4
+    client.portal.call(models.update, route.model_copy(update={"model": "replacement"}))
+    assert models.extraction_pause() is None
+
+
 def test_known_task_change_preserves_target_revision(information_client: InformationClient) -> None:
     client, state, session, _ = information_client
     body = request_body(session)

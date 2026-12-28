@@ -607,6 +607,7 @@ class RuntimeContainer:
         self.model_configurations.usage_observer = self.harness.metrics.record_usage
         self.information.route_pause = self.model_configurations.extraction_pause
         self.information.record_validation = self.harness.metrics.record_validation
+        self.information.record_outcome = self.model_configurations.note_extraction_output
         self.harness.context_epoch = lambda: self.memory.knowledge_epoch
         self.harness.context_changed = self._harness_context_changed
         self.memory.knowledge_forget = self.forget_external_memory

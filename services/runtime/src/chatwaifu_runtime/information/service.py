@@ -28,7 +28,13 @@ from chatwaifu_runtime.information.contracts import (
 from chatwaifu_runtime.information.temporal import TEMPORAL_PROMPT, assess_work_relevance
 from chatwaifu_runtime.memory.extractor import contains_sensitive_text
 from chatwaifu_runtime.personal_assistant.repository import AssistantAccessError
-from chatwaifu_runtime.providers.failures import ModelInputTooLarge, ModelRouteFailure, RoutePause
+from chatwaifu_runtime.providers.admission import guard_model_send
+from chatwaifu_runtime.providers.failures import (
+    ModelInputChanged,
+    ModelInputTooLarge,
+    ModelRouteFailure,
+    RoutePause,
+)
 from chatwaifu_runtime.providers.metering import ModelTrace, model_scope, model_trace
 from chatwaifu_runtime.providers.model_config import ModelRoleConfig
 
@@ -213,6 +219,7 @@ class PersonalInformationService:
         self._retry_at = 0.0
         self.route_pause: Callable[[], RoutePause | None] | None = None
         self.record_validation: Callable[[UUID, str], Awaitable[None]] | None = None
+        self.record_outcome: Callable[[ModelRoleConfig, UUID, bool], Awaitable[int]] | None = None
 
     def retry_after_seconds(self) -> int:
         if self.route_pause and (pause := self.route_pause()):
@@ -328,6 +335,12 @@ class PersonalInformationService:
                     "information_validation_telemetry_failed type=%s", type(error).__name__
                 )
 
+    async def _verdict(self, route: ModelRoleConfig, batch: UUID, valid: bool) -> None:
+        if self.record_outcome:
+            pause = await self.record_outcome(route, batch, valid)
+            if pause:
+                raise InformationRateLimited(pause)
+
     async def _parse(
         self,
         body: AnalyzeInformationRequest,
@@ -381,7 +394,7 @@ class PersonalInformationService:
                 purpose="repair" if attempt else "supplement" if context else "extraction",
             )
             try:
-                with model_scope(trace):
+                with model_scope(trace), guard_model_send(before_send):
                     async with asyncio.timeout(max(0.001, deadline - time.monotonic())):
                         result = await self._models.complete(
                             "memory_extraction",
@@ -390,7 +403,7 @@ class PersonalInformationService:
                         )
             except asyncio.CancelledError:
                 raise
-            except ModelInputTooLarge:
+            except (ModelInputTooLarge, ModelInputChanged):
                 raise
             except ModelRouteFailure as error:
                 # Secondary adapters may not have a persistent route gate.
@@ -406,6 +419,7 @@ class PersonalInformationService:
                 raise InformationUnavailable("information_model_unavailable") from None
             if len(result) > 100000:
                 await self._validation(invocation, "invalid")
+                await self._verdict(route, body.request_id, False)
                 raise InvalidInformationOutput("information_model_output_invalid")
             try:
                 parsed = output_type.model_validate_json(_json_body(result))
@@ -438,6 +452,7 @@ class PersonalInformationService:
                     json.dumps(faults, ensure_ascii=False),
                 )
                 if attempt or time.monotonic() >= deadline:
+                    await self._verdict(route, body.request_id, False)
                     raise InvalidInformationOutput("information_model_output_invalid") from None
                 prompt = base_prompt + (
                     "\n上次响应未通过结构或出处校验。仅根据相同原始输入重新返回合规 JSON，"
@@ -455,6 +470,7 @@ class PersonalInformationService:
                 )
         if parsed is None:
             raise InvalidInformationOutput("information_model_output_invalid")
+        await self._verdict(route, body.request_id, True)
         sources = {record.ref: record for record in body.records}
         for item in parsed.items:
             # Model labels cannot approve current relevance. Do not use unrelated

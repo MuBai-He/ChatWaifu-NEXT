@@ -1669,6 +1669,10 @@ MIGRATIONS = (
             reason TEXT NOT NULL,
             retry_at INTEGER
         );
+        CREATE TABLE model_invalid_batches (
+            role TEXT PRIMARY KEY, route_revision TEXT NOT NULL,
+            batch_id TEXT NOT NULL, failed_at INTEGER NOT NULL
+        );
         CREATE TABLE harness_extraction_pages (
             observation_id TEXT NOT NULL REFERENCES harness_observations(observation_id)
                 ON DELETE CASCADE,

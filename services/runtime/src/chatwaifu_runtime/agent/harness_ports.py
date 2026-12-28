@@ -15,6 +15,7 @@ from chatwaifu_protocol.harness import (
     WorkItem,
 )
 
+from chatwaifu_runtime.providers.failures import ModelInputChanged
 from chatwaifu_runtime.providers.metering import ModelUsageSample
 
 
@@ -35,7 +36,7 @@ class ActivityWrite:
     details: JsonObject | None = None
 
 
-class ObservationChanged(RuntimeError):
+class ObservationChanged(ModelInputChanged):
     """Release the batch without spending retries on a lost lease or stale input."""
 
 

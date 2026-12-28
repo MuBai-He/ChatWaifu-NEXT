@@ -16,7 +16,8 @@ class ModelRouteFailure(RuntimeError):
 
     def __init__(self, code: str, retry_seconds: int = 0) -> None:
         if not re.fullmatch(
-            r"http_[45][0-9]{2}|quota_exhausted|timeout|route_paused|provider_error", code
+            r"http_[45][0-9]{2}|quota_exhausted|timeout|route_paused|provider_error|invalid_output",
+            code,
         ):
             code = "provider_error"
         self.code = code
@@ -26,6 +27,10 @@ class ModelRouteFailure(RuntimeError):
 
 class ModelInputTooLarge(ValueError):
     """The input must be split or reduced, not retried unchanged."""
+
+
+class ModelInputChanged(RuntimeError):
+    """The exact sources or grants admitted for this request no longer apply."""
 
 
 @dataclass(frozen=True)
