@@ -460,7 +460,7 @@ class SQLiteKnowledgeRepository:
         await c.execute(
             (
                 "UPDATE knowledge_jobs SET state='superseded' WHERE owner=? AND "
-                "record_id=? AND state IN ('pending','leased','failed') AND "
+                "record_id=? AND state IN ('pending','leased','failed','held') AND "
                 "action='index'"
             ),
             (owner, record_id),
@@ -750,11 +750,21 @@ class SQLiteKnowledgeRepository:
                 "INSERT INTO knowledge_versions VALUES(?,?,?,?,?)",
                 (owner, record.record_id, record.revision, payload, record.updated_at),
             )
-            # Both IDs are UNINDEXED in FTS5. A first insert has no prior projection
-            # to remove; scanning the entire archive for each new message is quadratic.
+            # FTS5 leaves the identifiers unindexed. Keep its row locator in the
+            # same transaction and repair an absent or mismatched locator on edit.
             if current is not None:
+                located = await c.execute(
+                    "DELETE FROM knowledge_fts WHERE rowid=(SELECT fts_row FROM "
+                    "knowledge_fts_rows WHERE owner=? AND record_id=?) AND owner=? AND record_id=?",
+                    (owner, record.record_id, owner, record.record_id),
+                )
+                if not current.deleted and not located.rowcount:
+                    await c.execute(
+                        "DELETE FROM knowledge_fts WHERE owner=? AND record_id=?",
+                        (owner, record.record_id),
+                    )
                 await c.execute(
-                    "DELETE FROM knowledge_fts WHERE owner=? AND record_id=?",
+                    "DELETE FROM knowledge_fts_rows WHERE owner=? AND record_id=?",
                     (owner, record.record_id),
                 )
                 if current.kind != "source" and current.confirmed:
@@ -768,7 +778,13 @@ class SQLiteKnowledgeRepository:
                     record.record_id,
                     self.lexical(record.title + " " + record.text),
                 )
-                await c.execute("INSERT INTO knowledge_fts VALUES(?,?,?)", projection)
+                projected_row = await c.execute(
+                    "INSERT INTO knowledge_fts VALUES(?,?,?)", projection
+                )
+                await c.execute(
+                    "INSERT INTO knowledge_fts_rows VALUES(?,?,?)",
+                    (owner, record.record_id, projected_row.lastrowid),
+                )
                 if record.confirmed and record.kind != "source":
                     await c.execute("INSERT INTO knowledge_confirmed_fts VALUES(?,?,?)", projection)
             if (
@@ -806,17 +822,8 @@ class SQLiteKnowledgeRepository:
                     "UPDATE knowledge_owners SET policy_epoch=policy_epoch+1 WHERE owner=?",
                     (owner,),
                 )
-                dependents = await c.execute_fetchall(
-                    (
-                        "SELECT record_id,revision FROM knowledge_records WHERE owner=? "
-                        "AND deleted=0 AND EXISTS(SELECT 1 FROM "
-                        "json_each(payload,'$.source_refs') j WHERE "
-                        "json_extract(j.value,'$.record_id')=?)"
-                    ),
-                    (owner, record.record_id),
-                )
-                for dependent in dependents:
-                    await self._job(c, owner, str(dependent[0]), int(dependent[1]), "remove", False)
+                # All affected descendants have their own removal jobs in
+                # this transaction. Surviving independent quotes are reindexed.
             await c.execute(
                 "UPDATE knowledge_owners SET graph_revision=graph_revision+1 WHERE owner=?",
                 (owner,),
@@ -931,18 +938,21 @@ class SQLiteKnowledgeRepository:
         cascade: bool = True,
         retain_source: bool = False,
     ) -> None:
+        erased = [record.record_id]
         if cascade:
             descendants = await c.execute_fetchall(
-                (
-                    "WITH RECURSIVE lineage(id) AS (SELECT ? UNION SELECT r."
-                    "record_id FROM knowledge_records r,json_each(r.payload,"
-                    "'$.source_refs') s JOIN lineage l ON json_extract(s.val"
-                    "ue,'$.record_id')=l.id WHERE r.owner=? AND r.deleted=0)"
-                    " SELECT r.payload FROM knowledge_records r JOIN lineage"
-                    " l ON l.id=r.record_id WHERE r.owner=? AND r.record_id<"
-                    ">? AND r.deleted=0"
-                ),
-                (record.record_id, owner, owner, record.record_id),
+                """WITH RECURSIVE refs(child,parent) AS MATERIALIZED (
+                      SELECT r.record_id,json_extract(s.value,'$.record_id')
+                      FROM knowledge_records r INDEXED BY knowledge_derived
+                      CROSS JOIN json_each(r.payload,'$.source_refs') s
+                      WHERE r.owner=? AND r.deleted=0 AND r.kind!='source'
+                    ), lineage(id) AS (
+                      SELECT ? UNION SELECT child FROM refs JOIN lineage ON parent=lineage.id
+                    )
+                    SELECT r.payload FROM lineage CROSS JOIN knowledge_records r
+                    WHERE r.owner=? AND r.record_id=lineage.id
+                      AND r.record_id<>? AND r.deleted=0""",
+                (owner, record.record_id, owner, record.record_id),
             )
             for descendant in descendants:
                 child = Record.model_validate_json(str(descendant[0]))
@@ -953,7 +963,7 @@ class SQLiteKnowledgeRepository:
                 draft = RecordDraft.model_validate(
                     child.model_dump(exclude={"revision", "deleted", "updated_at"})
                 )
-                await self._mutate(
+                receipt = await self._mutate(
                     c,
                     owner,
                     Mutation(
@@ -968,6 +978,9 @@ class SQLiteKnowledgeRepository:
                     trusted=True,
                     cascade_forget=False,
                 )
+                if receipt.get("status") != "accepted":
+                    raise KnowledgeConflict("dependent_forget_interrupted")
+                erased.append(child.record_id)
         await forget_source_in(c, owner, record.record_id)
         # WeChat recall revokes every live projection; only the private source
         # archive retains historical bytes until the owner explicitly forgets it.
@@ -1036,14 +1049,16 @@ class SQLiteKnowledgeRepository:
             "DELETE FROM knowledge_conflicts WHERE owner=? AND record_id=?",
             (owner, record.record_id),
         )
+        if not cascade:
+            # Only the root call invalidates edges, once for the complete set.
+            return
         await c.execute(
-            (
-                "UPDATE knowledge_relations SET "
-                "status='forgotten',description='',revision=revision+1 WHERE "
-                "owner=? AND EXISTS (SELECT 1 FROM json_each(source_refs) j WHERE "
-                "json_extract(j.value,'$.record_id')=?)"
-            ),
-            (owner, record.record_id),
+            """UPDATE knowledge_relations SET status='forgotten',description='',revision=revision+1
+               WHERE owner=? AND EXISTS (
+                   SELECT 1 FROM json_each(source_refs) ref
+                   WHERE json_extract(ref.value,'$.record_id') IN (SELECT value FROM json_each(?))
+               )""",
+            (owner, encode(erased)),
         )
         await c.execute(
             (

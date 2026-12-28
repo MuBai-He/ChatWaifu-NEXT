@@ -1690,6 +1690,19 @@ MIGRATIONS = (
             SELECT f.owner,f.record_id,f.text FROM knowledge_fts f
             JOIN knowledge_records r ON f.owner=r.owner AND f.record_id=r.record_id
             WHERE r.deleted=0 AND r.confirmed=1 AND r.kind!='source';
+        -- A withdrawal can affect many derived records. Lookup by source
+        -- identity rather than scanning the transcript and receipt log per child.
+        CREATE INDEX knowledge_derived ON knowledge_records(owner,record_id)
+            WHERE kind!='source' AND deleted=0;
+        CREATE INDEX knowledge_change_target ON knowledge_changes(owner,kind,object_id);
+        CREATE INDEX knowledge_node_evidence ON knowledge_node_sources(owner,record_id,node_id);
+        CREATE INDEX knowledge_receipt_target
+            ON knowledge_receipts(owner,json_extract(receipt,'$.record_id'));
+        CREATE TABLE knowledge_fts_rows (
+            owner TEXT NOT NULL, record_id TEXT NOT NULL, fts_row INTEGER NOT NULL,
+            PRIMARY KEY(owner,record_id)
+        ) WITHOUT ROWID;
+        INSERT INTO knowledge_fts_rows SELECT owner,record_id,rowid FROM knowledge_fts;
         CREATE INDEX knowledge_sources_by_room_time
             ON knowledge_records(owner,room_id,json_extract(payload,'$.occurred_at') DESC,record_id)
             WHERE kind='source' AND deleted=0;
