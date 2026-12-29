@@ -1421,12 +1421,16 @@ class SQLiteKnowledgeRepository:
                     r.updated_at DESC,r.record_id DESC LIMIT ?
             """
             args.extend([query.strip().lower()] * 4)
-        elif prefer_phrase and len(query.strip()) >= 3:
-            sql += (
-                " ORDER BY (instr(lower(json_extract(r.payload,'$.text')),?) > 0) DESC,"
-                " r.updated_at DESC, r.record_id DESC LIMIT ?"
-            )
-            args.append(query.strip().lower())
+        elif prefer_phrase and query.strip():
+            # Exact titles precede incidental mentions in the full message archive.
+            # Keep the phrase heuristic off for short terms and for paged reads.
+            needle = query.strip().lower()
+            sql += " ORDER BY (lower(json_extract(r.payload,'$.title'))=?) DESC,"
+            args.append(needle)
+            if len(needle) >= 3:
+                sql += " (instr(lower(json_extract(r.payload,'$.text')),?)>0) DESC,"
+                args.append(needle)
+            sql += " r.updated_at DESC, r.record_id DESC LIMIT ?"
         else:
             sql += " ORDER BY r.updated_at DESC, r.record_id DESC LIMIT ?"
         args.append(min(500, limit))
