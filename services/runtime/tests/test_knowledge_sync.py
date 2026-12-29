@@ -361,6 +361,16 @@ def test_conversation_recall_filters_raw_sources_before_ranking_and_packing(
     assert (
         push(*(mutation(f"raw:{i}", text=title + "原文噪声") for i in range(24))).status_code == 200
     )
+    # The owner archive mixes raw messages and confirmed objects. Exact titles
+    # must survive its shortlist even when newer messages repeat the full title.
+    result = c.post(
+        "/v1/knowledge/query", json={"session_id": session, "question": title, "answer": False}
+    )
+    assert result.status_code == 200
+    assert {item["record_id"] for item in result.json()["sources"][:2]} == {
+        "memo:target",
+        "memo:secret",
+    }
     assert c.portal
     packet = c.portal.call(
         runtime.memory.retrieve_context, UUID(session), uuid4(), "default", title
